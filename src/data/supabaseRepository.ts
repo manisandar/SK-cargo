@@ -84,6 +84,70 @@ const COLS = {
   HISTORY: 'id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at',
 } as const;
 
+// Single-request PostgREST nested selects (explicit columns + disambiguated FK names, zero select('*'))
+const SELECT_PARCEL_BASE = [
+  COLS.PARCEL,
+  `customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER})`,
+  `parcel_items:parcel_items!parcel_items_parcel_id_fkey(${COLS.PARCEL_ITEM},sub_name:customer_sub_names!parcel_items_sub_name_id_fkey(${COLS.SUB_NAME}))`,
+  `box_items:box_items!box_items_parcel_id_fkey(${COLS.BOX_ITEM},box:boxes!box_items_box_id_fkey(${COLS.BOX},courier:couriers!boxes_courier_id_fkey(${COLS.COURIER})))`,
+  `courier_loose_items:courier_loose_items!courier_loose_items_parcel_id_fkey(${COLS.COURIER_LOOSE},courier:couriers!courier_loose_items_courier_id_fkey(${COLS.COURIER}))`,
+].join(',');
+
+const SELECT_PARCEL_WITH_PHOTOS = [
+  SELECT_PARCEL_BASE,
+  `parcel_photos:parcel_photos!parcel_photos_parcel_id_fkey(${COLS.PARCEL_PHOTO})`,
+].join(',');
+
+const SELECT_PARCEL_STATUS_SYNC = [
+  'id,status,total_qty',
+  'box_items:box_items!box_items_parcel_id_fkey(qty,box:boxes!box_items_box_id_fkey(status,courier:couriers!boxes_courier_id_fkey(status)))',
+  'courier_loose_items:courier_loose_items!courier_loose_items_parcel_id_fkey(qty,courier:couriers!courier_loose_items_courier_id_fkey(status))',
+].join(',');
+
+const SELECT_BOX_ITEM_BASE = [
+  COLS.BOX_ITEM,
+  `parcel:parcels!box_items_parcel_id_fkey(${COLS.PARCEL},customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER}))`,
+  `item:parcel_items!box_items_parcel_item_id_fkey(${COLS.PARCEL_ITEM},sub_name:customer_sub_names!parcel_items_sub_name_id_fkey(${COLS.SUB_NAME}))`,
+].join(',');
+
+const SELECT_BOX_ITEM_WITH_PHOTOS = [
+  COLS.BOX_ITEM,
+  `parcel:parcels!box_items_parcel_id_fkey(${COLS.PARCEL},customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER}))`,
+  `item:parcel_items!box_items_parcel_item_id_fkey(${COLS.PARCEL_ITEM},sub_name:customer_sub_names!parcel_items_sub_name_id_fkey(${COLS.SUB_NAME}),parcel_photos:parcel_photos!parcel_photos_parcel_item_id_fkey(${COLS.PARCEL_PHOTO}))`,
+].join(',');
+
+const SELECT_BOX_WITH_PHOTOS = [
+  COLS.BOX,
+  `courier:couriers!boxes_courier_id_fkey(${COLS.COURIER})`,
+  `box_photos:box_photos!box_photos_box_id_fkey(${COLS.BOX_PHOTO})`,
+  `box_items:box_items!box_items_box_id_fkey(${SELECT_BOX_ITEM_WITH_PHOTOS})`,
+].join(',');
+
+const SELECT_LOOSE_ITEM_BASE = [
+  COLS.COURIER_LOOSE,
+  `parcel:parcels!courier_loose_items_parcel_id_fkey(${COLS.PARCEL},customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER}))`,
+  `item:parcel_items!courier_loose_items_parcel_item_id_fkey(${COLS.PARCEL_ITEM},sub_name:customer_sub_names!parcel_items_sub_name_id_fkey(${COLS.SUB_NAME}))`,
+].join(',');
+
+const SELECT_LOOSE_ITEM_WITH_PHOTOS = [
+  COLS.COURIER_LOOSE,
+  `parcel:parcels!courier_loose_items_parcel_id_fkey(${COLS.PARCEL},customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER}))`,
+  `item:parcel_items!courier_loose_items_parcel_item_id_fkey(${COLS.PARCEL_ITEM},sub_name:customer_sub_names!parcel_items_sub_name_id_fkey(${COLS.SUB_NAME}),parcel_photos:parcel_photos!parcel_photos_parcel_item_id_fkey(${COLS.PARCEL_PHOTO}))`,
+].join(',');
+
+const SELECT_COURIER_BASE = [
+  COLS.COURIER,
+  `boxes:boxes!boxes_courier_id_fkey(${COLS.BOX},box_items:box_items!box_items_box_id_fkey(${SELECT_BOX_ITEM_BASE}))`,
+  `courier_loose_items:courier_loose_items!courier_loose_items_courier_id_fkey(${SELECT_LOOSE_ITEM_BASE})`,
+].join(',');
+
+const SELECT_COURIER_WITH_PHOTOS = [
+  COLS.COURIER,
+  `courier_photos:courier_photos!courier_photos_courier_id_fkey(${COLS.COURIER_PHOTO})`,
+  `boxes:boxes!boxes_courier_id_fkey(${COLS.BOX},box_photos:box_photos!box_photos_box_id_fkey(${COLS.BOX_PHOTO}),box_items:box_items!box_items_box_id_fkey(${SELECT_BOX_ITEM_WITH_PHOTOS}))`,
+  `courier_loose_items:courier_loose_items!courier_loose_items_courier_id_fkey(${SELECT_LOOSE_ITEM_WITH_PHOTOS})`,
+].join(',');
+
 type PhotoSignMode = 'none' | 'thumbnail' | 'full';
 
 interface RawPhotoRow {
@@ -95,6 +159,78 @@ interface RawPhotoRow {
   storage_path: string;
   thumbnail_path?: string | null;
   created_at: string;
+}
+
+interface RawNestedParcelItem extends ParcelItem {
+  sub_name?: CustomerSubName | CustomerSubName[] | null;
+  parcel_photos?: RawPhotoRow[] | null;
+}
+
+interface RawNestedBoxItem {
+  id: string;
+  box_id: string;
+  parcel_id: string;
+  parcel_item_id: string;
+  qty: number;
+  created_at: string;
+  box?: (Box & { courier?: Courier | Courier[] | null }) | Array<Box & { courier?: Courier | Courier[] | null }> | null;
+  parcel?: (Parcel & { customer?: Customer | Customer[] | null }) | Array<Parcel & { customer?: Customer | Customer[] | null }> | null;
+  item?: RawNestedParcelItem | RawNestedParcelItem[] | null;
+}
+
+interface RawNestedLooseItem {
+  id: string;
+  courier_id: string;
+  parcel_id: string;
+  parcel_item_id: string;
+  qty: number;
+  created_at: string;
+  courier?: Courier | Courier[] | null;
+  parcel?: (Parcel & { customer?: Customer | Customer[] | null }) | Array<Parcel & { customer?: Customer | Customer[] | null }> | null;
+  item?: RawNestedParcelItem | RawNestedParcelItem[] | null;
+}
+
+interface RawNestedParcel extends Parcel {
+  customer?: Customer | Customer[] | null;
+  parcel_items?: RawNestedParcelItem[] | null;
+  parcel_photos?: RawPhotoRow[] | null;
+  box_items?: RawNestedBoxItem[] | null;
+  courier_loose_items?: RawNestedLooseItem[] | null;
+}
+
+interface RawNestedBox extends Box {
+  courier?: Courier | Courier[] | null;
+  box_photos?: RawPhotoRow[] | null;
+  box_items?: RawNestedBoxItem[] | null;
+}
+
+interface RawNestedCourier extends Courier {
+  courier_photos?: RawPhotoRow[] | null;
+  boxes?: RawNestedBox[] | null;
+  courier_loose_items?: RawNestedLooseItem[] | null;
+}
+
+function unwrapOne<T>(val: T | T[] | null | undefined): T | null {
+  if (val == null) return null;
+  return Array.isArray(val) ? (val[0] ?? null) : val;
+}
+
+function asArray<T>(val: T[] | null | undefined): T[] {
+  return Array.isArray(val) ? val : [];
+}
+
+function collectPhotoPaths(photos: RawPhotoRow[], photoMode: PhotoSignMode, out: string[]): void {
+  if (photoMode === 'none') return;
+  if (photoMode === 'thumbnail') {
+    for (const ph of photos) {
+      if (ph.thumbnail_path || ph.storage_path) out.push(ph.thumbnail_path || ph.storage_path);
+    }
+  } else {
+    for (const ph of photos) {
+      if (ph.storage_path) out.push(ph.storage_path);
+      if (ph.thumbnail_path) out.push(ph.thumbnail_path);
+    }
+  }
 }
 
 function toNum(v: unknown): number {
@@ -648,117 +784,28 @@ export class SupabaseRepository implements IRepository {
   }
 
   // --------------------------------------------------------------------------
-  // Batch Parcel Hydration Helper (Zero N+1 + Single Batch Signed URL Call)
+  // Single-Request PostgREST Nested Parcel Mapper (Zero N+1, 1 Batch Sign)
   // --------------------------------------------------------------------------
-  private async hydrateParcels(
-    rawParcels: Parcel[],
+  private mapNestedParcelSync(
+    raw: RawNestedParcel,
     photoMode: PhotoSignMode,
-    known?: {
-      boxes?: Map<string, Box>;
-      couriers?: Map<string, Courier>;
-    }
-  ): Promise<ParcelWithDetails[]> {
-    if (rawParcels.length === 0) return [];
+    signedMap: Map<string, string>
+  ): ParcelWithDetails {
+    const p: Parcel = {
+      id: raw.id,
+      parcel_code: raw.parcel_code,
+      customer_id: raw.customer_id,
+      received_at: raw.received_at,
+      total_qty: toNum(raw.total_qty),
+      total_weight_kg: toNum(raw.total_weight_kg),
+      status: raw.status,
+      created_by: raw.created_by,
+      created_at: raw.created_at,
+    };
 
-    const parcelIds = rawParcels.map((p) => p.id);
-    const customerIds = Array.from(new Set(rawParcels.map((p) => p.customer_id)));
-
-    const [
-      { data: customersData, error: cErr },
-      { data: itemsData, error: iErr },
-      { data: photosData, error: phErr },
-      { data: boxItemsData, error: biErr },
-      { data: looseItemsData, error: liErr },
-    ] = await Promise.all([
-      this.sb.from('customers').select(COLS.CUSTOMER).in('id', customerIds),
-      this.sb
-        .from('parcel_items')
-        .select(COLS.PARCEL_ITEM)
-        .in('parcel_id', parcelIds)
-        .order('item_index', { ascending: true }),
-      photoMode === 'none'
-        ? Promise.resolve({ data: [], error: null })
-        : this.sb.from('parcel_photos').select(COLS.PARCEL_PHOTO).in('parcel_id', parcelIds),
-      this.sb.from('box_items').select(COLS.BOX_ITEM).in('parcel_id', parcelIds),
-      this.sb.from('courier_loose_items').select(COLS.COURIER_LOOSE).in('parcel_id', parcelIds),
-    ]);
-
-    if (cErr) throw new Error(cErr.message);
-    if (iErr) throw new Error(iErr.message);
-    if (phErr) throw new Error(phErr.message);
-    if (biErr) throw new Error(biErr.message);
-    if (liErr) throw new Error(liErr.message);
-
-    // Kick off batch photo URL signing immediately in parallel with secondary lookups!
-    const rawPhotos = (photosData || []) as RawPhotoRow[];
-    const pathsToSign: string[] = [];
-    if (photoMode === 'thumbnail') {
-      for (const ph of rawPhotos) {
-        pathsToSign.push(ph.thumbnail_path || ph.storage_path);
-      }
-    } else if (photoMode === 'full') {
-      for (const ph of rawPhotos) {
-        pathsToSign.push(ph.storage_path);
-        if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
-      }
-    }
-    const signedMapPromise =
-      photoMode === 'none' || pathsToSign.length === 0
-        ? Promise.resolve(new Map<string, string>())
-        : this.signPathsBatch(pathsToSign);
-
-    const subNameIds = Array.from(
-      new Set((itemsData || []).map((it) => it.sub_name_id).filter(Boolean) as string[])
-    );
-    const boxIds = Array.from(new Set((boxItemsData || []).map((bi) => bi.box_id as string)));
-    const missingBoxIds = known?.boxes ? boxIds.filter((id) => !known.boxes!.has(id)) : boxIds;
-    const looseCourierIds = Array.from(
-      new Set((looseItemsData || []).map((li) => li.courier_id as string))
-    );
-
-    const [{ data: subNamesData }, { data: fetchedBoxesData }] = await Promise.all([
-      subNameIds.length > 0
-        ? this.sb.from('customer_sub_names').select(COLS.SUB_NAME).in('id', subNameIds)
-        : Promise.resolve({ data: [] }),
-      missingBoxIds.length > 0
-        ? this.sb.from('boxes').select(COLS.BOX).in('id', missingBoxIds)
-        : Promise.resolve({ data: [] }),
-    ]);
-
-    const boxMap = new Map<string, Box>(known?.boxes ? Array.from(known.boxes.entries()) : []);
-    for (const b of (fetchedBoxesData || []) as Box[]) {
-      boxMap.set(b.id, b);
-    }
-
-    const boxCourierIds: string[] = [];
-    for (const bid of boxIds) {
-      const b = boxMap.get(bid);
-      if (b?.courier_id) boxCourierIds.push(b.courier_id);
-    }
-    const allCourierIds = Array.from(new Set([...looseCourierIds, ...boxCourierIds]));
-    const missingCourierIds = known?.couriers
-      ? allCourierIds.filter((id) => !known.couriers!.has(id))
-      : allCourierIds;
-
-    const [{ data: fetchedCouriersData }, signedMap] = await Promise.all([
-      missingCourierIds.length > 0
-        ? this.sb.from('couriers').select(COLS.COURIER).in('id', missingCourierIds)
-        : Promise.resolve({ data: [] }),
-      signedMapPromise,
-    ]);
-
-    const customerMap = new Map<string, Customer>(((customersData || []) as Customer[]).map((c) => [c.id, c]));
-    const subNameMap = new Map<string, CustomerSubName>(
-      ((subNamesData || []) as CustomerSubName[]).map((s) => [s.id, s])
-    );
-    const courierMap = new Map<string, Courier>(known?.couriers ? Array.from(known.couriers.entries()) : []);
-    for (const c of (fetchedCouriersData || []) as Courier[]) {
-      courierMap.set(c.id, c);
-    }
-
-    const itemsByParcel = new Map<string, ParcelItem[]>();
-    for (const row of (itemsData || []) as ParcelItem[]) {
-      const item: ParcelItem = {
+    const customer = unwrapOne(raw.customer) || undefined;
+    const pItems = asArray(raw.parcel_items)
+      .map((row) => ({
         ...row,
         qty: toNum(row.qty),
         weight_per_piece_kg: toNum(row.weight_per_piece_kg),
@@ -766,273 +813,196 @@ export class SupabaseRepository implements IRepository {
         length_cm: toNum(row.length_cm),
         width_cm: toNum(row.width_cm),
         height_cm: toNum(row.height_cm),
-      };
-      const arr = itemsByParcel.get(item.parcel_id) || [];
-      arr.push(item);
-      itemsByParcel.set(item.parcel_id, arr);
-    }
+      }))
+      .sort((a, b) => (a.item_index || 0) - (b.item_index || 0));
 
-    const photosByParcel = new Map<string, RawPhotoRow[]>();
-    for (const ph of rawPhotos) {
-      if (!ph.parcel_id) continue;
-      const arr = photosByParcel.get(ph.parcel_id) || [];
-      arr.push(ph);
-      photosByParcel.set(ph.parcel_id, arr);
-    }
+    const pPhotos = asArray(raw.parcel_photos);
+    const pBoxItems = asArray(raw.box_items);
+    const pLooseItems = asArray(raw.courier_loose_items);
 
-    const boxItemsByParcel = new Map<string, typeof boxItemsData>();
-    for (const bi of boxItemsData || []) {
-      const pid = bi.parcel_id as string;
-      const arr = boxItemsByParcel.get(pid) || [];
-      arr.push(bi);
-      boxItemsByParcel.set(pid, arr);
-    }
+    const enrichedItems: ParcelItemWithDetails[] = [];
+    const locations: ParcelStatusLocation[] = [];
 
-    const looseItemsByParcel = new Map<string, typeof looseItemsData>();
-    for (const li of looseItemsData || []) {
-      const pid = li.parcel_id as string;
-      const arr = looseItemsByParcel.get(pid) || [];
-      arr.push(li);
-      looseItemsByParcel.set(pid, arr);
-    }
+    let totalStored = 0;
+    let totalPacked = 0;
+    let totalInTransit = 0;
+    let totalDelivered = 0;
 
-    return rawParcels.map((raw) => {
-      const p: Parcel = {
-        ...raw,
-        total_qty: toNum(raw.total_qty),
-        total_weight_kg: toNum(raw.total_weight_kg),
-      };
-      const customer = customerMap.get(p.customer_id);
-      const pItems = itemsByParcel.get(p.id) || [];
-      const pPhotos = photosByParcel.get(p.id) || [];
-      const pBoxItems = boxItemsByParcel.get(p.id) || [];
-      const pLooseItems = looseItemsByParcel.get(p.id) || [];
+    for (const it of pItems) {
+      const subName = unwrapOne(it.sub_name);
+      const itemPhotos = pPhotos.filter((ph) => ph.parcel_item_id === it.id);
 
-      const enrichedItems: ParcelItemWithDetails[] = [];
-      const locations: ParcelStatusLocation[] = [];
+      const photoObjects: ParcelItemPhoto[] =
+        photoMode === 'none'
+          ? []
+          : itemPhotos.map((ph) => {
+              const thumbKey = ph.thumbnail_path || ph.storage_path;
+              const thumbUrl = signedMap.get(thumbKey) || '';
+              const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
+              return {
+                id: ph.id,
+                url: fullUrl,
+                thumbnail_url: thumbUrl,
+                storage_path: ph.storage_path,
+                thumbnail_path: ph.thumbnail_path || undefined,
+              };
+            });
 
-      let totalStored = 0;
-      let totalPacked = 0;
-      let totalInTransit = 0;
-      let totalDelivered = 0;
+      const itemBoxRows = pBoxItems.filter((bi) => !bi.parcel_item_id || bi.parcel_item_id === it.id);
+      const itemLooseRows = pLooseItems.filter((li) => !li.parcel_item_id || li.parcel_item_id === it.id);
 
-      for (const it of pItems) {
-        const subName = it.sub_name_id ? subNameMap.get(it.sub_name_id) || null : null;
-        const itemPhotos = pPhotos.filter((ph) => ph.parcel_item_id === it.id);
+      let itemPacked = 0;
+      let itemInTransit = 0;
+      let itemDelivered = 0;
+      const itemLocations: ParcelStatusLocation[] = [];
 
-        const photoObjects: ParcelItemPhoto[] = itemPhotos.map((ph) => {
-          const thumbKey = ph.thumbnail_path || ph.storage_path;
-          const thumbUrl = signedMap.get(thumbKey) || '';
-          const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
-          return {
-            id: ph.id,
-            url: fullUrl,
-            thumbnail_url: thumbUrl,
-            storage_path: ph.storage_path,
-            thumbnail_path: ph.thumbnail_path || undefined,
-          };
-        });
+      for (const bi of itemBoxRows) {
+        const box = unwrapOne(bi.box);
+        if (!box) continue;
+        const qty = toNum(bi.qty);
+        let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        let courierLabel = '';
 
-        const itemBoxRows = pBoxItems.filter((bi) => !bi.parcel_item_id || bi.parcel_item_id === it.id);
-        const itemLooseRows = pLooseItems.filter((li) => !li.parcel_item_id || li.parcel_item_id === it.id);
-
-        let itemPacked = 0;
-        let itemInTransit = 0;
-        let itemDelivered = 0;
-        const itemLocations: ParcelStatusLocation[] = [];
-
-        for (const bi of itemBoxRows) {
-          const box = boxMap.get(bi.box_id as string);
-          if (!box) continue;
-          const qty = toNum(bi.qty);
-          let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
-          let courierLabel = '';
-
-          if (box.courier_id) {
-            const courier = courierMap.get(box.courier_id);
-            if (courier) {
-              courierLabel = ` • Truck: ${courier.truck_no}`;
-              if (courier.status === 'in_transit') status = 'in_transit';
-              else if (courier.status === 'delivered') status = 'delivered';
-            }
-          }
-
-          if (status === 'packed') itemPacked += qty;
-          else if (status === 'in_transit') itemInTransit += qty;
-          else if (status === 'delivered') itemDelivered += qty;
-
-          const loc: ParcelStatusLocation = {
-            type: 'box',
-            id: box.id,
-            code: box.box_code,
-            label: `${box.box_code}${courierLabel}`,
-            item_name: it.item_name || it.name_on_parcel,
-            qty,
-            status,
-          };
-          locations.push(loc);
-          itemLocations.push(loc);
-        }
-
-        for (const li of itemLooseRows) {
-          const courier = courierMap.get(li.courier_id as string);
-          if (!courier) continue;
-          const qty = toNum(li.qty);
-          let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        const courier = unwrapOne(box.courier);
+        if (courier) {
+          courierLabel = ` • Truck: ${courier.truck_no}`;
           if (courier.status === 'in_transit') status = 'in_transit';
           else if (courier.status === 'delivered') status = 'delivered';
-
-          if (status === 'packed') itemPacked += qty;
-          else if (status === 'in_transit') itemInTransit += qty;
-          else if (status === 'delivered') itemDelivered += qty;
-
-          const loc: ParcelStatusLocation = {
-            type: 'courier',
-            id: courier.id,
-            code: courier.courier_code,
-            label: `Truck: ${courier.truck_no}`,
-            item_name: it.item_name || it.name_on_parcel,
-            qty,
-            status,
-          };
-          locations.push(loc);
-          itemLocations.push(loc);
+        } else if (box.status === 'in_transit') {
+          status = 'in_transit';
+        } else if (box.status === 'delivered') {
+          status = 'delivered';
         }
 
-        const isReturned = p.status === 'to_be_returned' || p.status === 'returned';
-        const itemStored = isReturned
-          ? 0
-          : Math.max(0, (it.qty || 1) - (itemPacked + itemInTransit + itemDelivered));
+        if (status === 'packed') itemPacked += qty;
+        else if (status === 'in_transit') itemInTransit += qty;
+        else if (status === 'delivered') itemDelivered += qty;
 
-        totalStored += itemStored;
-        totalPacked += itemPacked;
-        totalInTransit += itemInTransit;
-        totalDelivered += itemDelivered;
-
-        enrichedItems.push({
-          ...it,
-          item_name: it.item_name || '',
-          sub_name: subName,
-          photos_count: itemPhotos.length,
-          photo_urls: photoObjects.map((po) => po.url),
-          thumbnail_urls: photoObjects.map((po) => po.thumbnail_url || po.url),
-          photos: photoObjects,
-          stored_qty: itemStored,
-          packed_qty: itemPacked,
-          in_transit_qty: itemInTransit,
-          delivered_qty: itemDelivered,
-          locations: itemLocations,
-        });
+        const loc: ParcelStatusLocation = {
+          type: 'box',
+          id: box.id,
+          code: box.box_code,
+          label: `${box.box_code}${courierLabel}`,
+          item_name: it.item_name || it.name_on_parcel,
+          qty,
+          status,
+        };
+        locations.push(loc);
+        itemLocations.push(loc);
       }
 
-      const calculatedTotalQty = p.total_qty ?? pItems.reduce((s, it) => s + (it.qty || 0), 0);
-      const calculatedTotalWeight = p.total_weight_kg ?? pItems.reduce((s, it) => s + (it.weight_kg || 0), 0);
+      for (const li of itemLooseRows) {
+        const courier = unwrapOne(li.courier);
+        if (!courier) continue;
+        const qty = toNum(li.qty);
+        let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        if (courier.status === 'in_transit') status = 'in_transit';
+        else if (courier.status === 'delivered') status = 'delivered';
 
-      const breakdown: ParcelStatusBreakdown = {
-        stored_qty: totalStored,
-        packed_qty: totalPacked,
-        in_transit_qty: totalInTransit,
-        delivered_qty: totalDelivered,
-        locations,
-      };
+        if (status === 'packed') itemPacked += qty;
+        else if (status === 'in_transit') itemInTransit += qty;
+        else if (status === 'delivered') itemDelivered += qty;
 
-      let primaryStatus: ParcelStatus = p.status || 'stored';
-      if (p.status === 'to_be_returned' || p.status === 'returned') {
-        primaryStatus = p.status;
-      } else if (breakdown.delivered_qty === calculatedTotalQty && calculatedTotalQty > 0) {
-        primaryStatus = 'delivered';
-      } else if (breakdown.in_transit_qty > 0) {
-        primaryStatus = 'in_transit';
-      } else if (breakdown.packed_qty > 0) {
-        primaryStatus = 'packed';
-      } else {
-        primaryStatus = 'stored';
+        const loc: ParcelStatusLocation = {
+          type: 'courier',
+          id: courier.id,
+          code: courier.courier_code,
+          label: `Truck: ${courier.truck_no}`,
+          item_name: it.item_name || it.name_on_parcel,
+          qty,
+          status,
+        };
+        locations.push(loc);
+        itemLocations.push(loc);
       }
 
-      return {
-        ...p,
-        total_qty: calculatedTotalQty,
-        total_weight_kg: Number(calculatedTotalWeight.toFixed(2)),
-        status: primaryStatus,
-        customer,
-        items: enrichedItems,
-        photos_count: pPhotos.length,
-        breakdown,
-      };
-    });
+      const isReturned = p.status === 'to_be_returned' || p.status === 'returned';
+      const itemStored = isReturned
+        ? 0
+        : Math.max(0, (it.qty || 1) - (itemPacked + itemInTransit + itemDelivered));
+
+      totalStored += itemStored;
+      totalPacked += itemPacked;
+      totalInTransit += itemInTransit;
+      totalDelivered += itemDelivered;
+
+      enrichedItems.push({
+        id: it.id,
+        parcel_id: it.parcel_id,
+        item_index: it.item_index,
+        item_name: it.item_name || '',
+        sub_name_id: it.sub_name_id,
+        name_on_parcel: it.name_on_parcel,
+        qty: it.qty,
+        weight_per_piece_kg: it.weight_per_piece_kg,
+        weight_kg: it.weight_kg,
+        length_cm: it.length_cm,
+        width_cm: it.width_cm,
+        height_cm: it.height_cm,
+        created_at: it.created_at,
+        sub_name: subName,
+        photos_count: itemPhotos.length,
+        photo_urls: photoObjects.map((po) => po.url),
+        thumbnail_urls: photoObjects.map((po) => po.thumbnail_url || po.url),
+        photos: photoObjects,
+        stored_qty: itemStored,
+        packed_qty: itemPacked,
+        in_transit_qty: itemInTransit,
+        delivered_qty: itemDelivered,
+        locations: itemLocations,
+      });
+    }
+
+    const calculatedTotalQty = p.total_qty ?? pItems.reduce((s, it) => s + (it.qty || 0), 0);
+    const calculatedTotalWeight = p.total_weight_kg ?? pItems.reduce((s, it) => s + (it.weight_kg || 0), 0);
+
+    const breakdown: ParcelStatusBreakdown = {
+      stored_qty: totalStored,
+      packed_qty: totalPacked,
+      in_transit_qty: totalInTransit,
+      delivered_qty: totalDelivered,
+      locations,
+    };
+
+    let primaryStatus: ParcelStatus = p.status || 'stored';
+    if (p.status === 'to_be_returned' || p.status === 'returned') {
+      primaryStatus = p.status;
+    } else if (breakdown.delivered_qty === calculatedTotalQty && calculatedTotalQty > 0) {
+      primaryStatus = 'delivered';
+    } else if (breakdown.in_transit_qty > 0) {
+      primaryStatus = 'in_transit';
+    } else if (breakdown.packed_qty > 0) {
+      primaryStatus = 'packed';
+    } else {
+      primaryStatus = 'stored';
+    }
+
+    return {
+      ...p,
+      total_qty: calculatedTotalQty,
+      total_weight_kg: Number(calculatedTotalWeight.toFixed(2)),
+      status: primaryStatus,
+      customer,
+      items: enrichedItems,
+      photos_count: pPhotos.length,
+      breakdown,
+    };
   }
 
-  /**
-   * Lightweight photo-only enrichment for an already-hydrated page of parcels.
-   * Avoids re-fetching customers, parcel_items, box_items, boxes, and couriers.
-   */
-  private async attachParcelPhotos(
-    parcels: ParcelWithDetails[],
-    photoMode: 'thumbnail' | 'full'
+  private async hydrateNestedParcels(
+    rows: RawNestedParcel[],
+    photoMode: PhotoSignMode
   ): Promise<ParcelWithDetails[]> {
-    if (parcels.length === 0) return [];
-    const parcelIds = parcels.map((p) => p.id);
-    const { data: photosData, error: phErr } = await this.sb
-      .from('parcel_photos')
-      .select(COLS.PARCEL_PHOTO)
-      .in('parcel_id', parcelIds);
-
-    if (phErr) throw new Error(phErr.message);
-    const rawPhotos = (photosData || []) as RawPhotoRow[];
-    if (rawPhotos.length === 0) return parcels;
-
+    if (rows.length === 0) return [];
     const pathsToSign: string[] = [];
-    if (photoMode === 'thumbnail') {
-      for (const ph of rawPhotos) {
-        pathsToSign.push(ph.thumbnail_path || ph.storage_path);
-      }
-    } else {
-      for (const ph of rawPhotos) {
-        pathsToSign.push(ph.storage_path);
-        if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
+    if (photoMode !== 'none') {
+      for (const row of rows) {
+        collectPhotoPaths(asArray(row.parcel_photos), photoMode, pathsToSign);
       }
     }
-    const signedMap = await this.signPathsBatch(pathsToSign);
-
-    const photosByParcel = new Map<string, RawPhotoRow[]>();
-    for (const ph of rawPhotos) {
-      if (!ph.parcel_id) continue;
-      const arr = photosByParcel.get(ph.parcel_id) || [];
-      arr.push(ph);
-      photosByParcel.set(ph.parcel_id, arr);
-    }
-
-    return parcels.map((p) => {
-      const pPhotos = photosByParcel.get(p.id) || [];
-      if (pPhotos.length === 0) return p;
-      const enrichedItems = p.items.map((it) => {
-        const itemPhotos = pPhotos.filter((ph) => ph.parcel_item_id === it.id);
-        const photoObjects: ParcelItemPhoto[] = itemPhotos.map((ph) => {
-          const thumbKey = ph.thumbnail_path || ph.storage_path;
-          const thumbUrl = signedMap.get(thumbKey) || '';
-          const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
-          return {
-            id: ph.id,
-            url: fullUrl,
-            thumbnail_url: thumbUrl,
-            storage_path: ph.storage_path,
-            thumbnail_path: ph.thumbnail_path || undefined,
-          };
-        });
-        return {
-          ...it,
-          photos_count: itemPhotos.length,
-          photo_urls: photoObjects.map((po) => po.url),
-          thumbnail_urls: photoObjects.map((po) => po.thumbnail_url || po.url),
-          photos: photoObjects,
-        };
-      });
-      return {
-        ...p,
-        items: enrichedItems,
-        photos_count: pPhotos.length,
-      };
-    });
+    const signedMap =
+      pathsToSign.length > 0 ? await this.signPathsBatch(pathsToSign) : new Map<string, string>();
+    return rows.map((r) => this.mapNestedParcelSync(r, photoMode, signedMap));
   }
 
   // --------------------------------------------------------------------------
@@ -1060,171 +1030,168 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-    let query = this.sb
-      .from('parcels')
-      .select(COLS.PARCEL)
-      .order(customerId ? 'received_at' : 'created_at', { ascending: false });
+      // 1 SINGLE PostgREST nested query fetches parcels + customers + items + photos + box/courier links!
+      let query = this.sb
+        .from('parcels')
+        .select(SELECT_PARCEL_WITH_PHOTOS)
+        .order(customerId ? 'received_at' : 'created_at', { ascending: false });
 
-    if (customerId) {
-      query = query.eq('customer_id', customerId);
-    }
-
-    // Apply Postgres date window filter when searching is empty and a specific date is selected
-    if (!q && date !== 'all') {
-      const start = new Date(`${date}T00:00:00`);
-      const end = new Date(`${date}T23:59:59.999`);
-      if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
-        query = query.gte('received_at', start.toISOString()).lte('received_at', end.toISOString());
+      if (customerId) {
+        query = query.eq('customer_id', customerId);
       }
-    }
 
-    const { data: rawRows, error } = await query;
-    if (error) throw new Error(error.message);
-
-    const rawParcels = (rawRows || []) as Parcel[];
-
-    // Fast path: when all candidate rows already fit on one page (common daily view),
-    // hydrate metadata + thumbnail URLs in a SINGLE pass (zero second hydration!).
-    const singlePassWithThumbnails = rawParcels.length <= limit && offset === 0;
-    let candidates = await this.hydrateParcels(
-      rawParcels,
-      singlePassWithThumbnails ? 'thumbnail' : 'none'
-    );
-
-    if (q) {
-      candidates = candidates.filter((p) => {
-        const codeMatch = p.parcel_code.toLowerCase().includes(q);
-        const custMatch = p.customer?.name.toLowerCase().includes(q);
-        const custCodeMatch = p.customer?.code.toLowerCase().includes(q);
-        const phoneMatch = p.customer?.phone?.toLowerCase().includes(q);
-        const itemMatch = p.items?.some(
-          (it) =>
-            it.item_name?.toLowerCase().includes(q) ||
-            it.name_on_parcel.toLowerCase().includes(q)
-        );
-
-        let statusMatch = false;
-        if (q === 'stored' && ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored')) {
-          statusMatch = true;
-        } else if (q === 'packed' && ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed')) {
-          statusMatch = true;
-        } else if (
-          (q === 'transit' || q === 'in transit') &&
-          ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit')
-        ) {
-          statusMatch = true;
-        } else if (
-          q === 'delivered' &&
-          (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0)
-        ) {
-          statusMatch = true;
-        } else if (
-          (q === 'return' || q === 'returned' || q === 'to return' || q === 'to be returned') &&
-          (p.status === 'to_be_returned' || p.status === 'returned')
-        ) {
-          statusMatch = true;
-        } else if (p.status.toLowerCase().includes(q)) {
-          statusMatch = true;
+      // Apply Postgres date window filter when searching is empty and a specific date is selected
+      if (!q && date !== 'all') {
+        const start = new Date(`${date}T00:00:00`);
+        const end = new Date(`${date}T23:59:59.999`);
+        if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
+          query = query.gte('received_at', start.toISOString()).lte('received_at', end.toISOString());
         }
-
-        return codeMatch || custMatch || custCodeMatch || phoneMatch || itemMatch || statusMatch;
-      });
-    }
-
-    const counts: ParcelTabCounts = {
-      all: candidates.length,
-      stored: 0,
-      packed: 0,
-      in_transit: 0,
-      delivered: 0,
-      to_be_returned: 0,
-      returned: 0,
-    };
-
-    for (const p of candidates) {
-      if (
-        ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
-        p.status !== 'to_be_returned' &&
-        p.status !== 'returned'
-      ) {
-        counts.stored += 1;
       }
-      if ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed') counts.packed += 1;
-      if ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit') counts.in_transit += 1;
-      if (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0) counts.delivered += 1;
-      if (p.status === 'to_be_returned') counts.to_be_returned += 1;
-      if (p.status === 'returned') counts.returned += 1;
-    }
 
-    let matched = candidates;
-    if (status) {
-      matched = candidates.filter((p) => {
-        if (status === 'to_be_returned') return p.status === 'to_be_returned';
-        if (status === 'returned') return p.status === 'returned';
-        if (status === 'stored') {
-          return (
-            ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
-            p.status !== 'to_be_returned' &&
-            p.status !== 'returned'
+      const { data: rawRows, error } = await query;
+      if (error) throw new Error(error.message);
+
+      const nestedRows = (rawRows || []) as unknown as RawNestedParcel[];
+      const rawById = new Map<string, RawNestedParcel>(nestedRows.map((r) => [r.id, r]));
+      const emptySigned = new Map<string, string>();
+
+      // Compute metadata, breakdowns, search & exact tab counts synchronously in memory (0 extra DB calls!)
+      let candidates = nestedRows.map((r) => this.mapNestedParcelSync(r, 'none', emptySigned));
+
+      if (q) {
+        candidates = candidates.filter((p) => {
+          const codeMatch = p.parcel_code.toLowerCase().includes(q);
+          const custMatch = p.customer?.name.toLowerCase().includes(q);
+          const custCodeMatch = p.customer?.code.toLowerCase().includes(q);
+          const phoneMatch = p.customer?.phone?.toLowerCase().includes(q);
+          const itemMatch = p.items?.some(
+            (it) =>
+              it.item_name?.toLowerCase().includes(q) ||
+              it.name_on_parcel.toLowerCase().includes(q)
           );
+
+          let statusMatch = false;
+          if (q === 'stored' && ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored')) {
+            statusMatch = true;
+          } else if (q === 'packed' && ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed')) {
+            statusMatch = true;
+          } else if (
+            (q === 'transit' || q === 'in transit') &&
+            ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit')
+          ) {
+            statusMatch = true;
+          } else if (
+            q === 'delivered' &&
+            (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0)
+          ) {
+            statusMatch = true;
+          } else if (
+            (q === 'return' || q === 'returned' || q === 'to return' || q === 'to be returned') &&
+            (p.status === 'to_be_returned' || p.status === 'returned')
+          ) {
+            statusMatch = true;
+          } else if (p.status.toLowerCase().includes(q)) {
+            statusMatch = true;
+          }
+
+          return codeMatch || custMatch || custCodeMatch || phoneMatch || itemMatch || statusMatch;
+        });
+      }
+
+      const counts: ParcelTabCounts = {
+        all: candidates.length,
+        stored: 0,
+        packed: 0,
+        in_transit: 0,
+        delivered: 0,
+        to_be_returned: 0,
+        returned: 0,
+      };
+
+      for (const p of candidates) {
+        if (
+          ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
+          p.status !== 'to_be_returned' &&
+          p.status !== 'returned'
+        ) {
+          counts.stored += 1;
         }
-        if (status === 'packed') return (p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed';
-        if (status === 'in_transit') return (p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit';
-        if (status === 'delivered') return p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0;
-        return p.status === status;
-      });
-    }
+        if ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed') counts.packed += 1;
+        if ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit') counts.in_transit += 1;
+        if (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0) counts.delivered += 1;
+        if (p.status === 'to_be_returned') counts.to_be_returned += 1;
+        if (p.status === 'returned') counts.returned += 1;
+      }
 
-    const total = matched.length;
-    const totalPieces = matched.reduce((sum, p) => sum + (p.total_qty || 0), 0);
-    const totalWeightKg = Number(
-      matched.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0).toFixed(2)
-    );
+      let matched = candidates;
+      if (status) {
+        matched = candidates.filter((p) => {
+          if (status === 'to_be_returned') return p.status === 'to_be_returned';
+          if (status === 'returned') return p.status === 'returned';
+          if (status === 'stored') {
+            return (
+              ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
+              p.status !== 'to_be_returned' &&
+              p.status !== 'returned'
+            );
+          }
+          if (status === 'packed') return (p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed';
+          if (status === 'in_transit') return (p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit';
+          if (status === 'delivered') return p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0;
+          return p.status === status;
+        });
+      }
 
-    const pageSlice = matched.slice(offset, offset + limit);
+      const total = matched.length;
+      const totalPieces = matched.reduce((sum, p) => sum + (p.total_qty || 0), 0);
+      const totalWeightKg = Number(
+        matched.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0).toFixed(2)
+      );
 
-    // If not already hydrated with thumbnails in single pass, attach ONLY thumbnail photos
-    // to these <= 15 already-hydrated parcels (no redundant DB re-hydration!)
-    const items = singlePassWithThumbnails
-      ? pageSlice
-      : await this.attachParcelPhotos(pageSlice, 'thumbnail');
+      // Sign ONLY thumbnail URLs for the <= 15 parcels on this page in ONE batch call (0 calls if cached!)
+      const pageRaw = matched
+        .slice(offset, offset + limit)
+        .map((p) => rawById.get(p.id)!)
+        .filter(Boolean);
+      const items = await this.hydrateNestedParcels(pageRaw, 'thumbnail');
 
-    return {
-      items,
-      total,
-      hasMore: offset + items.length < total,
-      counts,
-      totalPieces,
-      totalWeightKg,
-    };
+      return {
+        items,
+        total,
+        hasMore: offset + items.length < total,
+        counts,
+        totalPieces,
+        totalWeightKg,
+      };
     });
   }
 
   async getParcelById(id: string): Promise<ParcelWithDetails | null> {
     const { data, error } = await this.sb
       .from('parcels')
-      .select(COLS.PARCEL)
+      .select(SELECT_PARCEL_WITH_PHOTOS)
       .eq('id', id)
       .maybeSingle();
 
     if (error) throw new Error(error.message);
     if (!data) return null;
 
-    // Detail view: batch-sign FULL resolution photos on demand
-    const hydrated = await this.hydrateParcels([data as Parcel], 'full');
+    // Detail view: 1 nested DB query + batch-sign FULL resolution photos on demand
+    const hydrated = await this.hydrateNestedParcels([data as unknown as RawNestedParcel], 'full');
     return hydrated[0] || null;
   }
 
   async getParcelByCode(code: string): Promise<ParcelWithDetails | null> {
     const { data, error } = await this.sb
       .from('parcels')
-      .select(COLS.PARCEL)
+      .select(SELECT_PARCEL_WITH_PHOTOS)
       .eq('parcel_code', code.trim().toUpperCase())
       .maybeSingle();
 
     if (error) throw new Error(error.message);
     if (!data) return null;
-    const hydrated = await this.hydrateParcels([data as Parcel], 'full');
+    const hydrated = await this.hydrateNestedParcels([data as unknown as RawNestedParcel], 'full');
     return hydrated[0] || null;
   }
 
@@ -1701,136 +1668,185 @@ export class SupabaseRepository implements IRepository {
   }
 
   // --------------------------------------------------------------------------
-  // Boxes (Repacking)
+  // Boxes (Repacking) — Single-Request PostgREST Nested Joins
   // --------------------------------------------------------------------------
-  private async hydrateBoxes(
-    rawBoxes: Box[],
+  private buildEmbeddedParcelAndItem(
+    rawParcel: (Parcel & { customer?: Customer | Customer[] | null }) | null,
+    rawItem: RawNestedParcelItem | null,
+    qty: number,
     photoMode: PhotoSignMode,
-    knownCouriers?: Map<string, Courier>
-  ): Promise<BoxWithDetails[]> {
-    if (rawBoxes.length === 0) return [];
+    signedMap: Map<string, string>
+  ): { parcel: ParcelWithDetails; item: ParcelItemWithDetails; weightKg: number } | null {
+    if (!rawParcel || !rawItem) return null;
+    const customer = unwrapOne(rawParcel.customer) || undefined;
+    const subName = unwrapOne(rawItem.sub_name);
+    const itemPhotos = asArray(rawItem.parcel_photos);
 
-    const boxIds = rawBoxes.map((b) => b.id);
-    const courierIds = Array.from(new Set(rawBoxes.map((b) => b.courier_id).filter(Boolean) as string[]));
-    const missingCourierIds = knownCouriers
-      ? courierIds.filter((id) => !knownCouriers.has(id))
-      : courierIds;
-
-    const [
-      { data: fetchedCouriersData },
-      { data: boxItemsData, error: biErr },
-      { data: boxPhotosData, error: bpErr },
-    ] = await Promise.all([
-      missingCourierIds.length > 0
-        ? this.sb.from('couriers').select(COLS.COURIER).in('id', missingCourierIds)
-        : Promise.resolve({ data: [] }),
-      this.sb.from('box_items').select(COLS.BOX_ITEM).in('box_id', boxIds),
+    const photoObjects: ParcelItemPhoto[] =
       photoMode === 'none'
-        ? Promise.resolve({ data: [], error: null })
-        : this.sb.from('box_photos').select(COLS.BOX_PHOTO).in('box_id', boxIds),
-    ]);
+        ? []
+        : itemPhotos.map((ph) => {
+            const thumbKey = ph.thumbnail_path || ph.storage_path;
+            const thumbUrl = signedMap.get(thumbKey) || '';
+            const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
+            return {
+              id: ph.id,
+              url: fullUrl,
+              thumbnail_url: thumbUrl,
+              storage_path: ph.storage_path,
+              thumbnail_path: ph.thumbnail_path || undefined,
+            };
+          });
 
-    if (biErr) throw new Error(biErr.message);
-    if (bpErr) throw new Error(bpErr.message);
+    const weightPerPiece = toNum(rawItem.weight_per_piece_kg);
+    const enrichedItem: ParcelItemWithDetails = {
+      id: rawItem.id,
+      parcel_id: rawItem.parcel_id,
+      item_index: rawItem.item_index,
+      item_name: rawItem.item_name || '',
+      sub_name_id: rawItem.sub_name_id,
+      name_on_parcel: rawItem.name_on_parcel,
+      qty: toNum(rawItem.qty),
+      weight_per_piece_kg: weightPerPiece,
+      weight_kg: toNum(rawItem.weight_kg),
+      length_cm: toNum(rawItem.length_cm),
+      width_cm: toNum(rawItem.width_cm),
+      height_cm: toNum(rawItem.height_cm),
+      created_at: rawItem.created_at,
+      sub_name: subName,
+      photos_count: itemPhotos.length,
+      photo_urls: photoObjects.map((po) => po.url),
+      thumbnail_urls: photoObjects.map((po) => po.thumbnail_url || po.url),
+      photos: photoObjects,
+      stored_qty: 0,
+      packed_qty: qty,
+      in_transit_qty: 0,
+      delivered_qty: 0,
+      locations: [],
+    };
 
-    const boxMap = new Map<string, Box>(rawBoxes.map((b) => [b.id, b]));
-    const courierMap = new Map<string, Courier>(knownCouriers ? Array.from(knownCouriers.entries()) : []);
-    for (const c of (fetchedCouriersData || []) as Courier[]) {
-      courierMap.set(c.id, c);
+    const parcel: ParcelWithDetails = {
+      id: rawParcel.id,
+      parcel_code: rawParcel.parcel_code,
+      customer_id: rawParcel.customer_id,
+      received_at: rawParcel.received_at,
+      total_qty: toNum(rawParcel.total_qty),
+      total_weight_kg: toNum(rawParcel.total_weight_kg),
+      status: rawParcel.status,
+      created_by: rawParcel.created_by,
+      created_at: rawParcel.created_at,
+      customer,
+      items: [enrichedItem],
+      photos_count: itemPhotos.length,
+      breakdown: {
+        stored_qty: 0,
+        packed_qty: qty,
+        in_transit_qty: 0,
+        delivered_qty: 0,
+        locations: [],
+      },
+    };
+
+    return {
+      parcel,
+      item: enrichedItem,
+      weightKg: Number((qty * weightPerPiece).toFixed(2)),
+    };
+  }
+
+  private collectBoxPhotoPaths(row: RawNestedBox, photoMode: PhotoSignMode, out: string[]): void {
+    if (photoMode === 'none') return;
+    collectPhotoPaths(asArray(row.box_photos), photoMode, out);
+    for (const bi of asArray(row.box_items)) {
+      const it = unwrapOne(bi.item);
+      if (it) collectPhotoPaths(asArray(it.parcel_photos), photoMode, out);
     }
+  }
 
-    const rawBoxPhotos = (boxPhotosData || []) as RawPhotoRow[];
-    const pathsToSign: string[] = [];
-    if (photoMode === 'thumbnail') {
-      for (const ph of rawBoxPhotos) pathsToSign.push(ph.thumbnail_path || ph.storage_path);
-    } else if (photoMode === 'full') {
-      for (const ph of rawBoxPhotos) {
-        pathsToSign.push(ph.storage_path);
-        if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
-      }
-    }
+  private mapNestedBoxSync(
+    raw: RawNestedBox,
+    photoMode: PhotoSignMode,
+    signedMap: Map<string, string>,
+    overrideCourier?: Courier | null
+  ): BoxWithDetails {
+    const courier = overrideCourier !== undefined ? overrideCourier : unwrapOne(raw.courier);
+    const bItems = asArray(raw.box_items);
+    const bPhotos = asArray(raw.box_photos);
 
-    const parcelIds = Array.from(new Set((boxItemsData || []).map((bi) => bi.parcel_id as string)));
+    const items: BoxItemWithParcel[] = [];
+    let totalPieces = 0;
+    let totalWeight = 0;
 
-    // Run box photo URL signing IN PARALLEL with fetching & hydrating contained parcels
-    // (passing known boxes & couriers so hydrateParcels makes ZERO duplicate box/courier queries!)
-    const [hydratedParcels, signedMap] = await Promise.all([
-      parcelIds.length > 0
-        ? this.sb
-            .from('parcels')
-            .select(COLS.PARCEL)
-            .in('id', parcelIds)
-            .then(({ data: rawParcels }) =>
-              this.hydrateParcels((rawParcels || []) as Parcel[], photoMode, {
-                boxes: boxMap,
-                couriers: courierMap,
-              })
-            )
-        : Promise.resolve([] as ParcelWithDetails[]),
-      photoMode === 'none' || pathsToSign.length === 0
-        ? Promise.resolve(new Map<string, string>())
-        : this.signPathsBatch(pathsToSign),
-    ]);
+    for (const bi of bItems) {
+      const qty = toNum(bi.qty);
+      const built = this.buildEmbeddedParcelAndItem(
+        unwrapOne(bi.parcel),
+        unwrapOne(bi.item),
+        qty,
+        photoMode,
+        signedMap
+      );
+      if (!built) continue;
+      totalPieces += qty;
+      totalWeight += built.weightKg;
 
-    const parcelMap = new Map<string, ParcelWithDetails>(hydratedParcels.map((p) => [p.id, p]));
-
-    return rawBoxes.map((b) => {
-      const courier = b.courier_id ? courierMap.get(b.courier_id) || null : null;
-      const bItems = (boxItemsData || []).filter((bi) => bi.box_id === b.id);
-      const bPhotos = rawBoxPhotos.filter((ph) => ph.box_id === b.id);
-
-      const items: BoxItemWithParcel[] = [];
-      let totalPieces = 0;
-      let totalWeight = 0;
-
-      for (const bi of bItems) {
-        const parcel = parcelMap.get(bi.parcel_id as string);
-        if (!parcel) continue;
-        const specificItem =
-          parcel.items.find((it) => it.id === bi.parcel_item_id) || parcel.items[0];
-        if (!specificItem) continue;
-
-        const qty = toNum(bi.qty);
-        const itemWeight = Number((qty * specificItem.weight_per_piece_kg).toFixed(2));
-        totalPieces += qty;
-        totalWeight += itemWeight;
-
-        items.push({
-          id: bi.id as string,
-          parcel_id: parcel.id,
-          parcel_item_id: specificItem.id,
-          parcel,
-          item: specificItem,
-          qty,
-          weight_kg: itemWeight,
-        });
-      }
-
-      const photoObjs: BoxPhotoWithUrl[] = bPhotos.map((ph) => {
-        const thumbUrl = signedMap.get(ph.thumbnail_path || ph.storage_path) || '';
-        const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
-        return {
-          id: ph.id,
-          box_id: b.id,
-          blob: new Blob(),
-          created_at: ph.created_at,
-          url: fullUrl,
-          thumbnail_url: thumbUrl,
-        };
+      items.push({
+        id: bi.id,
+        parcel_id: built.parcel.id,
+        parcel_item_id: built.item.id,
+        parcel: built.parcel,
+        item: built.item,
+        qty,
+        weight_kg: built.weightKg,
       });
+    }
 
-      return {
-        ...b,
-        courier,
-        items,
-        parcels_count: items.length,
-        total_pieces: totalPieces,
-        total_weight_kg: Number(totalWeight.toFixed(2)),
-        photos: photoObjs,
-        photo_urls: photoObjs.map((p) => p.url),
-        thumbnail_urls: photoObjs.map((p) => p.thumbnail_url || p.url),
-      };
-    });
+    const photoObjs: BoxPhotoWithUrl[] =
+      photoMode === 'none'
+        ? []
+        : bPhotos.map((ph) => {
+            const thumbUrl = signedMap.get(ph.thumbnail_path || ph.storage_path) || '';
+            const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
+            return {
+              id: ph.id,
+              box_id: raw.id,
+              blob: new Blob(),
+              created_at: ph.created_at,
+              url: fullUrl,
+              thumbnail_url: thumbUrl,
+            };
+          });
+
+    return {
+      id: raw.id,
+      box_code: raw.box_code,
+      status: raw.status,
+      courier_id: raw.courier_id,
+      created_by: raw.created_by,
+      created_at: raw.created_at,
+      courier,
+      items,
+      parcels_count: items.length,
+      total_pieces: totalPieces,
+      total_weight_kg: Number(totalWeight.toFixed(2)),
+      photos: photoObjs,
+      photo_urls: photoObjs.map((p) => p.url),
+      thumbnail_urls: photoObjs.map((p) => p.thumbnail_url || p.url),
+    };
+  }
+
+  private async hydrateNestedBoxes(
+    rows: RawNestedBox[],
+    photoMode: PhotoSignMode
+  ): Promise<BoxWithDetails[]> {
+    if (rows.length === 0) return [];
+    const pathsToSign: string[] = [];
+    if (photoMode !== 'none') {
+      for (const row of rows) this.collectBoxPhotoPaths(row, photoMode, pathsToSign);
+    }
+    const signedMap =
+      pathsToSign.length > 0 ? await this.signPathsBatch(pathsToSign) : new Map<string, string>();
+    return rows.map((r) => this.mapNestedBoxSync(r, photoMode, signedMap));
   }
 
   async getBoxes(): Promise<BoxWithDetails[]> {
@@ -1849,81 +1865,88 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-    let query = this.sb
-      .from('boxes')
-      .select(COLS.BOX)
-      .order('created_at', { ascending: false });
+      // 1 SINGLE PostgREST nested query fetches boxes + courier + box_photos + box_items + parcels + customers + items + item photos!
+      let query = this.sb
+        .from('boxes')
+        .select(SELECT_BOX_WITH_PHOTOS)
+        .order('created_at', { ascending: false });
 
-    if (!q && date !== 'all') {
-      const start = new Date(`${date}T00:00:00`);
-      const end = new Date(`${date}T23:59:59.999`);
-      if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
-        query = query.gte('created_at', start.toISOString()).lte('created_at', end.toISOString());
+      if (!q && date !== 'all') {
+        const start = new Date(`${date}T00:00:00`);
+        const end = new Date(`${date}T23:59:59.999`);
+        if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
+          query = query.gte('created_at', start.toISOString()).lte('created_at', end.toISOString());
+        }
       }
-    }
 
-    const { data: rawRows, error } = await query;
-    if (error) throw new Error(error.message);
-    const rawBoxes = (rawRows || []) as Box[];
+      const { data: rawRows, error } = await query;
+      if (error) throw new Error(error.message);
+      const nestedRows = (rawRows || []) as unknown as RawNestedBox[];
 
-    if (!q) {
-      const total = rawBoxes.length;
-      const pageRaw = rawBoxes.slice(offset, offset + limit);
-      const items = await this.hydrateBoxes(pageRaw, 'thumbnail');
-      return { items, total, hasMore: offset + items.length < total };
-    }
+      if (!q) {
+        const total = nestedRows.length;
+        const pageRaw = nestedRows.slice(offset, offset + limit);
+        const items = await this.hydrateNestedBoxes(pageRaw, 'thumbnail');
+        return { items, total, hasMore: offset + items.length < total };
+      }
 
-    const rawMap = new Map<string, Box>(rawBoxes.map((b) => [b.id, b]));
-    const allMeta = await this.hydrateBoxes(rawBoxes, 'none');
-    const matched = allMeta.filter((b) => {
-      const matchesCode = b.box_code.toLowerCase().includes(q);
-      const matchesCourier =
-        b.courier?.truck_no?.toLowerCase().includes(q) ||
-        b.courier?.courier_code?.toLowerCase().includes(q);
-      const matchesItem = (b.items || []).some((it) => {
-        const pCode = it.parcel?.parcel_code?.toLowerCase() || '';
-        const cName = it.parcel?.customer?.name?.toLowerCase() || '';
-        const cCode = it.parcel?.customer?.code?.toLowerCase() || '';
-        const itName = it.item?.item_name?.toLowerCase() || '';
-        const rName = it.item?.name_on_parcel?.toLowerCase() || '';
-        return (
-          pCode.includes(q) ||
-          cName.includes(q) ||
-          cCode.includes(q) ||
-          itName.includes(q) ||
-          rName.includes(q)
-        );
+      const rawById = new Map<string, RawNestedBox>(nestedRows.map((b) => [b.id, b]));
+      const emptySigned = new Map<string, string>();
+      const allMeta = nestedRows.map((b) => this.mapNestedBoxSync(b, 'none', emptySigned));
+
+      const matched = allMeta.filter((b) => {
+        const matchesCode = b.box_code.toLowerCase().includes(q);
+        const matchesCourier =
+          b.courier?.truck_no?.toLowerCase().includes(q) ||
+          b.courier?.courier_code?.toLowerCase().includes(q);
+        const matchesItem = (b.items || []).some((it) => {
+          const pCode = it.parcel?.parcel_code?.toLowerCase() || '';
+          const cName = it.parcel?.customer?.name?.toLowerCase() || '';
+          const cCode = it.parcel?.customer?.code?.toLowerCase() || '';
+          const itName = it.item?.item_name?.toLowerCase() || '';
+          const rName = it.item?.name_on_parcel?.toLowerCase() || '';
+          return (
+            pCode.includes(q) ||
+            cName.includes(q) ||
+            cCode.includes(q) ||
+            itName.includes(q) ||
+            rName.includes(q)
+          );
+        });
+        return matchesCode || matchesCourier || matchesItem;
       });
-      return matchesCode || matchesCourier || matchesItem;
-    });
 
-    const total = matched.length;
-    const pageRaw = matched
-      .slice(offset, offset + limit)
-      .map((b) => rawMap.get(b.id)!)
-      .filter(Boolean);
-    const items = await this.hydrateBoxes(pageRaw, 'thumbnail');
-    return { items, total, hasMore: offset + items.length < total };
+      const total = matched.length;
+      const pageRaw = matched
+        .slice(offset, offset + limit)
+        .map((b) => rawById.get(b.id)!)
+        .filter(Boolean);
+      const items = await this.hydrateNestedBoxes(pageRaw, 'thumbnail');
+      return { items, total, hasMore: offset + items.length < total };
     });
   }
 
   async getBoxById(id: string): Promise<BoxWithDetails | null> {
-    const { data, error } = await this.sb.from('boxes').select(COLS.BOX).eq('id', id).maybeSingle();
+    const { data, error } = await this.sb
+      .from('boxes')
+      .select(SELECT_BOX_WITH_PHOTOS)
+      .eq('id', id)
+      .maybeSingle();
     if (error) throw new Error(error.message);
     if (!data) return null;
-    const hydrated = await this.hydrateBoxes([data as Box], 'full');
+    const hydrated = await this.hydrateNestedBoxes([data as unknown as RawNestedBox], 'full');
     return hydrated[0] || null;
   }
 
   async getBoxByCode(code: string): Promise<BoxWithDetails | null> {
     const { data, error } = await this.sb
       .from('boxes')
-      .select(COLS.BOX)
+      .select(SELECT_BOX_WITH_PHOTOS)
       .eq('box_code', code.trim().toUpperCase())
       .maybeSingle();
     if (error) throw new Error(error.message);
     if (!data) return null;
-    const hydrated = await this.hydrateBoxes([data as Box], 'full');
+    const hydrated = await this.hydrateNestedBoxes([data as unknown as RawNestedBox], 'full');
     return hydrated[0] || null;
   }
 
@@ -1942,7 +1965,6 @@ export class SupabaseRepository implements IRepository {
     });
     if (error) throw new Error(error.message);
 
-    // Fire audit log in parallel without re-hydrating an empty box
     await this.logStatusChange({
       entity_type: 'box',
       entity_id: id,
@@ -1978,18 +2000,20 @@ export class SupabaseRepository implements IRepository {
     qty: number,
     userId: string
   ): Promise<void> {
-    // Lightweight validation (2 parallel queries, zero photo signing!)
-    const [{ data: box, error: bErr }, { data: rawParcel, error: pErr }, { data: existing }] =
-      await Promise.all([
-        this.sb.from('boxes').select('id, box_code, status, courier_id').eq('id', boxId).maybeSingle(),
-        this.sb.from('parcels').select(COLS.PARCEL).eq('id', parcelId).maybeSingle(),
-        this.sb
-          .from('box_items')
-          .select('id, qty')
-          .eq('box_id', boxId)
-          .eq('parcel_item_id', parcelItemId)
-          .maybeSingle(),
-      ]);
+    // 1-RTT lightweight availability check (zero customers, photos, or full parcel hydration!)
+    const [
+      { data: box, error: bErr },
+      { data: parcelRow, error: pErr },
+      { data: itemRow, error: itErr },
+      { data: itemBoxRows },
+      { data: itemLooseRows },
+    ] = await Promise.all([
+      this.sb.from('boxes').select('id, box_code, status, courier_id').eq('id', boxId).maybeSingle(),
+      this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
+      this.sb.from('parcel_items').select('id, qty').eq('id', parcelItemId).maybeSingle(),
+      this.sb.from('box_items').select('id, box_id, qty').eq('parcel_item_id', parcelItemId),
+      this.sb.from('courier_loose_items').select('qty').eq('parcel_item_id', parcelItemId),
+    ]);
 
     if (bErr) throw new Error(bErr.message);
     if (!box) throw new Error('Big box not found');
@@ -1998,14 +2022,20 @@ export class SupabaseRepository implements IRepository {
     }
 
     if (pErr) throw new Error(pErr.message);
-    if (!rawParcel) throw new Error('Parcel not found');
-    const parcel = (await this.hydrateParcels([rawParcel as Parcel], 'none'))[0];
-    const item = parcel?.items.find((it) => it.id === parcelItemId);
-    if (!item) throw new Error('Package item not found');
-    if (qty <= 0 || qty > item.stored_qty) {
-      throw new Error(`Invalid quantity. Available in storage: ${item.stored_qty} pcs`);
+    if (!parcelRow) throw new Error('Parcel not found');
+    if (itErr) throw new Error(itErr.message);
+    if (!itemRow) throw new Error('Package item not found');
+
+    const isReturned = parcelRow.status === 'to_be_returned' || parcelRow.status === 'returned';
+    const allocatedInBoxes = (itemBoxRows || []).reduce((s, r) => s + toNum(r.qty), 0);
+    const allocatedLoose = (itemLooseRows || []).reduce((s, r) => s + toNum(r.qty), 0);
+    const storedQty = isReturned ? 0 : Math.max(0, toNum(itemRow.qty) - (allocatedInBoxes + allocatedLoose));
+
+    if (qty <= 0 || qty > storedQty) {
+      throw new Error(`Invalid quantity. Available in storage: ${storedQty} pcs`);
     }
 
+    const existing = (itemBoxRows || []).find((r) => r.box_id === boxId);
     if (existing) {
       const { error } = await this.sb
         .from('box_items')
@@ -2125,126 +2155,111 @@ export class SupabaseRepository implements IRepository {
   }
 
   // --------------------------------------------------------------------------
-  // Couriers
+  // Couriers — Single-Request PostgREST Nested Joins
   // --------------------------------------------------------------------------
-  private async hydrateCouriers(
-    rawCouriers: Courier[],
-    photoMode: PhotoSignMode
-  ): Promise<CourierWithDetails[]> {
-    if (rawCouriers.length === 0) return [];
+  private mapNestedCourierSync(
+    raw: RawNestedCourier,
+    photoMode: PhotoSignMode,
+    signedMap: Map<string, string>
+  ): CourierWithDetails {
+    const courierObj: Courier = {
+      id: raw.id,
+      courier_code: raw.courier_code,
+      truck_no: raw.truck_no,
+      dispatch_date: raw.dispatch_date,
+      status: raw.status,
+      created_by: raw.created_by,
+      created_at: raw.created_at,
+    };
 
-    const courierIds = rawCouriers.map((c) => c.id);
-    const courierMap = new Map<string, Courier>(rawCouriers.map((c) => [c.id, c]));
+    const cBoxes = asArray(raw.boxes).map((b) =>
+      this.mapNestedBoxSync(b, photoMode, signedMap, courierObj)
+    );
+    const cLooseRows = asArray(raw.courier_loose_items);
+    const cPhotos = asArray(raw.courier_photos);
 
-    const [
-      { data: boxesData },
-      { data: looseData },
-      { data: photosData },
-    ] = await Promise.all([
-      this.sb.from('boxes').select(COLS.BOX).in('courier_id', courierIds),
-      this.sb.from('courier_loose_items').select(COLS.COURIER_LOOSE).in('courier_id', courierIds),
-      photoMode === 'none'
-        ? Promise.resolve({ data: [] })
-        : this.sb.from('courier_photos').select(COLS.COURIER_PHOTO).in('courier_id', courierIds),
-    ]);
-
-    const rawBoxes = (boxesData || []) as Box[];
-    const boxMap = new Map<string, Box>(rawBoxes.map((b) => [b.id, b]));
-    const looseParcelIds = Array.from(new Set((looseData || []).map((li) => li.parcel_id as string)));
-
-    const rawPhotos = (photosData || []) as RawPhotoRow[];
-    const pathsToSign: string[] = [];
-    if (photoMode === 'thumbnail') {
-      for (const ph of rawPhotos) pathsToSign.push(ph.thumbnail_path || ph.storage_path);
-    } else if (photoMode === 'full') {
-      for (const ph of rawPhotos) {
-        pathsToSign.push(ph.storage_path);
-        if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
-      }
+    let totalPieces = 0;
+    let totalWeight = 0;
+    for (const b of cBoxes) {
+      totalPieces += b.total_pieces;
+      totalWeight += b.total_weight_kg;
     }
 
-    // Run box hydration, loose parcel hydration, and courier photo signing ALL IN PARALLEL,
-    // passing known couriers & boxes so ZERO duplicate couriers/boxes queries are ever fired!
-    const [hydratedBoxes, hydratedLooseParcels, signedMap] = await Promise.all([
-      this.hydrateBoxes(rawBoxes, photoMode, courierMap),
-      looseParcelIds.length > 0
-        ? this.sb
-            .from('parcels')
-            .select(COLS.PARCEL)
-            .in('id', looseParcelIds)
-            .then(({ data: rawLooseParcels }) =>
-              this.hydrateParcels((rawLooseParcels || []) as Parcel[], photoMode, {
-                boxes: boxMap,
-                couriers: courierMap,
-              })
-            )
-        : Promise.resolve([] as ParcelWithDetails[]),
-      photoMode === 'none' || pathsToSign.length === 0
-        ? Promise.resolve(new Map<string, string>())
-        : this.signPathsBatch(pathsToSign),
-    ]);
+    const looseItems: CourierLooseItemWithParcel[] = [];
+    for (const li of cLooseRows) {
+      const qty = toNum(li.qty);
+      const built = this.buildEmbeddedParcelAndItem(
+        unwrapOne(li.parcel),
+        unwrapOne(li.item),
+        qty,
+        photoMode,
+        signedMap
+      );
+      if (!built) continue;
+      totalPieces += qty;
+      totalWeight += built.weightKg;
 
-    const parcelMap = new Map<string, ParcelWithDetails>(hydratedLooseParcels.map((p) => [p.id, p]));
-
-    return rawCouriers.map((c) => {
-      const cBoxes = hydratedBoxes.filter((b) => b.courier_id === c.id);
-      const cLooseRows = (looseData || []).filter((li) => li.courier_id === c.id);
-      const cPhotos = rawPhotos.filter((ph) => ph.courier_id === c.id);
-
-      let totalPieces = 0;
-      let totalWeight = 0;
-      for (const b of cBoxes) {
-        totalPieces += b.total_pieces;
-        totalWeight += b.total_weight_kg;
-      }
-
-      const looseItems: CourierLooseItemWithParcel[] = [];
-      for (const li of cLooseRows) {
-        const parcel = parcelMap.get(li.parcel_id as string);
-        if (!parcel) continue;
-        const item = parcel.items.find((it) => it.id === li.parcel_item_id) || parcel.items[0];
-        if (!item) continue;
-        const qty = toNum(li.qty);
-        const w = Number((qty * item.weight_per_piece_kg).toFixed(2));
-        totalPieces += qty;
-        totalWeight += w;
-
-        looseItems.push({
-          id: li.id as string,
-          parcel_id: parcel.id,
-          parcel_item_id: item.id,
-          parcel,
-          item,
-          qty,
-          weight_kg: w,
-        });
-      }
-
-      const photoObjs: CourierPhotoWithUrl[] = cPhotos.map((ph) => {
-        const thumbUrl = signedMap.get(ph.thumbnail_path || ph.storage_path) || '';
-        const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
-        return {
-          id: ph.id,
-          courier_id: c.id,
-          blob: new Blob(),
-          created_at: ph.created_at,
-          url: fullUrl,
-          thumbnail_url: thumbUrl,
-        };
+      looseItems.push({
+        id: li.id,
+        parcel_id: built.parcel.id,
+        parcel_item_id: built.item.id,
+        parcel: built.parcel,
+        item: built.item,
+        qty,
+        weight_kg: built.weightKg,
       });
+    }
 
-      return {
-        ...c,
-        boxes: cBoxes,
-        loose_items: looseItems,
-        total_boxes_count: cBoxes.length,
-        total_pieces_count: totalPieces,
-        total_weight_kg: Number(totalWeight.toFixed(2)),
-        photos: photoObjs,
-        photo_urls: photoObjs.map((p) => p.url),
-        thumbnail_urls: photoObjs.map((p) => p.thumbnail_url || p.url),
-      };
-    });
+    const photoObjs: CourierPhotoWithUrl[] =
+      photoMode === 'none'
+        ? []
+        : cPhotos.map((ph) => {
+            const thumbUrl = signedMap.get(ph.thumbnail_path || ph.storage_path) || '';
+            const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
+            return {
+              id: ph.id,
+              courier_id: raw.id,
+              blob: new Blob(),
+              created_at: ph.created_at,
+              url: fullUrl,
+              thumbnail_url: thumbUrl,
+            };
+          });
+
+    return {
+      ...courierObj,
+      boxes: cBoxes,
+      loose_items: looseItems,
+      total_boxes_count: cBoxes.length,
+      total_pieces_count: totalPieces,
+      total_weight_kg: Number(totalWeight.toFixed(2)),
+      photos: photoObjs,
+      photo_urls: photoObjs.map((p) => p.url),
+      thumbnail_urls: photoObjs.map((p) => p.thumbnail_url || p.url),
+    };
+  }
+
+  private async hydrateNestedCouriers(
+    rows: RawNestedCourier[],
+    photoMode: PhotoSignMode
+  ): Promise<CourierWithDetails[]> {
+    if (rows.length === 0) return [];
+    const pathsToSign: string[] = [];
+    if (photoMode !== 'none') {
+      for (const row of rows) {
+        collectPhotoPaths(asArray(row.courier_photos), photoMode, pathsToSign);
+        for (const b of asArray(row.boxes)) {
+          this.collectBoxPhotoPaths(b, photoMode, pathsToSign);
+        }
+        for (const li of asArray(row.courier_loose_items)) {
+          const it = unwrapOne(li.item);
+          if (it) collectPhotoPaths(asArray(it.parcel_photos), photoMode, pathsToSign);
+        }
+      }
+    }
+    const signedMap =
+      pathsToSign.length > 0 ? await this.signPathsBatch(pathsToSign) : new Map<string, string>();
+    return rows.map((r) => this.mapNestedCourierSync(r, photoMode, signedMap));
   }
 
   async getCouriers(): Promise<CourierWithDetails[]> {
@@ -2264,65 +2279,83 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-    const { data: rawRows, error } = await this.sb
-      .from('couriers')
-      .select(COLS.COURIER)
-      .order('created_at', { ascending: false });
+      // 1 SINGLE PostgREST nested query fetches couriers + photos + boxes + box contents + loose cargo!
+      const { data: rawRows, error } = await this.sb
+        .from('couriers')
+        .select(SELECT_COURIER_WITH_PHOTOS)
+        .order('created_at', { ascending: false });
 
-    if (error) throw new Error(error.message);
-    let rawCouriers = (rawRows || []) as Courier[];
+      if (error) throw new Error(error.message);
+      let nestedRows = (rawRows || []) as unknown as RawNestedCourier[];
 
-    if (!q) {
-      if (date !== 'all') {
-        rawCouriers = rawCouriers.filter(
-          (c) => formatLocalDate(c.dispatch_date || c.created_at) === date
-        );
+      if (!q) {
+        if (date !== 'all') {
+          nestedRows = nestedRows.filter(
+            (c) => formatLocalDate(c.dispatch_date || c.created_at) === date
+          );
+        }
+
+        const counts: CourierTabCounts = {
+          all: nestedRows.length,
+          draft: nestedRows.filter((c) => c.status === 'draft').length,
+          in_transit: nestedRows.filter((c) => c.status === 'in_transit').length,
+          delivered: nestedRows.filter((c) => c.status === 'delivered').length,
+        };
+
+        const filteredRaw = status ? nestedRows.filter((c) => c.status === status) : nestedRows;
+        const total = filteredRaw.length;
+        const pageRaw = filteredRaw.slice(offset, offset + limit);
+        const items = await this.hydrateNestedCouriers(pageRaw, 'thumbnail');
+
+        return {
+          items,
+          total,
+          hasMore: offset + items.length < total,
+          counts,
+        };
       }
 
-      const counts: CourierTabCounts = {
-        all: rawCouriers.length,
-        draft: rawCouriers.filter((c) => c.status === 'draft').length,
-        in_transit: rawCouriers.filter((c) => c.status === 'in_transit').length,
-        delivered: rawCouriers.filter((c) => c.status === 'delivered').length,
-      };
+      const rawById = new Map<string, RawNestedCourier>(nestedRows.map((c) => [c.id, c]));
+      const emptySigned = new Map<string, string>();
+      const allMeta = nestedRows.map((c) => this.mapNestedCourierSync(c, 'none', emptySigned));
 
-      const filteredRaw = status ? rawCouriers.filter((c) => c.status === status) : rawCouriers;
-      const total = filteredRaw.length;
-      const pageRaw = filteredRaw.slice(offset, offset + limit);
-      const items = await this.hydrateCouriers(pageRaw, 'thumbnail');
+      const searchMatched = allMeta.filter((c) => {
+        const matchesCode = c.courier_code?.toLowerCase().includes(q);
+        const matchesTruck = c.truck_no?.toLowerCase().includes(q);
+        const isDraft = c.status === 'draft';
+        const isTransit = c.status === 'in_transit';
+        const isDelivered = c.status === 'delivered';
 
-      return {
-        items,
-        total,
-        hasMore: offset + items.length < total,
-        counts,
-      };
-    }
+        const matchesStatus =
+          c.status.toLowerCase().includes(q) ||
+          (isDraft && (q === 'loading' || q === 'load' || q === 'draft')) ||
+          (isTransit && (q === 'transit' || q === 'in transit' || q === 'in_transit' || q === 'on the road')) ||
+          (isDelivered && (q === 'delivered' || q === 'deliver'));
 
-    const rawMap = new Map<string, Courier>(rawCouriers.map((c) => [c.id, c]));
-    const allMeta = await this.hydrateCouriers(rawCouriers, 'none');
+        const matchesBox = (c.boxes || []).some((b) => {
+          if (b.box_code?.toLowerCase().includes(q)) return true;
+          return (b.items || []).some((bi) => {
+            const pCode = bi.parcel?.parcel_code?.toLowerCase() || '';
+            const cName = bi.parcel?.customer?.name?.toLowerCase() || '';
+            const cCode = bi.parcel?.customer?.code?.toLowerCase() || '';
+            const itName = bi.item?.item_name?.toLowerCase() || '';
+            const rName = bi.item?.name_on_parcel?.toLowerCase() || '';
+            return (
+              pCode.includes(q) ||
+              cName.includes(q) ||
+              cCode.includes(q) ||
+              itName.includes(q) ||
+              rName.includes(q)
+            );
+          });
+        });
 
-    const searchMatched = allMeta.filter((c) => {
-      const matchesCode = c.courier_code?.toLowerCase().includes(q);
-      const matchesTruck = c.truck_no?.toLowerCase().includes(q);
-      const isDraft = c.status === 'draft';
-      const isTransit = c.status === 'in_transit';
-      const isDelivered = c.status === 'delivered';
-
-      const matchesStatus =
-        c.status.toLowerCase().includes(q) ||
-        (isDraft && (q === 'loading' || q === 'load' || q === 'draft')) ||
-        (isTransit && (q === 'transit' || q === 'in transit' || q === 'in_transit' || q === 'on the road')) ||
-        (isDelivered && (q === 'delivered' || q === 'deliver'));
-
-      const matchesBox = (c.boxes || []).some((b) => {
-        if (b.box_code?.toLowerCase().includes(q)) return true;
-        return (b.items || []).some((bi) => {
-          const pCode = bi.parcel?.parcel_code?.toLowerCase() || '';
-          const cName = bi.parcel?.customer?.name?.toLowerCase() || '';
-          const cCode = bi.parcel?.customer?.code?.toLowerCase() || '';
-          const itName = bi.item?.item_name?.toLowerCase() || '';
-          const rName = bi.item?.name_on_parcel?.toLowerCase() || '';
+        const matchesLoose = (c.loose_items || []).some((li) => {
+          const pCode = li.parcel?.parcel_code?.toLowerCase() || '';
+          const cName = li.parcel?.customer?.name?.toLowerCase() || '';
+          const cCode = li.parcel?.customer?.code?.toLowerCase() || '';
+          const itName = li.item?.item_name?.toLowerCase() || '';
+          const rName = li.item?.name_on_parcel?.toLowerCase() || '';
           return (
             pCode.includes(q) ||
             cName.includes(q) ||
@@ -2331,59 +2364,43 @@ export class SupabaseRepository implements IRepository {
             rName.includes(q)
           );
         });
+
+        return matchesCode || matchesTruck || matchesStatus || matchesBox || matchesLoose;
       });
 
-      const matchesLoose = (c.loose_items || []).some((li) => {
-        const pCode = li.parcel?.parcel_code?.toLowerCase() || '';
-        const cName = li.parcel?.customer?.name?.toLowerCase() || '';
-        const cCode = li.parcel?.customer?.code?.toLowerCase() || '';
-        const itName = li.item?.item_name?.toLowerCase() || '';
-        const rName = li.item?.name_on_parcel?.toLowerCase() || '';
-        return (
-          pCode.includes(q) ||
-          cName.includes(q) ||
-          cCode.includes(q) ||
-          itName.includes(q) ||
-          rName.includes(q)
-        );
-      });
+      const counts: CourierTabCounts = {
+        all: searchMatched.length,
+        draft: searchMatched.filter((c) => c.status === 'draft').length,
+        in_transit: searchMatched.filter((c) => c.status === 'in_transit').length,
+        delivered: searchMatched.filter((c) => c.status === 'delivered').length,
+      };
 
-      return matchesCode || matchesTruck || matchesStatus || matchesBox || matchesLoose;
-    });
+      const statusMatched = status ? searchMatched.filter((c) => c.status === status) : searchMatched;
+      const total = statusMatched.length;
+      const pageRaw = statusMatched
+        .slice(offset, offset + limit)
+        .map((c) => rawById.get(c.id)!)
+        .filter(Boolean);
+      const items = await this.hydrateNestedCouriers(pageRaw, 'thumbnail');
 
-    const counts: CourierTabCounts = {
-      all: searchMatched.length,
-      draft: searchMatched.filter((c) => c.status === 'draft').length,
-      in_transit: searchMatched.filter((c) => c.status === 'in_transit').length,
-      delivered: searchMatched.filter((c) => c.status === 'delivered').length,
-    };
-
-    const statusMatched = status ? searchMatched.filter((c) => c.status === status) : searchMatched;
-    const total = statusMatched.length;
-    const pageRaw = statusMatched
-      .slice(offset, offset + limit)
-      .map((c) => rawMap.get(c.id)!)
-      .filter(Boolean);
-    const items = await this.hydrateCouriers(pageRaw, 'thumbnail');
-
-    return {
-      items,
-      total,
-      hasMore: offset + items.length < total,
-      counts,
-    };
+      return {
+        items,
+        total,
+        hasMore: offset + items.length < total,
+        counts,
+      };
     });
   }
 
   async getCourierById(id: string): Promise<CourierWithDetails | null> {
     const { data, error } = await this.sb
       .from('couriers')
-      .select(COLS.COURIER)
+      .select(SELECT_COURIER_WITH_PHOTOS)
       .eq('id', id)
       .maybeSingle();
     if (error) throw new Error(error.message);
     if (!data) return null;
-    const hydrated = await this.hydrateCouriers([data as Courier], 'full');
+    const hydrated = await this.hydrateNestedCouriers([data as unknown as RawNestedCourier], 'full');
     return hydrated[0] || null;
   }
 
@@ -2570,30 +2587,41 @@ export class SupabaseRepository implements IRepository {
     qty: number,
     userId: string
   ): Promise<void> {
-    const [{ data: courier }, { data: rawParcel }, { data: existing }] = await Promise.all([
+    // 1-RTT lightweight availability check (zero customers, photos, or full parcel hydration!)
+    const [
+      { data: courier, error: cErr },
+      { data: parcelRow, error: pErr },
+      { data: itemRow, error: itErr },
+      { data: itemBoxRows },
+      { data: itemLooseRows },
+    ] = await Promise.all([
       this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
-      this.sb.from('parcels').select(COLS.PARCEL).eq('id', parcelId).maybeSingle(),
-      this.sb
-        .from('courier_loose_items')
-        .select('id, qty')
-        .eq('courier_id', courierId)
-        .eq('parcel_item_id', parcelItemId)
-        .maybeSingle(),
+      this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
+      this.sb.from('parcel_items').select('id, qty').eq('id', parcelItemId).maybeSingle(),
+      this.sb.from('box_items').select('qty').eq('parcel_item_id', parcelItemId),
+      this.sb.from('courier_loose_items').select('id, courier_id, qty').eq('parcel_item_id', parcelItemId),
     ]);
 
+    if (cErr) throw new Error(cErr.message);
     if (!courier) throw new Error('Courier not found');
     if (courier.status !== 'draft') {
       throw new Error('Can only load cargo while courier is in Loading (draft) status.');
     }
-    if (!rawParcel) throw new Error('Parcel not found');
+    if (pErr) throw new Error(pErr.message);
+    if (!parcelRow) throw new Error('Parcel not found');
+    if (itErr) throw new Error(itErr.message);
+    if (!itemRow) throw new Error('Package item not found');
 
-    const parcel = (await this.hydrateParcels([rawParcel as Parcel], 'none'))[0];
-    const item = parcel?.items.find((it) => it.id === parcelItemId);
-    if (!item) throw new Error('Package item not found');
-    if (qty <= 0 || qty > item.stored_qty) {
-      throw new Error(`Invalid quantity. Available in storage: ${item.stored_qty} pcs`);
+    const isReturned = parcelRow.status === 'to_be_returned' || parcelRow.status === 'returned';
+    const allocatedInBoxes = (itemBoxRows || []).reduce((s, r) => s + toNum(r.qty), 0);
+    const allocatedLoose = (itemLooseRows || []).reduce((s, r) => s + toNum(r.qty), 0);
+    const storedQty = isReturned ? 0 : Math.max(0, toNum(itemRow.qty) - (allocatedInBoxes + allocatedLoose));
+
+    if (qty <= 0 || qty > storedQty) {
+      throw new Error(`Invalid quantity. Available in storage: ${storedQty} pcs`);
     }
 
+    const existing = (itemLooseRows || []).find((r) => r.courier_id === courierId);
     if (existing) {
       const { error } = await this.sb
         .from('courier_loose_items')
@@ -2798,35 +2826,77 @@ export class SupabaseRepository implements IRepository {
     const uniqueIds = Array.from(new Set(parcelIds.filter(Boolean)));
     if (uniqueIds.length === 0) return;
 
-    const { data: rawRows } = await this.sb
+    // 1 SINGLE lightweight nested select — zero customers, items, sub_names, or photos!
+    const { data: rawRows, error } = await this.sb
       .from('parcels')
-      .select(COLS.PARCEL)
+      .select(SELECT_PARCEL_STATUS_SYNC)
       .in('id', uniqueIds);
 
-    const eligible = ((rawRows || []) as Parcel[]).filter(
-      (r) => r.status !== 'to_be_returned' && r.status !== 'returned'
-    );
-    if (eligible.length === 0) return;
+    if (error) throw new Error(error.message);
 
-    const hydrated = await this.hydrateParcels(eligible, 'none');
-    const rawMap = new Map<string, Parcel>(eligible.map((r) => [r.id, r]));
+    interface SyncBox {
+      status: string;
+      courier?: { status: string } | Array<{ status: string }> | null;
+    }
+    interface SyncParcelRow {
+      id: string;
+      status: ParcelStatus;
+      total_qty: number;
+      box_items?: Array<{ qty: number; box?: SyncBox | SyncBox[] | null }> | null;
+      courier_loose_items?: Array<{ qty: number; courier?: { status: string } | Array<{ status: string }> | null }> | null;
+    }
+
+    const rows = (rawRows || []) as unknown as SyncParcelRow[];
     const now = new Date().toISOString();
-
     const updatePromises: PromiseLike<unknown>[] = [];
     const historyRows: StatusHistory[] = [];
 
-    for (const h of hydrated) {
-      const raw = rawMap.get(h.id);
-      if (raw && h.status !== raw.status) {
+    for (const row of rows) {
+      if (row.status === 'to_be_returned' || row.status === 'returned') continue;
+      const totalQty = toNum(row.total_qty);
+
+      let packedQty = 0;
+      let inTransitQty = 0;
+      let deliveredQty = 0;
+
+      for (const bi of asArray(row.box_items)) {
+        const box = unwrapOne(bi.box);
+        if (!box) continue;
+        const qty = toNum(bi.qty);
+        const courier = unwrapOne(box.courier);
+        let st: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        if (courier?.status === 'delivered' || box.status === 'delivered') st = 'delivered';
+        else if (courier?.status === 'in_transit' || box.status === 'in_transit') st = 'in_transit';
+
+        if (st === 'delivered') deliveredQty += qty;
+        else if (st === 'in_transit') inTransitQty += qty;
+        else packedQty += qty;
+      }
+
+      for (const li of asArray(row.courier_loose_items)) {
+        const courier = unwrapOne(li.courier);
+        if (!courier) continue;
+        const qty = toNum(li.qty);
+        if (courier.status === 'delivered') deliveredQty += qty;
+        else if (courier.status === 'in_transit') inTransitQty += qty;
+        else packedQty += qty;
+      }
+
+      let nextStatus: ParcelStatus = 'stored';
+      if (deliveredQty >= totalQty && totalQty > 0) nextStatus = 'delivered';
+      else if (inTransitQty > 0) nextStatus = 'in_transit';
+      else if (packedQty > 0) nextStatus = 'packed';
+
+      if (nextStatus !== row.status) {
         updatePromises.push(
-          this.sb.from('parcels').update({ status: h.status }).eq('id', h.id)
+          this.sb.from('parcels').update({ status: nextStatus }).eq('id', row.id)
         );
         historyRows.push({
           id: crypto.randomUUID(),
           entity_type: 'parcel',
-          entity_id: h.id,
-          from_status: raw.status,
-          to_status: h.status,
+          entity_id: row.id,
+          from_status: row.status,
+          to_status: nextStatus,
           note,
           changed_by: userId,
           changed_at: now,
@@ -2978,30 +3048,42 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-    const [{ data: rawParcels }, { data: rawBoxes }, { data: rawCouriers }, { data: rawCustomers }] =
-      await Promise.all([
-        this.sb.from('parcels').select(COLS.PARCEL),
-        this.sb.from('boxes').select(COLS.BOX),
-        this.sb.from('couriers').select(COLS.COURIER).order('created_at', { ascending: false }),
-        this.sb.from('customers').select('id, name, code'),
-      ]);
+      // 1 SINGLE parallel roundtrip using nested selects (zero photos signed, zero waterfalls!)
+      const [{ data: rawParcels, error: pErr }, { data: rawActiveCouriers, error: cErr }, { data: rawInTransitBoxes }] =
+        await Promise.all([
+          this.sb.from('parcels').select(SELECT_PARCEL_BASE),
+          this.sb
+            .from('couriers')
+            .select(SELECT_COURIER_BASE)
+            .in('status', ['draft', 'in_transit'])
+            .order('created_at', { ascending: false }),
+          this.sb.from('boxes').select('id').eq('status', 'in_transit'),
+        ]);
 
-    const boxes = (rawBoxes || []) as Box[];
-    const couriersList = (rawCouriers || []) as Courier[];
-    const boxMap = new Map<string, Box>(boxes.map((b) => [b.id, b]));
-    const courierMap = new Map<string, Courier>(couriersList.map((c) => [c.id, c]));
-    const rawActiveCouriers = couriersList.filter((c) => c.status === 'draft' || c.status === 'in_transit');
+      if (pErr) throw new Error(pErr.message);
+      if (cErr) throw new Error(cErr.message);
 
-    const [parcels, activeCouriers] = await Promise.all([
-      this.hydrateParcels((rawParcels || []) as Parcel[], 'none', {
-        boxes: boxMap,
-        couriers: courierMap,
-      }),
-      this.hydrateCouriers(rawActiveCouriers, 'none'),
-    ]);
-    const customerMap = new Map<string, { id: string; name: string; code: string }>(
-      ((rawCustomers || []) as Array<{ id: string; name: string; code: string }>).map((c) => [c.id, c])
-    );
+      const emptySigned = new Map<string, string>();
+      const parcels = ((rawParcels || []) as unknown as RawNestedParcel[]).map((r) =>
+        this.mapNestedParcelSync(r, 'none', emptySigned)
+      );
+      const activeCouriers = ((rawActiveCouriers || []) as unknown as RawNestedCourier[]).map((r) =>
+        this.mapNestedCourierSync(r, 'none', emptySigned)
+      );
+      const boxes = ((rawInTransitBoxes || []) as Array<{ id: string }>).map((b) => ({
+        ...b,
+        status: 'in_transit' as const,
+      }));
+      const customerMap = new Map<string, { id: string; name: string; code: string }>();
+      for (const p of parcels) {
+        if (p.customer) {
+          customerMap.set(p.customer.id, {
+            id: p.customer.id,
+            name: p.customer.name,
+            code: p.customer.code,
+          });
+        }
+      }
 
     const from = dateRange?.from;
     const to = dateRange?.to;
