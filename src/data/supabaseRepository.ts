@@ -48,7 +48,17 @@ import {
 import { getSupabaseClient } from './supabaseClient';
 import { formatLocalDate, getTodayIsoDate } from '../utils/date';
 import { generateThumbnail } from '../utils/imageCompression';
-import { clearAllClientCaches, dataQueryCache, signedUrlCache } from '../utils/inMemoryCache';
+import {
+  CacheResourcePrefix,
+  clearAllClientCaches,
+  dataQueryCache,
+  getAdminKpiCacheKey,
+  getBoxesPageCacheKey,
+  getCouriersPageCacheKey,
+  getCustomersPageCacheKey,
+  getParcelsPageCacheKey,
+  signedUrlCache,
+} from '../utils/inMemoryCache';
 
 const STORAGE_BUCKET = 'parcel-photos';
 const OWNER_EMAIL = 'yethiha@skcargo.com';
@@ -112,8 +122,8 @@ export class SupabaseRepository implements IRepository {
     };
   }
 
-  private invalidateCaches(prefix?: string): void {
-    dataQueryCache.invalidate(prefix);
+  private markResourcesStale(resources: CacheResourcePrefix[]): void {
+    dataQueryCache.markStale(resources);
   }
 
   // --------------------------------------------------------------------------
@@ -306,7 +316,7 @@ export class SupabaseRepository implements IRepository {
       throw new Error(msg);
     }
 
-    this.invalidateCaches('staff');
+    this.markResourcesStale(['staff']);
     return this.enrichUser(data.user as StaffUser);
   }
 
@@ -341,14 +351,14 @@ export class SupabaseRepository implements IRepository {
           .single();
 
         if (!fallbackErr && fallbackData) {
-          this.invalidateCaches('staff');
+          this.markResourcesStale(['staff']);
           return this.enrichUser(fallbackData as StaffUser);
         }
       }
       throw new Error(data?.error || error?.message || 'Failed to update staff account.');
     }
 
-    this.invalidateCaches('staff');
+    this.markResourcesStale(['staff']);
     return this.enrichUser(data.user as StaffUser);
   }
 
@@ -360,7 +370,7 @@ export class SupabaseRepository implements IRepository {
     if (error || data?.error) {
       throw new Error(data?.error || error?.message || 'Failed to delete staff account.');
     }
-    this.invalidateCaches('staff');
+    this.markResourcesStale(['staff']);
   }
 
   // --------------------------------------------------------------------------
@@ -371,15 +381,15 @@ export class SupabaseRepository implements IRepository {
     const cached = dataQueryCache.get<Customer[]>(cacheKey);
     if (cached) return cached;
 
-    const { data, error } = await this.sb
-      .from('customers')
-      .select(COLS.CUSTOMER)
-      .order('created_at', { ascending: false });
+    return dataQueryCache.dedupe(cacheKey, async () => {
+      const { data, error } = await this.sb
+        .from('customers')
+        .select(COLS.CUSTOMER)
+        .order('created_at', { ascending: false });
 
-    if (error) throw new Error(error.message);
-    const result = (data || []) as Customer[];
-    dataQueryCache.set(cacheKey, result);
-    return result;
+      if (error) throw new Error(error.message);
+      return (data || []) as Customer[];
+    });
   }
 
   async getCustomersPaginated(filters?: CustomerFilters): Promise<PaginatedResult<CustomerWithStats>> {
@@ -388,75 +398,74 @@ export class SupabaseRepository implements IRepository {
     const sort = filters?.sort || 'shipments';
     const q = filters?.query?.trim().toLowerCase() || '';
 
-    const cacheKey = `customers:page:${sort}:${q}:${limit}:${offset}`;
+    const cacheKey = getCustomersPageCacheKey({ query: q, sort, limit, offset });
     const cached = dataQueryCache.get<PaginatedResult<CustomerWithStats>>(cacheKey);
     if (cached) return cached;
 
-    // Lightweight query: select only customer columns + (customer_id, total_weight_kg) from parcels
-    const [{ data: custRows, error: cErr }, { data: parcelStats, error: pErr }] = await Promise.all([
-      this.sb.from('customers').select(COLS.CUSTOMER),
-      this.sb.from('parcels').select('customer_id, total_weight_kg'),
-    ]);
+    return dataQueryCache.dedupe(cacheKey, async () => {
+      // Lightweight query: select only customer columns + (customer_id, total_weight_kg) from parcels
+      const [{ data: custRows, error: cErr }, { data: parcelStats, error: pErr }] = await Promise.all([
+        this.sb.from('customers').select(COLS.CUSTOMER),
+        this.sb.from('parcels').select('customer_id, total_weight_kg'),
+      ]);
 
-    if (cErr) throw new Error(cErr.message);
-    if (pErr) throw new Error(pErr.message);
+      if (cErr) throw new Error(cErr.message);
+      if (pErr) throw new Error(pErr.message);
 
-    const statsMap = new Map<string, { count: number; weight: number }>();
-    for (const row of parcelStats || []) {
-      const cid = row.customer_id as string;
-      const w = toNum(row.total_weight_kg);
-      const prev = statsMap.get(cid);
-      if (prev) {
-        prev.count += 1;
-        prev.weight += w;
-      } else {
-        statsMap.set(cid, { count: 1, weight: w });
+      const statsMap = new Map<string, { count: number; weight: number }>();
+      for (const row of parcelStats || []) {
+        const cid = row.customer_id as string;
+        const w = toNum(row.total_weight_kg);
+        const prev = statsMap.get(cid);
+        if (prev) {
+          prev.count += 1;
+          prev.weight += w;
+        } else {
+          statsMap.set(cid, { count: 1, weight: w });
+        }
       }
-    }
 
-    let list: CustomerWithStats[] = ((custRows || []) as Customer[]).map((c) => {
-      const st = statsMap.get(c.id);
+      let list: CustomerWithStats[] = ((custRows || []) as Customer[]).map((c) => {
+        const st = statsMap.get(c.id);
+        return {
+          ...c,
+          shipment_count: st?.count || 0,
+          total_weight_kg: Number((st?.weight || 0).toFixed(2)),
+        };
+      });
+
+      if (q) {
+        list = list.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            c.code.toLowerCase().includes(q) ||
+            (c.phone && c.phone.toLowerCase().includes(q)) ||
+            (c.address && c.address.toLowerCase().includes(q))
+        );
+      }
+
+      list.sort((a, b) => {
+        if (sort === 'shipments') {
+          if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
+          if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
+          return a.name.localeCompare(b.name);
+        }
+        if (sort === 'weight') {
+          if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
+          if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
+          return a.name.localeCompare(b.name);
+        }
+        return a.name.localeCompare(b.name);
+      });
+
+      const total = list.length;
+      const items = list.slice(offset, offset + limit);
       return {
-        ...c,
-        shipment_count: st?.count || 0,
-        total_weight_kg: Number((st?.weight || 0).toFixed(2)),
+        items,
+        total,
+        hasMore: offset + items.length < total,
       };
     });
-
-    if (q) {
-      list = list.filter(
-        (c) =>
-          c.name.toLowerCase().includes(q) ||
-          c.code.toLowerCase().includes(q) ||
-          (c.phone && c.phone.toLowerCase().includes(q)) ||
-          (c.address && c.address.toLowerCase().includes(q))
-      );
-    }
-
-    list.sort((a, b) => {
-      if (sort === 'shipments') {
-        if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
-        if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
-        return a.name.localeCompare(b.name);
-      }
-      if (sort === 'weight') {
-        if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
-        if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
-        return a.name.localeCompare(b.name);
-      }
-      return a.name.localeCompare(b.name);
-    });
-
-    const total = list.length;
-    const items = list.slice(offset, offset + limit);
-    const res: PaginatedResult<CustomerWithStats> = {
-      items,
-      total,
-      hasMore: offset + items.length < total,
-    };
-
-    dataQueryCache.set(cacheKey, res);
-    return res;
   }
 
   async getCustomerById(id: string): Promise<Customer | null> {
@@ -502,7 +511,7 @@ export class SupabaseRepository implements IRepository {
       .single();
 
     if (error) throw new Error(error.message);
-    this.invalidateCaches('customers');
+    this.markResourcesStale(['customers']);
     return created as Customer;
   }
 
@@ -522,7 +531,7 @@ export class SupabaseRepository implements IRepository {
       .single();
 
     if (error) throw new Error(error.message);
-    this.invalidateCaches();
+    this.markResourcesStale(['customers', 'parcels', 'boxes', 'couriers', 'kpi']);
     return updated as Customer;
   }
 
@@ -539,7 +548,7 @@ export class SupabaseRepository implements IRepository {
 
     const { error } = await this.sb.from('customers').delete().eq('id', id);
     if (error) throw new Error(error.message);
-    this.invalidateCaches('customers');
+    this.markResourcesStale(['customers', 'kpi']);
   }
 
   async getNextCustomerCode(): Promise<string> {
@@ -601,7 +610,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['customers', 'parcels', 'boxes', 'couriers', 'kpi']);
     return {
       targetCustomer: target,
       parcelsMovedCount: (movedParcels || []).length,
@@ -1046,10 +1055,11 @@ export class SupabaseRepository implements IRepository {
     const status = filters?.status;
     const customerId = filters?.customerId;
 
-    const cacheKey = `parcels:page:${customerId || ''}:${date}:${status || 'all'}:${q}:${limit}:${offset}`;
+    const cacheKey = getParcelsPageCacheKey({ customerId, date, status, query: q, limit, offset });
     const cached = dataQueryCache.get<PaginatedParcelsResult>(cacheKey);
     if (cached) return cached;
 
+    return dataQueryCache.dedupe(cacheKey, async () => {
     let query = this.sb
       .from('parcels')
       .select(COLS.PARCEL)
@@ -1179,7 +1189,7 @@ export class SupabaseRepository implements IRepository {
       ? pageSlice
       : await this.attachParcelPhotos(pageSlice, 'thumbnail');
 
-    const result: PaginatedParcelsResult = {
+    return {
       items,
       total,
       hasMore: offset + items.length < total,
@@ -1187,9 +1197,7 @@ export class SupabaseRepository implements IRepository {
       totalPieces,
       totalWeightKg,
     };
-
-    dataQueryCache.set(cacheKey, result);
-    return result;
+    });
   }
 
   async getParcelById(id: string): Promise<ParcelWithDetails | null> {
@@ -1320,7 +1328,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
   }
 
@@ -1391,7 +1399,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
   }
 
@@ -1431,7 +1439,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
   }
 
@@ -1481,7 +1489,7 @@ export class SupabaseRepository implements IRepository {
       }
     }
 
-    this.invalidateCaches();
+    this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return { parcelDeleted: true, customerDeleted };
   }
 
@@ -1512,7 +1520,7 @@ export class SupabaseRepository implements IRepository {
       });
     }
 
-    this.invalidateCaches();
+    this.markResourcesStale(['parcels', 'customers', 'boxes', 'couriers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
   }
 
@@ -1590,7 +1598,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['parcels', 'customers', 'boxes', 'couriers', 'kpi']);
     return (await this.getParcelById(item.parcel_id as string))!;
   }
 
@@ -1665,7 +1673,7 @@ export class SupabaseRepository implements IRepository {
       throw new Error(error.message);
     }
 
-    this.invalidateCaches('parcels');
+    this.markResourcesStale(['parcels', 'boxes', 'couriers']);
     return {
       id,
       parcel_id: parcelId,
@@ -1689,7 +1697,7 @@ export class SupabaseRepository implements IRepository {
     }
     const { error } = await this.sb.from('parcel_photos').delete().eq('id', photoId);
     if (error) throw new Error(error.message);
-    this.invalidateCaches('parcels');
+    this.markResourcesStale(['parcels', 'boxes', 'couriers']);
   }
 
   // --------------------------------------------------------------------------
@@ -1836,10 +1844,11 @@ export class SupabaseRepository implements IRepository {
     const q = filters?.query?.trim().toLowerCase() || '';
     const date = filters?.date || 'all';
 
-    const cacheKey = `boxes:page:${date}:${q}:${limit}:${offset}`;
+    const cacheKey = getBoxesPageCacheKey({ date, query: q, limit, offset });
     const cached = dataQueryCache.get<PaginatedResult<BoxWithDetails>>(cacheKey);
     if (cached) return cached;
 
+    return dataQueryCache.dedupe(cacheKey, async () => {
     let query = this.sb
       .from('boxes')
       .select(COLS.BOX)
@@ -1861,9 +1870,7 @@ export class SupabaseRepository implements IRepository {
       const total = rawBoxes.length;
       const pageRaw = rawBoxes.slice(offset, offset + limit);
       const items = await this.hydrateBoxes(pageRaw, 'thumbnail');
-      const res = { items, total, hasMore: offset + items.length < total };
-      dataQueryCache.set(cacheKey, res);
-      return res;
+      return { items, total, hasMore: offset + items.length < total };
     }
 
     const rawMap = new Map<string, Box>(rawBoxes.map((b) => [b.id, b]));
@@ -1896,9 +1903,8 @@ export class SupabaseRepository implements IRepository {
       .map((b) => rawMap.get(b.id)!)
       .filter(Boolean);
     const items = await this.hydrateBoxes(pageRaw, 'thumbnail');
-    const res = { items, total, hasMore: offset + items.length < total };
-    dataQueryCache.set(cacheKey, res);
-    return res;
+    return { items, total, hasMore: offset + items.length < total };
+    });
   }
 
   async getBoxById(id: string): Promise<BoxWithDetails | null> {
@@ -1946,7 +1952,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['boxes']);
     return {
       id,
       box_code: code,
@@ -2017,7 +2023,7 @@ export class SupabaseRepository implements IRepository {
     }
 
     await this.syncParcelStatusesBatch([parcelId], userId, `Packed ${qty} pcs into ${box.box_code}`);
-    this.invalidateCaches();
+    this.markResourcesStale(['boxes', 'parcels', 'kpi']);
   }
 
   async removeParcelItemPiecesFromBox(boxId: string, boxItemId: string, userId: string): Promise<void> {
@@ -2035,7 +2041,7 @@ export class SupabaseRepository implements IRepository {
     const { error } = await this.sb.from('box_items').delete().eq('id', boxItemId);
     if (error) throw new Error(error.message);
     await this.syncParcelStatusesBatch([row.parcel_id as string], userId, `Unpacked ${row.qty} pcs from ${box.box_code}`);
-    this.invalidateCaches();
+    this.markResourcesStale(['boxes', 'parcels', 'kpi']);
   }
 
   async deleteBox(boxId: string, userId: string): Promise<void> {
@@ -2063,7 +2069,7 @@ export class SupabaseRepository implements IRepository {
       await this.syncParcelStatusesBatch(affectedParcelIds, userId, `Box ${box.box_code} deleted`);
     }
 
-    this.invalidateCaches();
+    this.markResourcesStale(['boxes', 'parcels', 'kpi']);
   }
 
   async getNextBoxCode(): Promise<string> {
@@ -2100,7 +2106,7 @@ export class SupabaseRepository implements IRepository {
       const { error } = await this.sb.from('box_photos').insert(rows);
       if (error) throw new Error(error.message);
     }
-    this.invalidateCaches('boxes');
+    this.markResourcesStale(['boxes', 'couriers']);
     return (await this.getBoxById(boxId))!;
   }
 
@@ -2115,7 +2121,7 @@ export class SupabaseRepository implements IRepository {
     }
     const { error } = await this.sb.from('box_photos').delete().eq('id', photoId);
     if (error) throw new Error(error.message);
-    this.invalidateCaches('boxes');
+    this.markResourcesStale(['boxes', 'couriers']);
   }
 
   // --------------------------------------------------------------------------
@@ -2253,10 +2259,11 @@ export class SupabaseRepository implements IRepository {
     const date = filters?.date || 'all';
     const status = filters?.status;
 
-    const cacheKey = `couriers:page:${date}:${status || 'all'}:${q}:${limit}:${offset}`;
+    const cacheKey = getCouriersPageCacheKey({ date, status, query: q, limit, offset });
     const cached = dataQueryCache.get<PaginatedCouriersResult>(cacheKey);
     if (cached) return cached;
 
+    return dataQueryCache.dedupe(cacheKey, async () => {
     const { data: rawRows, error } = await this.sb
       .from('couriers')
       .select(COLS.COURIER)
@@ -2284,14 +2291,12 @@ export class SupabaseRepository implements IRepository {
       const pageRaw = filteredRaw.slice(offset, offset + limit);
       const items = await this.hydrateCouriers(pageRaw, 'thumbnail');
 
-      const res: PaginatedCouriersResult = {
+      return {
         items,
         total,
         hasMore: offset + items.length < total,
         counts,
       };
-      dataQueryCache.set(cacheKey, res);
-      return res;
     }
 
     const rawMap = new Map<string, Courier>(rawCouriers.map((c) => [c.id, c]));
@@ -2361,14 +2366,13 @@ export class SupabaseRepository implements IRepository {
       .filter(Boolean);
     const items = await this.hydrateCouriers(pageRaw, 'thumbnail');
 
-    const res: PaginatedCouriersResult = {
+    return {
       items,
       total,
       hasMore: offset + items.length < total,
       counts,
     };
-    dataQueryCache.set(cacheKey, res);
-    return res;
+    });
   }
 
   async getCourierById(id: string): Promise<CourierWithDetails | null> {
@@ -2413,7 +2417,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'kpi']);
     return {
       id,
       courier_code: code,
@@ -2456,7 +2460,7 @@ export class SupabaseRepository implements IRepository {
       changed_by: userId,
     });
 
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
     return (await this.getCourierById(courierId))!;
   }
 
@@ -2502,7 +2506,7 @@ export class SupabaseRepository implements IRepository {
       await this.syncParcelStatusesBatch(affectedParcelIds, userId, `Deleted truck ${courier.truck_no}`);
     }
 
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
   }
 
   async addBoxToCourier(courierId: string, boxId: string, userId: string): Promise<void> {
@@ -2529,7 +2533,7 @@ export class SupabaseRepository implements IRepository {
     ]);
     if (error) throw new Error(error.message);
 
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
   }
 
   async removeBoxFromCourier(courierId: string, boxId: string, userId: string): Promise<void> {
@@ -2556,7 +2560,7 @@ export class SupabaseRepository implements IRepository {
     ]);
     if (error) throw new Error(error.message);
 
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
   }
 
   async addLooseParcelItemPiecesToCourier(
@@ -2607,7 +2611,7 @@ export class SupabaseRepository implements IRepository {
     }
 
     await this.syncParcelStatusesBatch([parcelId], userId, `Loaded ${qty} loose pcs onto ${courier.truck_no}`);
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'parcels', 'kpi']);
   }
 
   async removeLooseParcelItemPiecesFromCourier(
@@ -2632,7 +2636,7 @@ export class SupabaseRepository implements IRepository {
       userId,
       `Unloaded ${row.qty} loose pcs from ${courier.truck_no}`
     );
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'parcels', 'kpi']);
   }
 
   async updateCourierStatus(
@@ -2715,7 +2719,7 @@ export class SupabaseRepository implements IRepository {
       );
     }
 
-    this.invalidateCaches();
+    this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
     return (await this.getCourierById(courierId))!;
   }
 
@@ -2768,7 +2772,7 @@ export class SupabaseRepository implements IRepository {
       const { error } = await this.sb.from('courier_photos').insert(rows);
       if (error) throw new Error(error.message);
     }
-    this.invalidateCaches('couriers');
+    this.markResourcesStale(['couriers']);
     return (await this.getCourierById(courierId))!;
   }
 
@@ -2783,7 +2787,7 @@ export class SupabaseRepository implements IRepository {
     }
     const { error } = await this.sb.from('courier_photos').delete().eq('id', photoId);
     if (error) throw new Error(error.message);
-    this.invalidateCaches('couriers');
+    this.markResourcesStale(['couriers']);
   }
 
   private async syncParcelStatusesBatch(
@@ -2969,10 +2973,11 @@ export class SupabaseRepository implements IRepository {
   // Admin Dashboard KPIs (Zero photo URL signing!)
   // --------------------------------------------------------------------------
   async getAdminKPIs(dateRange?: { from?: string; to?: string }): Promise<AdminKPIData> {
-    const cacheKey = `kpi:${dateRange?.from || 'all'}:${dateRange?.to || 'all'}`;
+    const cacheKey = getAdminKpiCacheKey(dateRange);
     const cached = dataQueryCache.get<AdminKPIData>(cacheKey);
     if (cached) return cached;
 
+    return dataQueryCache.dedupe(cacheKey, async () => {
     const [{ data: rawParcels }, { data: rawBoxes }, { data: rawCouriers }, { data: rawCustomers }] =
       await Promise.all([
         this.sb.from('parcels').select(COLS.PARCEL),
@@ -3146,7 +3151,7 @@ export class SupabaseRepository implements IRepository {
 
     const inTransitBoxesCount = boxes.filter((b) => b.status === 'in_transit').length;
 
-    const kpi: AdminKPIData = {
+    return {
       intakeCount: inRangeParcels.length,
       intakePieces,
       intakeWeightKg: Number(intakeWeightKg.toFixed(2)),
@@ -3170,9 +3175,7 @@ export class SupabaseRepository implements IRepository {
       topCustomers,
       activeCouriers,
     };
-
-    dataQueryCache.set(cacheKey, kpi);
-    return kpi;
+    });
   }
 
   // --------------------------------------------------------------------------

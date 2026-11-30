@@ -24,11 +24,12 @@ import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
 import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
 import { useDateFilter } from '../context/DateFilterContext';
-import { BoxWithDetails, CourierTabCounts, CourierWithDetails, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
+import { BoxWithDetails, CourierTabCounts, CourierWithDetails, PaginatedCouriersResult, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
 import { CourierStatus } from '../types';
 import { formatDisplayDate, formatLocalDate } from '../utils/date';
 import { compressPhoto } from '../utils/imageCompression';
+import { dataQueryCache, getCouriersPageCacheKey } from '../utils/inMemoryCache';
 
 const PAGE_SIZE = 15;
 
@@ -44,18 +45,25 @@ export const CouriersScreen: React.FC = () => {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
 
-  const [couriers, setCouriers] = useState<CourierWithDetails[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [tabCounts, setTabCounts] = useState<CourierTabCounts>(EMPTY_COURIER_COUNTS);
-  const [loading, setLoading] = useState(true);
+  // Sticky Date Bar from Context
+  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
+
+  // Seed initial state synchronously from SWR cache (0ms instant tab return!)
+  const initialPeek = dataQueryCache.peek<PaginatedCouriersResult>(
+    getCouriersPageCacheKey({ date: selectedDate, status: 'all', query: '', limit: PAGE_SIZE, offset: 0 })
+  );
+
+  const [couriers, setCouriers] = useState<CourierWithDetails[]>(() => initialPeek?.data.items ?? []);
+  const [totalCount, setTotalCount] = useState(() => initialPeek?.data.total ?? 0);
+  const [hasMore, setHasMore] = useState(() => initialPeek?.data.hasMore ?? false);
+  const [tabCounts, setTabCounts] = useState<CourierTabCounts>(() => initialPeek?.data.counts ?? EMPTY_COURIER_COUNTS);
+  const [loading, setLoading] = useState(() => !initialPeek);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | CourierStatus>('all');
 
-  // Sticky Date Bar from Context
-  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
   const dateInputRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
   const loadedCountRef = useRef(0);
@@ -160,12 +168,37 @@ export const CouriersScreen: React.FC = () => {
   }, [searchQuery]);
 
   const fetchCouriers = useCallback(
-    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
-      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+    async (options: { offset?: number; limit?: number; append?: boolean; force?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false, force = false } = options;
       const reqId = ++requestIdRef.current;
+
+      const cacheKey = getCouriersPageCacheKey({
+        date: selectedDate,
+        query: debouncedSearch || undefined,
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+        limit,
+        offset,
+      });
+
+      const peeked = !append ? dataQueryCache.peek<PaginatedCouriersResult>(cacheKey) : null;
+
+      if (peeked && !force) {
+        setCouriers(peeked.data.items);
+        setTotalCount(peeked.data.total);
+        setHasMore(peeked.data.hasMore);
+        setTabCounts(peeked.data.counts);
+        setLoading(false);
+        if (!peeked.isStale) {
+          setIsSyncing(false);
+          return;
+        }
+      }
+
       try {
         if (append) {
           setLoadingMore(true);
+        } else if (peeked || force) {
+          setIsSyncing(true);
         } else {
           setLoading(true);
         }
@@ -186,6 +219,7 @@ export const CouriersScreen: React.FC = () => {
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);
+          setIsSyncing(false);
           setLoadingMore(false);
         }
       }
@@ -195,7 +229,7 @@ export const CouriersScreen: React.FC = () => {
 
   const loadCouriers = useCallback(async () => {
     const currentCount = Math.max(PAGE_SIZE, loadedCountRef.current);
-    await fetchCouriers({ offset: 0, limit: currentCount, append: false });
+    await fetchCouriers({ offset: 0, limit: currentCount, append: false, force: true });
   }, [fetchCouriers]);
 
   useEffect(() => {
@@ -217,6 +251,11 @@ export const CouriersScreen: React.FC = () => {
         setActiveCourier(c);
         if (c) {
           setCouriers((prev) => prev.map((row) => (row.id === c.id ? c : row)));
+          dataQueryCache.patchEntries<PaginatedCouriersResult>('couriers', (cached) =>
+            cached && Array.isArray(cached.items)
+              ? { ...cached, items: cached.items.map((row) => (row.id === c.id ? c : row)) }
+              : cached
+          );
         }
       }
     } catch (err) {
@@ -556,6 +595,9 @@ export const CouriersScreen: React.FC = () => {
           <h2 className="text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-2">
             <Truck className="w-6 h-6 text-[#1E75BB] dark:text-[#2D8AD1]" />
             <span>{strings.couriers.title}</span>
+            {isSyncing && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 dark:text-slate-500" aria-label="Syncing" />
+            )}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
             {strings.couriers.subtitle}

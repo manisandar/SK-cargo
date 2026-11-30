@@ -12,9 +12,10 @@ import {
   RotateCcw,
   CheckCircle2,
 } from 'lucide-react';
-import { useRepository, ParcelWithDetails, ParcelStatus, ParcelTabCounts } from '../data';
+import { useRepository, ParcelWithDetails, ParcelStatus, ParcelTabCounts, PaginatedParcelsResult } from '../data';
 import { strings } from '../strings';
 import { formatLocalDate, formatDisplayDate } from '../utils/date';
+import { dataQueryCache, getParcelsPageCacheKey } from '../utils/inMemoryCache';
 import { useDateFilter } from '../context/DateFilterContext';
 import { ReceiveSheet } from '../components/ReceiveSheet';
 import { ParcelDetailModal } from '../components/ParcelDetailModal';
@@ -35,18 +36,25 @@ const EMPTY_TAB_COUNTS: ParcelTabCounts = {
 export const ParcelsScreen: React.FC = () => {
   const repository = useRepository();
 
-  const [parcels, setParcels] = useState<ParcelWithDetails[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
-  const [totalPieces, setTotalPieces] = useState(0);
-  const [totalWeight, setTotalWeight] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [tabCounts, setTabCounts] = useState<ParcelTabCounts>(EMPTY_TAB_COUNTS);
-  const [loading, setLoading] = useState(true);
+  // Global sticky date filter
+  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
+
+  // Seed initial state synchronously from SWR cache (0ms instant tab return!)
+  const initialPeek = dataQueryCache.peek<PaginatedParcelsResult>(
+    getParcelsPageCacheKey({ date: selectedDate, status: 'all', query: '', limit: PAGE_SIZE, offset: 0 })
+  );
+
+  const [parcels, setParcels] = useState<ParcelWithDetails[]>(() => initialPeek?.data.items ?? []);
+  const [totalCount, setTotalCount] = useState(() => initialPeek?.data.total ?? 0);
+  const [totalPieces, setTotalPieces] = useState(() => initialPeek?.data.totalPieces ?? 0);
+  const [totalWeight, setTotalWeight] = useState(() => initialPeek?.data.totalWeightKg ?? 0);
+  const [hasMore, setHasMore] = useState(() => initialPeek?.data.hasMore ?? false);
+  const [tabCounts, setTabCounts] = useState<ParcelTabCounts>(() => initialPeek?.data.counts ?? EMPTY_TAB_COUNTS);
+  const [loading, setLoading] = useState(() => !initialPeek);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [isReceiveSheetOpen, setIsReceiveSheetOpen] = useState(false);
 
-  // Global sticky date filter
-  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -70,13 +78,39 @@ export const ParcelsScreen: React.FC = () => {
   }, [searchQuery]);
 
   const fetchParcels = useCallback(
-    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
-      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+    async (options: { offset?: number; limit?: number; append?: boolean; force?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false, force = false } = options;
       const reqId = ++requestIdRef.current;
+
+      const cacheKey = getParcelsPageCacheKey({
+        date: selectedDate,
+        query: debouncedSearch || undefined,
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+        limit,
+        offset,
+      });
+
+      const peeked = !append ? dataQueryCache.peek<PaginatedParcelsResult>(cacheKey) : null;
+
+      if (peeked && !force) {
+        setParcels(peeked.data.items);
+        setTotalCount(peeked.data.total);
+        setTotalPieces(peeked.data.totalPieces);
+        setTotalWeight(peeked.data.totalWeightKg);
+        setHasMore(peeked.data.hasMore);
+        setTabCounts(peeked.data.counts);
+        setLoading(false);
+        if (!peeked.isStale) {
+          setIsSyncing(false);
+          return;
+        }
+      }
 
       try {
         if (append) {
           setLoadingMore(true);
+        } else if (peeked || force) {
+          setIsSyncing(true);
         } else {
           setLoading(true);
         }
@@ -102,6 +136,7 @@ export const ParcelsScreen: React.FC = () => {
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);
+          setIsSyncing(false);
           setLoadingMore(false);
         }
       }
@@ -120,7 +155,7 @@ export const ParcelsScreen: React.FC = () => {
 
   const refreshCurrentList = useCallback(() => {
     const currentCount = Math.max(PAGE_SIZE, parcels.length);
-    fetchParcels({ offset: 0, limit: currentCount, append: false });
+    fetchParcels({ offset: 0, limit: currentCount, append: false, force: true });
   }, [fetchParcels, parcels.length]);
 
   return (
@@ -131,6 +166,9 @@ export const ParcelsScreen: React.FC = () => {
           <h2 className="text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-2">
             <PackageSearch className="w-6 h-6 text-[#1E75BB] dark:text-[#2D8AD1]" />
             <span>{strings.parcelsList.title}</span>
+            {isSyncing && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 dark:text-slate-500" aria-label="Syncing" />
+            )}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
             {strings.parcelsList.totalFound(totalCount, totalPieces)} •{' '}

@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useRepository, CustomerWithStats } from '../data';
+import { useRepository, CustomerWithStats, PaginatedResult } from '../data';
 import { Customer, ParcelWithDetails } from '../types';
 import { strings } from '../strings';
 import { formatLocalDate } from '../utils/date';
+import { dataQueryCache, getCustomersPageCacheKey } from '../utils/inMemoryCache';
 import { ParcelDetailModal } from '../components/ParcelDetailModal';
 import { CustomerMergeModal } from '../components/CustomerMergeModal';
 import { LoadMoreBar } from '../components/LoadMoreBar';
@@ -32,11 +33,17 @@ const PAGE_SIZE = 15;
 export const CustomersScreen: React.FC = () => {
   const repository = useRepository();
 
+  // Seed initial state synchronously from SWR cache (0ms instant tab return!)
+  const initialPeek = dataQueryCache.peek<PaginatedResult<CustomerWithStats>>(
+    getCustomersPageCacheKey({ query: '', sort: 'shipments', limit: PAGE_SIZE, offset: 0 })
+  );
+
   // Paginated customer directory state
-  const [customers, setCustomers] = useState<CustomerWithStats[]>([]);
-  const [totalCustomers, setTotalCustomers] = useState(0);
-  const [hasMoreCustomers, setHasMoreCustomers] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [customers, setCustomers] = useState<CustomerWithStats[]>(() => initialPeek?.data.items ?? []);
+  const [totalCustomers, setTotalCustomers] = useState(() => initialPeek?.data.total ?? 0);
+  const [hasMoreCustomers, setHasMoreCustomers] = useState(() => initialPeek?.data.hasMore ?? false);
+  const [loading, setLoading] = useState(() => !initialPeek);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [loadingMoreCustomers, setLoadingMoreCustomers] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -88,12 +95,35 @@ export const CustomersScreen: React.FC = () => {
   }, [searchQuery]);
 
   const fetchCustomers = useCallback(
-    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
-      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+    async (options: { offset?: number; limit?: number; append?: boolean; force?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false, force = false } = options;
       const reqId = ++customerReqIdRef.current;
+
+      const cacheKey = getCustomersPageCacheKey({
+        query: debouncedSearch || undefined,
+        sort: customerSort,
+        limit,
+        offset,
+      });
+
+      const peeked = !append ? dataQueryCache.peek<PaginatedResult<CustomerWithStats>>(cacheKey) : null;
+
+      if (peeked && !force) {
+        setCustomers(peeked.data.items);
+        setTotalCustomers(peeked.data.total);
+        setHasMoreCustomers(peeked.data.hasMore);
+        setLoading(false);
+        if (!peeked.isStale) {
+          setIsSyncing(false);
+          return;
+        }
+      }
+
       try {
         if (append) {
           setLoadingMoreCustomers(true);
+        } else if (peeked || force) {
+          setIsSyncing(true);
         } else {
           setLoading(true);
         }
@@ -112,6 +142,7 @@ export const CustomersScreen: React.FC = () => {
       } finally {
         if (reqId === customerReqIdRef.current) {
           setLoading(false);
+          setIsSyncing(false);
           setLoadingMoreCustomers(false);
         }
       }
@@ -188,7 +219,7 @@ export const CustomersScreen: React.FC = () => {
 
   const refreshData = useCallback(async () => {
     const custLimit = Math.max(PAGE_SIZE, loadedCustomersRef.current);
-    await fetchCustomers({ offset: 0, limit: custLimit, append: false });
+    await fetchCustomers({ offset: 0, limit: custLimit, append: false, force: true });
     if (selectedCustomerId) {
       const logsLimit = Math.max(PAGE_SIZE, loadedLogsRef.current);
       await fetchCustomerHistory(selectedCustomerId, { offset: 0, limit: logsLimit, append: false });
@@ -318,6 +349,9 @@ export const CustomersScreen: React.FC = () => {
               <h2 className="text-lg sm:text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] tracking-tight flex items-center gap-2">
                 <Users className="w-5 h-5 text-[#1E75BB] dark:text-[#2D8AD1]" />
                 <span>{strings.customers.title}</span>
+                {isSyncing && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 dark:text-slate-500" aria-label="Syncing" />
+                )}
               </h2>
               <p className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 mt-0.5">
                 {strings.customers.subtitle}

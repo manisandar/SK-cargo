@@ -21,10 +21,11 @@ import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
 import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
 import { useDateFilter } from '../context/DateFilterContext';
-import { BoxWithDetails, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
+import { BoxWithDetails, PaginatedResult, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
 import { formatDisplayDate, formatLocalDate } from '../utils/date';
 import { compressPhoto } from '../utils/imageCompression';
+import { dataQueryCache, getBoxesPageCacheKey } from '../utils/inMemoryCache';
 
 const getCourierBadgeStyle = (status?: string) => {
   switch (status) {
@@ -45,16 +46,23 @@ export const RepackingScreen: React.FC = () => {
   const repository = useRepository();
   const { user } = useAuth();
 
-  const [boxes, setBoxes] = useState<BoxWithDetails[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(true);
+  // Sticky Date Bar from Context
+  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
+
+  // Seed initial state synchronously from SWR cache (0ms instant tab return!)
+  const initialPeek = dataQueryCache.peek<PaginatedResult<BoxWithDetails>>(
+    getBoxesPageCacheKey({ date: selectedDate, query: '', limit: PAGE_SIZE, offset: 0 })
+  );
+
+  const [boxes, setBoxes] = useState<BoxWithDetails[]>(() => initialPeek?.data.items ?? []);
+  const [totalCount, setTotalCount] = useState(() => initialPeek?.data.total ?? 0);
+  const [hasMore, setHasMore] = useState(() => initialPeek?.data.hasMore ?? false);
+  const [loading, setLoading] = useState(() => !initialPeek);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
 
-  // Sticky Date Bar from Context
-  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
   const dateInputRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
   const loadedCountRef = useRef(0);
@@ -180,12 +188,35 @@ export const RepackingScreen: React.FC = () => {
   }, [searchQuery]);
 
   const fetchBoxes = useCallback(
-    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
-      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+    async (options: { offset?: number; limit?: number; append?: boolean; force?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false, force = false } = options;
       const reqId = ++requestIdRef.current;
+
+      const cacheKey = getBoxesPageCacheKey({
+        date: selectedDate,
+        query: debouncedSearch || undefined,
+        limit,
+        offset,
+      });
+
+      const peeked = !append ? dataQueryCache.peek<PaginatedResult<BoxWithDetails>>(cacheKey) : null;
+
+      if (peeked && !force) {
+        setBoxes(peeked.data.items);
+        setTotalCount(peeked.data.total);
+        setHasMore(peeked.data.hasMore);
+        setLoading(false);
+        if (!peeked.isStale) {
+          setIsSyncing(false);
+          return;
+        }
+      }
+
       try {
         if (append) {
           setLoadingMore(true);
+        } else if (peeked || force) {
+          setIsSyncing(true);
         } else {
           setLoading(true);
         }
@@ -204,6 +235,7 @@ export const RepackingScreen: React.FC = () => {
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);
+          setIsSyncing(false);
           setLoadingMore(false);
         }
       }
@@ -213,7 +245,7 @@ export const RepackingScreen: React.FC = () => {
 
   const loadBoxes = useCallback(async () => {
     const currentCount = Math.max(PAGE_SIZE, loadedCountRef.current);
-    await fetchBoxes({ offset: 0, limit: currentCount, append: false });
+    await fetchBoxes({ offset: 0, limit: currentCount, append: false, force: true });
   }, [fetchBoxes]);
 
   useEffect(() => {
@@ -235,6 +267,11 @@ export const RepackingScreen: React.FC = () => {
         setActiveBox(box);
         if (box) {
           setBoxes((prev) => prev.map((b) => (b.id === box.id ? box : b)));
+          dataQueryCache.patchEntries<PaginatedResult<BoxWithDetails>>('boxes', (cached) =>
+            cached && Array.isArray(cached.items)
+              ? { ...cached, items: cached.items.map((b) => (b.id === box.id ? box : b)) }
+              : cached
+          );
         }
       }
     } catch (err) {
@@ -450,6 +487,9 @@ export const RepackingScreen: React.FC = () => {
           <h2 className="text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-2">
             <Boxes className="w-6 h-6 text-[#1E75BB] dark:text-[#2D8AD1]" />
             <span>{strings.repacking.title}</span>
+            {isSyncing && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 dark:text-slate-500" aria-label="Syncing" />
+            )}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
             {strings.repacking.subtitle}

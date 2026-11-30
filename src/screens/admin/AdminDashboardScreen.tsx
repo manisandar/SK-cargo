@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useRepository, AdminKPIData } from '../../data';
 import { strings } from '../../strings';
 import { getTodayIsoDate } from '../../utils/date';
+import { dataQueryCache, getAdminKpiCacheKey } from '../../utils/inMemoryCache';
 import {
   LayoutDashboard,
   PackagePlus,
@@ -31,8 +32,14 @@ export const AdminDashboardScreen: React.FC = () => {
   const [graphMetric, setGraphMetric] = useState<'weight' | 'shipments' | 'pieces'>('weight');
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
 
-  const [kpis, setKpis] = useState<AdminKPIData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const todayInit = getTodayIsoDate();
+  const initialPeek = dataQueryCache.peek<AdminKPIData>(
+    getAdminKpiCacheKey({ from: todayInit, to: todayInit })
+  );
+
+  const [kpis, setKpis] = useState<AdminKPIData | null>(() => initialPeek?.data ?? null);
+  const [loading, setLoading] = useState(() => !initialPeek);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
 
   const calculateDateRange = useCallback(() => {
@@ -58,21 +65,43 @@ export const AdminDashboardScreen: React.FC = () => {
     return undefined; // All time
   }, [period, customFrom, customTo]);
 
-  const loadMetrics = useCallback(async () => {
-    setLoading(true);
+  const loadMetrics = useCallback(async (force: boolean = false) => {
+    const range = calculateDateRange();
+    const cacheKey = getAdminKpiCacheKey(range);
+
+    if (force) {
+      dataQueryCache.markStale('kpi');
+    }
+
+    const peeked = !force ? dataQueryCache.peek<AdminKPIData>(cacheKey) : null;
+    if (peeked) {
+      setKpis(peeked.data);
+      setLoading(false);
+      if (!peeked.isStale) {
+        setIsSyncing(false);
+        return;
+      }
+    }
+
+    if (peeked || force) {
+      setIsSyncing(true);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const range = calculateDateRange();
       const data = await repository.getAdminKPIs(range);
       setKpis(data);
     } catch (err) {
       console.error('Failed to load KPIs:', err);
     } finally {
       setLoading(false);
+      setIsSyncing(false);
     }
   }, [repository, calculateDateRange]);
 
   useEffect(() => {
-    loadMetrics();
+    loadMetrics(false);
   }, [loadMetrics]);
 
   // Dynamic intake title based on period
@@ -426,11 +455,11 @@ export const AdminDashboardScreen: React.FC = () => {
               {strings.admin.dashboardTitle}
             </h2>
             <button
-              onClick={loadMetrics}
+              onClick={() => loadMetrics(true)}
               title="Refresh metrics immediately"
               className="p-1 sm:p-1.5 text-slate-400 hover:text-[#1E75BB] dark:hover:text-[#2D8AD1] hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors shrink-0"
             >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#1E75BB]' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${loading || isSyncing ? 'animate-spin text-[#1E75BB]' : ''}`} />
             </button>
           </div>
           <p className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400">

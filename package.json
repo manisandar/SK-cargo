@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "npx tsx src/utils/__tests__/imageCompression.test.ts && npx tsx src/data/__tests__/repository.test.ts"
+    "test": "npx tsx src/utils/__tests__/imageCompression.test.ts && npx tsx src/utils/__tests__/inMemoryCache.test.ts && npx tsx src/data/__tests__/repository.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
