@@ -81,6 +81,9 @@ export const CouriersScreen: React.FC = () => {
   // Manage Courier Modal
   const [selectedCourierId, setSelectedCourierId] = useState<string | null>(null);
   const [activeCourier, setActiveCourier] = useState<CourierWithDetails | null>(null);
+  const [loadingCourierDetails, setLoadingCourierDetails] = useState(false);
+  const skipNextFetchCourierIdRef = useRef<string | null>(null);
+  const courierDetailReqIdRef = useRef(0);
 
   // Edit Truck Number State
   const [isEditingTruckNo, setIsEditingTruckNo] = useState(false);
@@ -91,6 +94,7 @@ export const CouriersScreen: React.FC = () => {
   const [dispatchTargetCourier, setDispatchTargetCourier] = useState<CourierWithDetails | null>(null);
   const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>(todayIso);
   const [isDispatching, setIsDispatching] = useState(false);
+  const [updatingStatusTarget, setUpdatingStatusTarget] = useState<CourierStatus | null>(null);
 
   // Manage Modal View State: 'details' | 'load_box' | 'load_parcel'
   const [modalView, setModalView] = useState<'details' | 'load_box' | 'load_parcel'>('details');
@@ -102,8 +106,9 @@ export const CouriersScreen: React.FC = () => {
   // Load Loose Parcels list
   const [availableParcels, setAvailableParcels] = useState<ParcelWithDetails[]>([]);
   const [loadingParcels, setLoadingParcels] = useState(false);
-  const [looseQtyMap, setLooseQtyMap] = useState<Record<string, number>>({});
-  const [isLoadingCargo, setIsLoadingCargo] = useState(false);
+  const [looseQtyMap, setLooseQtyMap] = useState<Record<string, string>>({});
+  const [loadingCargoId, setLoadingCargoId] = useState<string | null>(null);
+  const [unloadingCargoId, setUnloadingCargoId] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
   // Courier / Truck Photos upload
@@ -122,7 +127,7 @@ export const CouriersScreen: React.FC = () => {
       }
       await repository.addCourierPhotos(activeCourier.id, blobs);
       await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
+      void loadCouriers();
     } catch (err: unknown) {
       console.error('Failed to upload truck photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
@@ -138,7 +143,7 @@ export const CouriersScreen: React.FC = () => {
     try {
       await repository.deleteCourierPhoto(photoId);
       await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
+      void loadCouriers();
     } catch (err: unknown) {
       console.error('Failed to delete photo:', err);
       alert('Failed to delete photo.');
@@ -206,19 +211,39 @@ export const CouriersScreen: React.FC = () => {
 
   // Load detailed courier when selected
   const loadCourierDetails = useCallback(async (courierId: string) => {
+    const reqId = ++courierDetailReqIdRef.current;
+    setLoadingCourierDetails(true);
     try {
       const c = await repository.getCourierById(courierId);
-      setActiveCourier(c);
+      if (reqId === courierDetailReqIdRef.current) {
+        setActiveCourier(c);
+      }
     } catch (err) {
       console.error('Failed to load courier details:', err);
+    } finally {
+      if (reqId === courierDetailReqIdRef.current) {
+        setLoadingCourierDetails(false);
+      }
     }
   }, [repository]);
 
+  const handleOpenCourier = (courier: CourierWithDetails) => {
+    setActiveCourier(courier);
+    setModalView('details');
+    setSelectedCourierId(courier.id);
+  };
+
   useEffect(() => {
     if (selectedCourierId) {
-      loadCourierDetails(selectedCourierId);
       setModalView('details');
+      if (skipNextFetchCourierIdRef.current === selectedCourierId) {
+        skipNextFetchCourierIdRef.current = null;
+        return;
+      }
+      loadCourierDetails(selectedCourierId);
     } else {
+      courierDetailReqIdRef.current++;
+      setLoadingCourierDetails(false);
       setActiveCourier(null);
     }
   }, [selectedCourierId, loadCourierDetails]);
@@ -244,8 +269,16 @@ export const CouriersScreen: React.FC = () => {
 
       setIsCreateModalOpen(false);
       setNewTruckNo('');
-      await loadCouriers();
+      // Open immediately with returned object (no extra roundtrip wait)
+      skipNextFetchCourierIdRef.current = created.id;
+      setActiveCourier(created);
+      setModalView('details');
       setSelectedCourierId(created.id);
+      if ((selectedDate === 'all' || selectedDate === todayIso) && (statusFilter === 'all' || statusFilter === 'draft')) {
+        setCouriers((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+        setTotalCount((prev) => prev + 1);
+      }
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to create courier';
       setCreateError(msg);
@@ -266,11 +299,12 @@ export const CouriersScreen: React.FC = () => {
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.updateCourierTruckNo(activeCourier.id, trimmed, userId);
-      await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
+      setActiveCourier((prev) => (prev ? { ...prev, truck_no: trimmed } : prev));
+      setCouriers((prev) => prev.map((c) => (c.id === activeCourier.id ? { ...c, truck_no: trimmed } : c)));
       setIsEditingTruckNo(false);
       setActionSuccess(`Updated truck number to "${trimmed}"`);
       setTimeout(() => setActionSuccess(null), 3000);
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update truck number';
       alert(msg);
@@ -295,10 +329,11 @@ export const CouriersScreen: React.FC = () => {
     }
     try {
       const userId = user?.id || crypto.randomUUID();
+      const deletedTruckNo = activeCourier.truck_no;
       await repository.deleteCourier(activeCourier.id, userId);
       setSelectedCourierId(null);
       await loadCouriers();
-      setActionSuccess(`Deleted truck run "${activeCourier.truck_no}"`);
+      setActionSuccess(`Deleted truck run "${deletedTruckNo}"`);
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to delete courier';
@@ -323,33 +358,36 @@ export const CouriersScreen: React.FC = () => {
 
   // Execute loading box
   const handleLoadBox = async (boxId: string) => {
-    if (!activeCourier) return;
-    setIsLoadingCargo(true);
+    if (!activeCourier || loadingCargoId) return;
+    setLoadingCargoId(boxId);
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.addBoxToCourier(activeCourier.id, boxId, userId);
       await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
       setModalView('details');
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load box';
       alert(msg);
     } finally {
-      setIsLoadingCargo(false);
+      setLoadingCargoId(null);
     }
   };
 
   // Unload box from courier
   const handleUnloadBox = async (boxId: string) => {
-    if (!activeCourier) return;
+    if (!activeCourier || unloadingCargoId) return;
+    setUnloadingCargoId(boxId);
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.removeBoxFromCourier(activeCourier.id, boxId, userId);
       await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove box';
       alert(msg);
+    } finally {
+      setUnloadingCargoId(null);
     }
   };
 
@@ -362,11 +400,11 @@ export const CouriersScreen: React.FC = () => {
       const available = all.filter((p) => p.breakdown.stored_qty > 0);
       setAvailableParcels(available);
 
-      const qMap: Record<string, number> = {};
+      const qMap: Record<string, string> = {};
       available.forEach((p) => {
         p.items.forEach((it) => {
           if (it.stored_qty > 0) {
-            qMap[it.id] = it.stored_qty;
+            qMap[it.id] = String(it.stored_qty);
           }
         });
       });
@@ -380,39 +418,44 @@ export const CouriersScreen: React.FC = () => {
 
   // Execute load loose parcel item
   const handleLoadLooseParcel = async (parcel: ParcelWithDetails, item: ParcelItemWithDetails) => {
-    if (!activeCourier) return;
-    const qtyToLoad = looseQtyMap[item.id] || item.stored_qty;
+    if (!activeCourier || loadingCargoId) return;
+    const rawQty = looseQtyMap[item.id];
+    const parsedQty = rawQty === undefined || rawQty.trim() === '' ? item.stored_qty : parseInt(rawQty, 10);
+    const qtyToLoad = Number.isNaN(parsedQty) ? 0 : parsedQty;
     if (qtyToLoad <= 0 || qtyToLoad > item.stored_qty) {
       alert(`Please enter a quantity between 1 and ${item.stored_qty}`);
       return;
     }
 
-    setIsLoadingCargo(true);
+    setLoadingCargoId(item.id);
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.addLooseParcelItemPiecesToCourier(activeCourier.id, parcel.id, item.id, qtyToLoad, userId);
       await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
       setModalView('details');
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load parcel';
       alert(msg);
     } finally {
-      setIsLoadingCargo(false);
+      setLoadingCargoId(null);
     }
   };
 
   // Unload loose parcel item
   const handleUnloadParcel = async (itemId: string) => {
-    if (!activeCourier) return;
+    if (!activeCourier || unloadingCargoId) return;
+    setUnloadingCargoId(itemId);
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.removeLooseParcelItemPiecesFromCourier(activeCourier.id, itemId, userId);
       await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove parcel';
       alert(msg);
+    } finally {
+      setUnloadingCargoId(null);
     }
   };
 
@@ -425,27 +468,29 @@ export const CouriersScreen: React.FC = () => {
   // Confirm Dispatch with Selected Date
   const handleConfirmDispatch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!dispatchTargetCourier || !selectedDispatchDate) return;
+    if (!dispatchTargetCourier || !selectedDispatchDate || isDispatching) return;
 
     setIsDispatching(true);
     const userId = user?.id || crypto.randomUUID();
+    const targetTruckNo = dispatchTargetCourier.truck_no;
+    const targetId = dispatchTargetCourier.id;
+    const chosenDate = selectedDispatchDate;
     try {
-      await repository.updateCourierStatus(
-        dispatchTargetCourier.id,
+      const updated = await repository.updateCourierStatus(
+        targetId,
         'in_transit',
         userId,
         undefined,
-        selectedDispatchDate
+        chosenDate
       );
-      if (activeCourier && activeCourier.id === dispatchTargetCourier.id) {
-        await loadCourierDetails(dispatchTargetCourier.id);
+      if (activeCourier && activeCourier.id === targetId) {
+        setActiveCourier(updated);
       }
-      await loadCouriers();
-      setActionSuccess(
-        `Truck ${dispatchTargetCourier.truck_no} dispatched (${formatLocalDate(selectedDispatchDate)})`
-      );
-      setTimeout(() => setActionSuccess(null), 3000);
+      setCouriers((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       setDispatchTargetCourier(null);
+      setActionSuccess(`Truck ${targetTruckNo} dispatched (${formatLocalDate(chosenDate)})`);
+      setTimeout(() => setActionSuccess(null), 3000);
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to dispatch truck';
       alert(msg);
@@ -456,7 +501,7 @@ export const CouriersScreen: React.FC = () => {
 
   // Status transitions
   const handleUpdateStatus = async (toStatus: CourierStatus) => {
-    if (!activeCourier) return;
+    if (!activeCourier || updatingStatusTarget) return;
 
     if (toStatus === 'delivered') {
       if (!isAdmin) {
@@ -478,15 +523,19 @@ export const CouriersScreen: React.FC = () => {
     }
 
     const userId = user?.id || crypto.randomUUID();
+    setUpdatingStatusTarget(toStatus);
     try {
-      await repository.updateCourierStatus(activeCourier.id, toStatus, userId);
-      await loadCourierDetails(activeCourier.id);
-      await loadCouriers();
+      const updated = await repository.updateCourierStatus(activeCourier.id, toStatus, userId);
+      setActiveCourier(updated);
+      setCouriers((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       setActionSuccess(`Courier status updated to ${strings.statuses[toStatus] || toStatus}`);
       setTimeout(() => setActionSuccess(null), 3000);
+      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update courier status';
       alert(msg);
+    } finally {
+      setUpdatingStatusTarget(null);
     }
   };
 
@@ -737,7 +786,7 @@ export const CouriersScreen: React.FC = () => {
             return (
               <div
                 key={c.id}
-                onClick={() => setSelectedCourierId(c.id)}
+                onClick={() => handleOpenCourier(c)}
                 className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs space-y-2.5 hover:border-[#1E75BB] dark:hover:border-[#2D8AD1] transition-all cursor-pointer flex flex-col justify-between group"
               >
                 <div className="space-y-3">
@@ -758,7 +807,7 @@ export const CouriersScreen: React.FC = () => {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        setSelectedCourierId(c.id);
+                        handleOpenCourier(c);
                       }}
                       className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[36px]"
                     >
@@ -921,12 +970,17 @@ export const CouriersScreen: React.FC = () => {
       )}
 
       {/* Manage Courier Details Modal */}
-      {selectedCourierId && activeCourier && (
+      {selectedCourierId && (
         <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
           <div className="w-full max-w-xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden space-y-4 p-5 max-h-[92vh] flex flex-col animate-in zoom-in-95">
-
-            {/* View 1: Main Courier Manifest View */}
-            {modalView === 'details' ? (
+            {!activeCourier ? (
+              <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2.5">
+                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" />
+                <span>Loading courier details...</span>
+              </div>
+            ) : (
+            /* View 1: Main Courier Manifest View */
+            modalView === 'details' ? (
               <>
                 {/* Modal Header */}
                 <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
@@ -941,6 +995,9 @@ export const CouriersScreen: React.FC = () => {
                     >
                       {strings.statuses[activeCourier.status]}
                     </span>
+                    {loadingCourierDetails && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1E75BB]" />
+                    )}
                   </div>
                   <button
                     onClick={() => {
@@ -1156,20 +1213,30 @@ export const CouriersScreen: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => handleUpdateStatus('delivered')}
-                            className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
+                            disabled={Boolean(updatingStatusTarget)}
+                            className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
                             title="Mark truck run as delivered and update all cargo contents to Delivered"
                           >
-                            <CheckCircle2 className="w-4 h-4" />
+                            {updatingStatusTarget === 'delivered' ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4" />
+                            )}
                             <span>{strings.couriers.markDeliveredButton}</span>
                           </button>
 
                           <button
                             type="button"
                             onClick={() => handleUpdateStatus('draft')}
-                            className="px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5 shrink-0"
+                            disabled={Boolean(updatingStatusTarget)}
+                            className="px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5 shrink-0"
                             title="Revert back to loading stage"
                           >
-                            <RotateCcw className="w-3.5 h-3.5" />
+                            {updatingStatusTarget === 'draft' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            )}
                             <span>{strings.couriers.revertToDraftButton}</span>
                           </button>
                         </>
@@ -1177,10 +1244,15 @@ export const CouriersScreen: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleUpdateStatus('draft')}
-                          className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center justify-center gap-1.5"
+                          disabled={Boolean(updatingStatusTarget)}
+                          className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center justify-center gap-1.5"
                           title="Revert back to loading stage"
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
+                          {updatingStatusTarget === 'draft' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
                           <span>{strings.couriers.revertToDraftButton}</span>
                         </button>
                       )}
@@ -1197,10 +1269,15 @@ export const CouriersScreen: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleUpdateStatus('in_transit')}
-                          className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/60 text-[#ED7D24] dark:text-amber-400 border border-amber-200 dark:border-amber-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5"
+                          disabled={Boolean(updatingStatusTarget)}
+                          className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/60 disabled:opacity-60 text-[#ED7D24] dark:text-amber-400 border border-amber-200 dark:border-amber-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5"
                           title="Revert back to in transit if marked delivered by mistake"
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
+                          {updatingStatusTarget === 'in_transit' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
                           <span>{strings.couriers.revertToTransitButton}</span>
                         </button>
                       )}
@@ -1276,10 +1353,15 @@ export const CouriersScreen: React.FC = () => {
                               {activeCourier.status === 'draft' && (
                                 <button
                                   onClick={() => handleUnloadBox(b.id)}
+                                  disabled={Boolean(unloadingCargoId)}
                                   title={strings.couriers.removeCargo}
-                                  className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
+                                  className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
+                                  {unloadingCargoId === b.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
                                   <span>Remove</span>
                                 </button>
                               )}
@@ -1353,10 +1435,15 @@ export const CouriersScreen: React.FC = () => {
                               {activeCourier.status === 'draft' && (
                                 <button
                                   onClick={() => handleUnloadParcel(li.id)}
+                                  disabled={Boolean(unloadingCargoId)}
                                   title={strings.couriers.removeCargo}
-                                  className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
+                                  className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
+                                  {unloadingCargoId === li.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
                                   <span>Remove</span>
                                 </button>
                               )}
@@ -1419,10 +1506,11 @@ export const CouriersScreen: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleLoadBox(b.id)}
-                          disabled={isLoadingCargo}
-                          className="px-4 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-lg text-xs font-bold min-h-[36px] transition-colors"
+                          disabled={Boolean(loadingCargoId)}
+                          className="px-4 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white rounded-lg text-xs font-bold min-h-[36px] transition-colors flex items-center gap-1"
                         >
-                          Load
+                          {loadingCargoId === b.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                          <span>Load</span>
                         </button>
                       </div>
                     ))
@@ -1490,7 +1578,8 @@ export const CouriersScreen: React.FC = () => {
 
                           <div className="space-y-2">
                             {availableItems.map((it) => {
-                              const selectedQty = looseQtyMap[it.id] ?? it.stored_qty;
+                              const selectedQty = looseQtyMap[it.id] ?? String(it.stored_qty);
+                              const isThisLoading = loadingCargoId === it.id;
 
                               return (
                                 <div
@@ -1512,15 +1601,30 @@ export const CouriersScreen: React.FC = () => {
                                   <div className="flex items-center gap-2">
                                     <input
                                       type="number"
+                                      inputMode="numeric"
                                       min="1"
                                       max={it.stored_qty}
                                       value={selectedQty}
+                                      onFocus={(e) => e.currentTarget.select()}
+                                      onClick={(e) => e.currentTarget.select()}
                                       onChange={(e) => {
-                                        const val = parseInt(e.target.value, 10) || 0;
-                                        setLooseQtyMap((prev) => ({
-                                          ...prev,
-                                          [it.id]: Math.min(it.stored_qty, Math.max(1, val)),
-                                        }));
+                                        const raw = e.target.value;
+                                        if (raw === '') {
+                                          setLooseQtyMap((prev) => ({ ...prev, [it.id]: '' }));
+                                          return;
+                                        }
+                                        const parsed = parseInt(raw, 10);
+                                        if (!Number.isNaN(parsed)) {
+                                          setLooseQtyMap((prev) => ({
+                                            ...prev,
+                                            [it.id]: String(Math.min(it.stored_qty, Math.max(0, parsed))),
+                                          }));
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        const parsed = parseInt(looseQtyMap[it.id] ?? '', 10);
+                                        const clamped = Number.isNaN(parsed) || parsed < 1 ? 1 : Math.min(it.stored_qty, parsed);
+                                        setLooseQtyMap((prev) => ({ ...prev, [it.id]: String(clamped) }));
                                       }}
                                       className="w-16 px-2 py-1 border border-slate-300 dark:border-slate-600 rounded-lg text-xs font-bold text-slate-800 dark:text-slate-100 text-center bg-white dark:bg-slate-900"
                                     />
@@ -1528,10 +1632,10 @@ export const CouriersScreen: React.FC = () => {
                                     <button
                                       type="button"
                                       onClick={() => handleLoadLooseParcel(p, it)}
-                                      disabled={isLoadingCargo}
-                                      className="px-3.5 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1 min-h-[34px]"
+                                      disabled={Boolean(loadingCargoId)}
+                                      className="px-3.5 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1 min-h-[34px]"
                                     >
-                                      {isLoadingCargo && <Loader2 className="w-3 h-3 animate-spin" />}
+                                      {isThisLoading && <Loader2 className="w-3 h-3 animate-spin" />}
                                       <span>Load</span>
                                     </button>
                                   </div>
@@ -1545,6 +1649,7 @@ export const CouriersScreen: React.FC = () => {
                   )}
                 </div>
               </>
+            )
             )}
           </div>
         </div>
@@ -1600,19 +1705,22 @@ export const CouriersScreen: React.FC = () => {
                 <Calendar className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
                 <span>{strings.couriers.selectDispatchDateLabel}</span>
               </label>
-              <input
-                type="date"
-                value={selectedDispatchDate}
-                onChange={(e) => setSelectedDispatchDate(e.target.value)}
-                required
-                className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 min-h-[44px]"
-                autoFocus
-              />
-              {selectedDispatchDate && (
-                <div className="text-[11px] font-semibold text-[#1E75BB] dark:text-[#2D8AD1]">
-                  {formatDisplayDate(selectedDispatchDate)}
+              <div className="relative w-full overflow-hidden rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus-within:border-[#1E75BB] focus-within:ring-2 focus-within:ring-[#1E75BB]/20 transition-all">
+                <div className="w-full px-3.5 py-2.5 min-h-[44px] flex items-center justify-between gap-2 text-sm font-bold text-slate-900 dark:text-slate-100 pointer-events-none select-none">
+                  <span className="truncate">
+                    {selectedDispatchDate ? formatDisplayDate(selectedDispatchDate) : 'Select dispatch date'}
+                  </span>
+                  <Calendar className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
                 </div>
-              )}
+                <input
+                  type="date"
+                  value={selectedDispatchDate}
+                  onChange={(e) => setSelectedDispatchDate(e.target.value)}
+                  required
+                  aria-label={strings.couriers.selectDispatchDateLabel}
+                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                />
+              </div>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">

@@ -1577,6 +1577,9 @@ export class LocalRepository implements IRepository {
   ): Promise<void> {
     const box = await db.boxes.get(boxId);
     if (!box) throw new Error('Box not found');
+    if (box.courier_id || box.status !== 'active') {
+      throw new Error('Cannot modify big box while loaded on a courier truck. Unload it from the courier first.');
+    }
 
     const parcel = await db.parcels.get(parcelId);
     if (!parcel) throw new Error('Parcel not found');
@@ -1632,6 +1635,10 @@ export class LocalRepository implements IRepository {
     boxItemId: string,
     userId: string
   ): Promise<void> {
+    const box = await db.boxes.get(boxId);
+    if (box && (box.courier_id || box.status !== 'active')) {
+      throw new Error('Cannot modify big box while loaded on a courier truck. Unload it from the courier first.');
+    }
     const item = await db.box_items.get(boxItemId);
     if (!item) return;
 

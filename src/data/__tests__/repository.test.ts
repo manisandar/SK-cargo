@@ -381,10 +381,42 @@ async function runTests() {
   console.assert(!courierAfterDelete?.photos || courierAfterDelete.photos.length === 0, 'Courier photo should be deleted');
   console.log('✅ Test 10 Passed: Box and Courier photo upload and deletion functional.');
 
-  // Test 11: Guard preventing deletion of Big Box loaded on Courier
-  console.log('Test 11: Guard against deleting Big Box loaded on Courier...');
+  // Test 11: Guard preventing modifying or deleting Big Box loaded on Courier (even in draft/Loading stage)
+  console.log('Test 11: Guard against modifying or deleting Big Box loaded on Courier...');
   const loadedBox = await repo.createBox(logged.id);
+  // Pack 2 pieces into loadedBox before loading onto draft truck
+  await repo.addParcelItemPiecesToBox(loadedBox.id, createdParcel.id, newlyAdded!.id, 2, logged.id);
+  const loadedBoxBeforeTruck = await repo.getBoxById(loadedBox.id);
+  const packedBoxItemId = loadedBoxBeforeTruck!.items[0].id;
   await repo.addBoxToCourier(testCourier.id, loadedBox.id, logged.id);
+
+  // Adding items to a box loaded on a draft courier must throw
+  let caughtAddLoadedError = false;
+  try {
+    await repo.addParcelItemPiecesToBox(loadedBox.id, createdParcel.id, newlyAdded!.id, 1, logged.id);
+  } catch (err: unknown) {
+    caughtAddLoadedError = true;
+    console.assert(
+      err instanceof Error && err.message.includes('loaded on a courier'),
+      `Expected loaded box add error, got: ${(err as Error).message}`
+    );
+  }
+  console.assert(caughtAddLoadedError, 'Adding items to a box loaded on a draft courier must throw an error');
+
+  // Removing items from a box loaded on a draft courier must throw
+  let caughtRemoveLoadedError = false;
+  try {
+    await repo.removeParcelItemPiecesFromBox(loadedBox.id, packedBoxItemId, logged.id);
+  } catch (err: unknown) {
+    caughtRemoveLoadedError = true;
+    console.assert(
+      err instanceof Error && err.message.includes('loaded on a courier'),
+      `Expected loaded box remove error, got: ${(err as Error).message}`
+    );
+  }
+  console.assert(caughtRemoveLoadedError, 'Removing items from a box loaded on a draft courier must throw an error');
+
+  // Deleting a box loaded on a draft courier must throw
   let caughtError = false;
   try {
     await repo.deleteBox(loadedBox.id, logged.id);
@@ -396,12 +428,14 @@ async function runTests() {
     );
   }
   console.assert(caughtError, 'Deleting a big box loaded on a courier must throw an error');
-  // Unload box and now delete should succeed
+
+  // Unload box and now modifying and deleting should succeed
   await repo.removeBoxFromCourier(testCourier.id, loadedBox.id, logged.id);
+  await repo.removeParcelItemPiecesFromBox(loadedBox.id, packedBoxItemId, logged.id);
   await repo.deleteBox(loadedBox.id, logged.id);
   const deletedBoxCheck = await repo.getBoxById(loadedBox.id);
   console.assert(deletedBoxCheck === null, 'Unloaded box should be successfully deleted');
-  console.log('✅ Test 11 Passed: Loaded big box deletion guard functional.');
+  console.log('✅ Test 11 Passed: Loaded big box modification & deletion guards functional.');
 
   // Test 12: resetToSampleData across at least 3 dates from today
   console.log('Test 12: Reset to sample data across multiple dates from today...');

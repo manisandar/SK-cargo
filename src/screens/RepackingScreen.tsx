@@ -74,6 +74,10 @@ export const RepackingScreen: React.FC = () => {
   // Selected Box for Manage Modal
   const [selectedBoxId, setSelectedBoxId] = useState<string | null>(null);
   const [activeBox, setActiveBox] = useState<BoxWithDetails | null>(null);
+  const [loadingBoxDetails, setLoadingBoxDetails] = useState(false);
+  const [isCreatingBox, setIsCreatingBox] = useState(false);
+  const skipNextFetchBoxIdRef = useRef<string | null>(null);
+  const boxDetailReqIdRef = useRef(0);
 
   // Modal View: 'details' or 'add_parcels'
   const [modalView, setModalView] = useState<'details' | 'add_parcels'>('details');
@@ -81,8 +85,9 @@ export const RepackingScreen: React.FC = () => {
   // Stored parcels available to pack
   const [storedParcels, setStoredParcels] = useState<ParcelWithDetails[]>([]);
   const [loadingStoredParcels, setLoadingStoredParcels] = useState(false);
-  const [packQtyMap, setPackQtyMap] = useState<Record<string, number>>({});
-  const [isAddingToBox, setIsAddingToBox] = useState(false);
+  const [packQtyMap, setPackQtyMap] = useState<Record<string, string>>({});
+  const [packingItemId, setPackingItemId] = useState<string | null>(null);
+  const [removingBoxItemId, setRemovingBoxItemId] = useState<string | null>(null);
 
   // Repacked Box Photos upload
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
@@ -91,9 +96,9 @@ export const RepackingScreen: React.FC = () => {
   const isBoxLocked = useMemo(() => {
     if (!activeBox) return false;
     return (
+      Boolean(activeBox.courier_id || activeBox.courier) ||
       activeBox.status === 'in_transit' ||
-      activeBox.status === 'delivered' ||
-      (activeBox.courier && activeBox.courier.status !== 'draft')
+      activeBox.status === 'delivered'
     );
   }, [activeBox]);
 
@@ -102,11 +107,31 @@ export const RepackingScreen: React.FC = () => {
     return activeBox.status === 'delivered' || activeBox.courier?.status === 'delivered';
   }, [activeBox]);
 
+  const isBoxOnLoadingTruck = useMemo(() => {
+    if (!activeBox) return false;
+    return Boolean(activeBox.courier_id || activeBox.courier) && activeBox.courier?.status === 'draft';
+  }, [activeBox]);
+
+  const boxLockReason = useMemo(() => {
+    if (!activeBox) return 'locked';
+    if (isBoxDelivered) return 'delivered';
+    if (isBoxOnLoadingTruck) {
+      return `loaded on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'Loading'}) in Loading stage. Unload it from the courier first`;
+    }
+    return `in transit on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'dispatched'})`;
+  }, [activeBox, isBoxDelivered, isBoxOnLoadingTruck]);
+
+  const boxLockShortBadge = useMemo(() => {
+    if (isBoxDelivered) return 'Delivered';
+    if (isBoxOnLoadingTruck) return 'Loaded on Truck';
+    return 'In Transit';
+  }, [isBoxDelivered, isBoxOnLoadingTruck]);
+
   const handleUploadBoxPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !activeBox) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${isBoxDelivered ? 'delivered' : 'in transit'}. Adding photos is not permitted.`);
+      alert(`⚠️ Big Box is ${boxLockReason}. Adding photos is not permitted.`);
       return;
     }
     try {
@@ -118,7 +143,7 @@ export const RepackingScreen: React.FC = () => {
       }
       await repository.addBoxPhotos(activeBox.id, blobs);
       await loadBoxDetails(activeBox.id);
-      await loadBoxes();
+      void loadBoxes();
     } catch (err: unknown) {
       console.error('Failed to upload box photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
@@ -132,13 +157,13 @@ export const RepackingScreen: React.FC = () => {
   const handleDeleteBoxPhoto = async (photoId: string) => {
     if (!activeBox) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${isBoxDelivered ? 'delivered' : 'in transit'}. Modifying photos is not permitted.`);
+      alert(`⚠️ Big Box is ${boxLockReason}. Modifying photos is not permitted.`);
       return;
     }
     try {
       await repository.deleteBoxPhoto(photoId);
       await loadBoxDetails(activeBox.id);
-      await loadBoxes();
+      void loadBoxes();
     } catch (err: unknown) {
       console.error('Failed to delete photo:', err);
       alert('Failed to delete photo.');
@@ -204,19 +229,39 @@ export const RepackingScreen: React.FC = () => {
 
   // Load detailed box when selected
   const loadBoxDetails = useCallback(async (boxId: string) => {
+    const reqId = ++boxDetailReqIdRef.current;
+    setLoadingBoxDetails(true);
     try {
       const box = await repository.getBoxById(boxId);
-      setActiveBox(box);
+      if (reqId === boxDetailReqIdRef.current) {
+        setActiveBox(box);
+      }
     } catch (err) {
       console.error('Failed to load box details:', err);
+    } finally {
+      if (reqId === boxDetailReqIdRef.current) {
+        setLoadingBoxDetails(false);
+      }
     }
   }, [repository]);
 
+  const handleOpenBox = (box: BoxWithDetails) => {
+    setActiveBox(box);
+    setModalView('details');
+    setSelectedBoxId(box.id);
+  };
+
   useEffect(() => {
     if (selectedBoxId) {
-      loadBoxDetails(selectedBoxId);
       setModalView('details');
+      if (skipNextFetchBoxIdRef.current === selectedBoxId) {
+        skipNextFetchBoxIdRef.current = null;
+        return;
+      }
+      loadBoxDetails(selectedBoxId);
     } else {
+      boxDetailReqIdRef.current++;
+      setLoadingBoxDetails(false);
       setActiveBox(null);
     }
   }, [selectedBoxId, loadBoxDetails]);
@@ -231,11 +276,11 @@ export const RepackingScreen: React.FC = () => {
       setStoredParcels(available);
 
       // Initialize default quantities to pack per item
-      const qMap: Record<string, number> = {};
+      const qMap: Record<string, string> = {};
       available.forEach((p) => {
         p.items.forEach((it) => {
           if (it.stored_qty > 0) {
-            qMap[it.id] = it.stored_qty;
+            qMap[it.id] = String(it.stored_qty);
           }
         });
       });
@@ -249,7 +294,7 @@ export const RepackingScreen: React.FC = () => {
 
   const handleOpenAddParcelsView = () => {
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${isBoxDelivered ? 'delivered' : 'in transit'}. Modifying is not permitted.`);
+      alert(`⚠️ Big Box is ${boxLockReason}. Modifying is not permitted.`);
       return;
     }
     setModalView('add_parcels');
@@ -258,62 +303,79 @@ export const RepackingScreen: React.FC = () => {
 
   // Create new box
   const handleCreateBox = async () => {
+    if (isCreatingBox) return;
+    setIsCreatingBox(true);
     try {
       const userId = user?.id || crypto.randomUUID();
       const newBox = await repository.createBox(userId);
-      await loadBoxes();
+      // Open modal immediately using returned newBox (no extra roundtrip needed)
+      skipNextFetchBoxIdRef.current = newBox.id;
+      setActiveBox(newBox);
+      setModalView('details');
       setSelectedBoxId(newBox.id);
+      if (selectedDate === 'all' || selectedDate === todayIso) {
+        setBoxes((prev) => [newBox, ...prev.filter((b) => b.id !== newBox.id)]);
+        setTotalCount((prev) => prev + 1);
+      }
+      void loadBoxes();
     } catch (err) {
       console.error('Failed to create box:', err);
       alert('Could not create box. Please retry.');
+    } finally {
+      setIsCreatingBox(false);
     }
   };
 
   // Execute packing pieces from a specific package item into box
   const handleAddPiecesToBox = async (parcel: ParcelWithDetails, item: ParcelItemWithDetails) => {
-    if (!activeBox) return;
+    if (!activeBox || packingItemId) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${isBoxDelivered ? 'delivered' : 'in transit'}. Modifying cargo pieces or adding parcels is not permitted.`);
+      alert(`⚠️ Big Box is ${boxLockReason}. Modifying cargo pieces or adding parcels is not permitted.`);
       return;
     }
-    const qtyToTake = packQtyMap[item.id] || item.stored_qty;
+    const rawQty = packQtyMap[item.id];
+    const parsedQty = rawQty === undefined || rawQty.trim() === '' ? item.stored_qty : parseInt(rawQty, 10);
+    const qtyToTake = Number.isNaN(parsedQty) ? 0 : parsedQty;
     if (qtyToTake <= 0 || qtyToTake > item.stored_qty) {
       alert(`Please enter a quantity between 1 and ${item.stored_qty}`);
       return;
     }
 
-    setIsAddingToBox(true);
+    setPackingItemId(item.id);
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.addParcelItemPiecesToBox(activeBox.id, parcel.id, item.id, qtyToTake, userId);
 
-      // Refresh box and switch back to details view
+      // Refresh box details and switch back to details view (refresh list in background)
       await loadBoxDetails(activeBox.id);
-      await loadBoxes();
       setModalView('details');
+      void loadBoxes();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to pack parcel';
       alert(msg);
     } finally {
-      setIsAddingToBox(false);
+      setPackingItemId(null);
     }
   };
 
   // Remove parcel piece entry from box
   const handleRemoveFromBox = async (boxItemId: string) => {
-    if (!activeBox) return;
+    if (!activeBox || removingBoxItemId) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${isBoxDelivered ? 'delivered' : 'in transit'}. Modifying cargo pieces or removing items is not permitted.`);
+      alert(`⚠️ Big Box is ${boxLockReason}. Modifying cargo pieces or removing items is not permitted.`);
       return;
     }
+    setRemovingBoxItemId(boxItemId);
     try {
       const userId = user?.id || crypto.randomUUID();
       await repository.removeParcelItemPiecesFromBox(activeBox.id, boxItemId, userId);
       await loadBoxDetails(activeBox.id);
-      await loadBoxes();
+      void loadBoxes();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove from box';
       alert(msg);
+    } finally {
+      setRemovingBoxItemId(null);
     }
   };
 
@@ -397,9 +459,10 @@ export const RepackingScreen: React.FC = () => {
 
         <button
           onClick={handleCreateBox}
-          className="px-3.5 py-2 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 min-h-[38px]"
+          disabled={isCreatingBox}
+          className="px-3.5 py-2 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 min-h-[38px]"
         >
-          <Plus className="w-4 h-4" />
+          {isCreatingBox ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
           <span>{strings.repacking.createNewBoxButton}</span>
         </button>
       </div>
@@ -519,9 +582,11 @@ export const RepackingScreen: React.FC = () => {
           </p>
           <button
             onClick={handleCreateBox}
-            className="px-4 py-2 bg-[#1E75BB] text-white rounded-xl text-xs font-bold shadow-xs hover:bg-[#165B94]"
+            disabled={isCreatingBox}
+            className="px-4 py-2 bg-[#1E75BB] text-white rounded-xl text-xs font-bold shadow-xs hover:bg-[#165B94] disabled:opacity-60 inline-flex items-center gap-1.5"
           >
-            {strings.repacking.createNewBoxButton}
+            {isCreatingBox && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{strings.repacking.createNewBoxButton}</span>
           </button>
         </div>
       ) : (
@@ -552,7 +617,7 @@ export const RepackingScreen: React.FC = () => {
             return (
               <div
                 key={box.id}
-                onClick={() => setSelectedBoxId(box.id)}
+                onClick={() => handleOpenBox(box)}
                 className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs space-y-2.5 hover:border-[#1E75BB] dark:hover:border-[#2D8AD1] transition-all cursor-pointer flex flex-col justify-between group"
               >
                 <div className="space-y-3">
@@ -564,7 +629,7 @@ export const RepackingScreen: React.FC = () => {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        setSelectedBoxId(box.id);
+                        handleOpenBox(box);
                       }}
                       className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[36px]"
                     >
@@ -654,12 +719,17 @@ export const RepackingScreen: React.FC = () => {
       )}
 
       {/* Manage Box Modal */}
-      {selectedBoxId && activeBox && (
+      {selectedBoxId && (
         <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
           <div className="w-full max-w-xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden space-y-4 p-5 max-h-[92vh] flex flex-col animate-in zoom-in-95 text-slate-800 dark:text-slate-100">
-
-            {/* View 1: Box Details & Contents */}
-            {modalView === 'details' ? (
+            {!activeBox ? (
+              <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2.5">
+                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" />
+                <span>Loading big box details...</span>
+              </div>
+            ) : (
+            /* View 1: Box Details & Contents */
+            modalView === 'details' ? (
               <>
                 {/* Header */}
                 <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
@@ -670,6 +740,9 @@ export const RepackingScreen: React.FC = () => {
                     <span className="text-xs text-slate-400 dark:text-slate-500 font-medium">
                       (Created {activeBox.created_at?.split('T')[0]})
                     </span>
+                    {loadingBoxDetails && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1E75BB]" />
+                    )}
                   </div>
                   <button
                     onClick={() => setSelectedBoxId(null)}
@@ -679,12 +752,12 @@ export const RepackingScreen: React.FC = () => {
                   </button>
                 </div>
 
-                {/* Warning message if Box is In Transit or Delivered */}
+                {/* Warning message if Box is Loaded on Truck, In Transit, or Delivered */}
                 {isBoxLocked && (
                   <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-xl text-xs font-bold flex items-center gap-2 shrink-0">
                     <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                     <span>
-                      ⚠️ Big box is {isBoxDelivered ? 'delivered' : `in transit on truck (${activeBox.courier?.truck_no || 'dispatched'})`}. Modifying is not permitted.
+                      ⚠️ Big box is {boxLockReason}. Modifying contents is not permitted.
                     </span>
                   </div>
                 )}
@@ -797,7 +870,7 @@ export const RepackingScreen: React.FC = () => {
                 {isBoxLocked ? (
                   <div className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 min-h-[44px] shrink-0 border border-slate-200 dark:border-slate-700 select-none">
                     <Lock className="w-4 h-4 text-amber-500" />
-                    <span>Packing Locked ({isBoxDelivered ? 'Delivered' : 'In Transit'})</span>
+                    <span>Packing Locked ({boxLockShortBadge})</span>
                   </div>
                 ) : (
                   <button
@@ -881,10 +954,15 @@ export const RepackingScreen: React.FC = () => {
                                 ) : (
                                   <button
                                     onClick={() => handleRemoveFromBox(it.id)}
+                                    disabled={Boolean(removingBoxItemId)}
                                     title={strings.repacking.removeParcelFromBox}
-                                    className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors flex items-center gap-1 text-[11px] font-semibold shrink-0"
+                                    className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1 text-[11px] font-semibold shrink-0"
                                   >
-                                    <Trash2 className="w-3.5 h-3.5" />
+                                    {removingBoxItemId === it.id ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    )}
                                     <span>Remove</span>
                                   </button>
                                 )}
@@ -982,7 +1060,8 @@ export const RepackingScreen: React.FC = () => {
                           {/* List of items in this parcel lot */}
                           <div className="space-y-2">
                             {availableItems.map((it) => {
-                              const selectedQty = packQtyMap[it.id] ?? it.stored_qty;
+                              const selectedQty = packQtyMap[it.id] ?? String(it.stored_qty);
+                              const isThisPacking = packingItemId === it.id;
 
                               return (
                                 <div
@@ -1004,15 +1083,30 @@ export const RepackingScreen: React.FC = () => {
                                   <div className="flex items-center gap-2">
                                     <input
                                       type="number"
+                                      inputMode="numeric"
                                       min="1"
                                       max={it.stored_qty}
                                       value={selectedQty}
+                                      onFocus={(e) => e.currentTarget.select()}
+                                      onClick={(e) => e.currentTarget.select()}
                                       onChange={(e) => {
-                                        const val = parseInt(e.target.value, 10) || 0;
-                                        setPackQtyMap((prev) => ({
-                                          ...prev,
-                                          [it.id]: Math.min(it.stored_qty, Math.max(1, val)),
-                                        }));
+                                        const raw = e.target.value;
+                                        if (raw === '') {
+                                          setPackQtyMap((prev) => ({ ...prev, [it.id]: '' }));
+                                          return;
+                                        }
+                                        const parsed = parseInt(raw, 10);
+                                        if (!Number.isNaN(parsed)) {
+                                          setPackQtyMap((prev) => ({
+                                            ...prev,
+                                            [it.id]: String(Math.min(it.stored_qty, Math.max(0, parsed))),
+                                          }));
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        const parsed = parseInt(packQtyMap[it.id] ?? '', 10);
+                                        const clamped = Number.isNaN(parsed) || parsed < 1 ? 1 : Math.min(it.stored_qty, parsed);
+                                        setPackQtyMap((prev) => ({ ...prev, [it.id]: String(clamped) }));
                                       }}
                                       className="w-16 px-2 py-1 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-800 dark:text-slate-100 text-center bg-white dark:bg-slate-900"
                                     />
@@ -1020,10 +1114,10 @@ export const RepackingScreen: React.FC = () => {
                                     <button
                                       type="button"
                                       onClick={() => handleAddPiecesToBox(p, it)}
-                                      disabled={isAddingToBox}
-                                      className="px-3.5 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1 min-h-[34px]"
+                                      disabled={Boolean(packingItemId)}
+                                      className="px-3.5 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1 min-h-[34px]"
                                     >
-                                      {isAddingToBox && <Loader2 className="w-3 h-3 animate-spin" />}
+                                      {isThisPacking && <Loader2 className="w-3 h-3 animate-spin" />}
                                       <span>Pack</span>
                                     </button>
                                   </div>
@@ -1037,6 +1131,7 @@ export const RepackingScreen: React.FC = () => {
                   )}
                 </div>
               </>
+            )
             )}
           </div>
         </div>

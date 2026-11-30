@@ -108,9 +108,9 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
       className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-md flex flex-col justify-between select-none animate-in fade-in duration-200"
       onClick={onClose}
     >
-      {/* Top Bar: Info, Counter, Optional Delete, Close */}
+      {/* Top Bar: Info, Counter, Optional Delete, Close (with iOS notch safe-area top) */}
       <div
-        className="w-full px-4 py-3 flex items-center justify-between text-white shrink-0 bg-gradient-to-b from-black/60 to-transparent z-10"
+        className="w-full px-4 header-safe-top flex items-center justify-between text-white shrink-0 bg-gradient-to-b from-black/80 to-transparent z-10"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -207,7 +207,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 
       {/* Bottom Thumbnail Strip */}
       <div
-        className="w-full px-4 py-3 bg-black/60 backdrop-blur-md shrink-0 border-t border-white/10 z-10"
+        className="w-full px-4 pt-3 pb-3 nav-safe-bottom bg-black/60 backdrop-blur-md shrink-0 border-t border-white/10 z-10"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="max-w-3xl mx-auto flex items-center justify-center gap-2 overflow-x-auto py-1 scrollbar-none">

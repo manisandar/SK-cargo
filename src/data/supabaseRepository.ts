@@ -1797,15 +1797,19 @@ export class SupabaseRepository implements IRepository {
   async createBox(userId: string): Promise<BoxWithDetails> {
     const code = await this.getNextBoxCode();
     const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+
     const { error } = await this.sb.from('boxes').insert({
       id,
       box_code: code,
       status: 'active',
       courier_id: null,
       created_by: userId,
+      created_at: createdAt,
     });
     if (error) throw new Error(error.message);
 
+    // Fire audit log in parallel without re-hydrating an empty box
     await this.logStatusChange({
       entity_type: 'box',
       entity_id: id,
@@ -1816,7 +1820,22 @@ export class SupabaseRepository implements IRepository {
     });
 
     this.invalidateCaches();
-    return (await this.getBoxById(id))!;
+    return {
+      id,
+      box_code: code,
+      status: 'active',
+      courier_id: null,
+      created_by: userId,
+      created_at: createdAt,
+      courier: null,
+      items: [],
+      parcels_count: 0,
+      total_pieces: 0,
+      total_weight_kg: 0,
+      photos: [],
+      photo_urls: [],
+      thumbnail_urls: [],
+    };
   }
 
   async addParcelItemPiecesToBox(
@@ -1826,32 +1845,40 @@ export class SupabaseRepository implements IRepository {
     qty: number,
     userId: string
   ): Promise<void> {
-    const box = await this.getBoxById(boxId);
+    // Lightweight validation (2 parallel queries, zero photo signing!)
+    const [{ data: box, error: bErr }, { data: rawParcel, error: pErr }, { data: existing }] =
+      await Promise.all([
+        this.sb.from('boxes').select('id, box_code, status, courier_id').eq('id', boxId).maybeSingle(),
+        this.sb.from('parcels').select(COLS.PARCEL).eq('id', parcelId).maybeSingle(),
+        this.sb
+          .from('box_items')
+          .select('id, qty')
+          .eq('box_id', boxId)
+          .eq('parcel_item_id', parcelItemId)
+          .maybeSingle(),
+      ]);
+
+    if (bErr) throw new Error(bErr.message);
     if (!box) throw new Error('Big box not found');
-    if (box.status !== 'active' || (box.courier && box.courier.status !== 'draft')) {
-      throw new Error('Cannot modify a big box that is in transit or delivered.');
+    if (box.courier_id || box.status !== 'active') {
+      throw new Error('Cannot modify a big box while loaded on a courier truck. Unload it from the courier first.');
     }
 
-    const parcel = await this.getParcelById(parcelId);
-    if (!parcel) throw new Error('Parcel not found');
-    const item = parcel.items.find((it) => it.id === parcelItemId);
+    if (pErr) throw new Error(pErr.message);
+    if (!rawParcel) throw new Error('Parcel not found');
+    const parcel = (await this.hydrateParcels([rawParcel as Parcel], 'none'))[0];
+    const item = parcel?.items.find((it) => it.id === parcelItemId);
     if (!item) throw new Error('Package item not found');
     if (qty <= 0 || qty > item.stored_qty) {
       throw new Error(`Invalid quantity. Available in storage: ${item.stored_qty} pcs`);
     }
 
-    const { data: existing } = await this.sb
-      .from('box_items')
-      .select('id, qty')
-      .eq('box_id', boxId)
-      .eq('parcel_item_id', parcelItemId)
-      .maybeSingle();
-
     if (existing) {
-      await this.sb
+      const { error } = await this.sb
         .from('box_items')
         .update({ qty: toNum(existing.qty) + qty })
         .eq('id', existing.id);
+      if (error) throw new Error(error.message);
     } else {
       const { error } = await this.sb.from('box_items').insert({
         box_id: boxId,
@@ -1862,43 +1889,42 @@ export class SupabaseRepository implements IRepository {
       if (error) throw new Error(error.message);
     }
 
-    await this.syncParcelStatus(parcelId, userId, `Packed ${qty} pcs into ${box.box_code}`);
+    await this.syncParcelStatusesBatch([parcelId], userId, `Packed ${qty} pcs into ${box.box_code}`);
     this.invalidateCaches();
   }
 
   async removeParcelItemPiecesFromBox(boxId: string, boxItemId: string, userId: string): Promise<void> {
-    const box = await this.getBoxById(boxId);
+    const [{ data: box, error: bErr }, { data: row }] = await Promise.all([
+      this.sb.from('boxes').select('id, box_code, status, courier_id').eq('id', boxId).maybeSingle(),
+      this.sb.from('box_items').select('id, parcel_id, qty').eq('id', boxItemId).maybeSingle(),
+    ]);
+    if (bErr) throw new Error(bErr.message);
     if (!box) throw new Error('Big box not found');
-    if (box.status !== 'active' || (box.courier && box.courier.status !== 'draft')) {
-      throw new Error('Cannot modify a big box that is in transit or delivered.');
+    if (box.courier_id || box.status !== 'active') {
+      throw new Error('Cannot modify a big box while loaded on a courier truck. Unload it from the courier first.');
     }
 
-    const { data: row } = await this.sb
-      .from('box_items')
-      .select('id, parcel_id, qty')
-      .eq('id', boxItemId)
-      .maybeSingle();
-
     if (!row) return;
-    await this.sb.from('box_items').delete().eq('id', boxItemId);
-    await this.syncParcelStatus(row.parcel_id as string, userId, `Unpacked ${row.qty} pcs from ${box.box_code}`);
+    const { error } = await this.sb.from('box_items').delete().eq('id', boxItemId);
+    if (error) throw new Error(error.message);
+    await this.syncParcelStatusesBatch([row.parcel_id as string], userId, `Unpacked ${row.qty} pcs from ${box.box_code}`);
     this.invalidateCaches();
   }
 
   async deleteBox(boxId: string, userId: string): Promise<void> {
-    const box = await this.getBoxById(boxId);
+    const [{ data: box }, { data: itemRows }, { data: photoRows }] = await Promise.all([
+      this.sb.from('boxes').select('id, box_code, courier_id').eq('id', boxId).maybeSingle(),
+      this.sb.from('box_items').select('parcel_id').eq('box_id', boxId),
+      this.sb.from('box_photos').select('storage_path, thumbnail_path').eq('box_id', boxId),
+    ]);
+
     if (!box) throw new Error('Big box not found');
     if (box.courier_id) {
       throw new Error('Cannot delete big box while loaded on a courier truck. Unload it first.');
     }
 
-    const affectedParcelIds = Array.from(new Set(box.items.map((it) => it.parcel_id)));
+    const affectedParcelIds = Array.from(new Set((itemRows || []).map((it) => it.parcel_id as string)));
 
-    // Delete box photos from storage first
-    const { data: photoRows } = await this.sb
-      .from('box_photos')
-      .select('storage_path, thumbnail_path')
-      .eq('box_id', boxId);
     await this.removeStoragePaths(
       (photoRows || []).flatMap((r) => [r.storage_path, r.thumbnail_path])
     );
@@ -1906,8 +1932,8 @@ export class SupabaseRepository implements IRepository {
     const { error } = await this.sb.from('boxes').delete().eq('id', boxId);
     if (error) throw new Error(error.message);
 
-    for (const pid of affectedParcelIds) {
-      await this.syncParcelStatus(pid, userId, `Box ${box.box_code} deleted`);
+    if (affectedParcelIds.length > 0) {
+      await this.syncParcelStatusesBatch(affectedParcelIds, userId, `Box ${box.box_code} deleted`);
     }
 
     this.invalidateCaches();
@@ -2219,14 +2245,18 @@ export class SupabaseRepository implements IRepository {
   ): Promise<CourierWithDetails> {
     const code = await this.getNextCourierCode();
     const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const truckNo = data.truck_no.trim();
+    const dispatchDate = data.dispatch_date || '';
 
     const { error } = await this.sb.from('couriers').insert({
       id,
       courier_code: code,
-      truck_no: data.truck_no.trim(),
-      dispatch_date: data.dispatch_date || '',
+      truck_no: truckNo,
+      dispatch_date: dispatchDate,
       status: 'draft',
       created_by: userId,
+      created_at: createdAt,
     });
     if (error) throw new Error(error.message);
 
@@ -2235,12 +2265,28 @@ export class SupabaseRepository implements IRepository {
       entity_id: id,
       from_status: null,
       to_status: 'draft',
-      note: `Created truck run ${data.truck_no.trim()} (${code})`,
+      note: `Created truck run ${truckNo} (${code})`,
       changed_by: userId,
     });
 
     this.invalidateCaches();
-    return (await this.getCourierById(id))!;
+    return {
+      id,
+      courier_code: code,
+      truck_no: truckNo,
+      dispatch_date: dispatchDate,
+      status: 'draft',
+      created_by: userId,
+      created_at: createdAt,
+      boxes: [],
+      loose_items: [],
+      total_boxes_count: 0,
+      total_pieces_count: 0,
+      total_weight_kg: 0,
+      photos: [],
+      photo_urls: [],
+      thumbnail_urls: [],
+    };
   }
 
   async updateCourierTruckNo(
@@ -2271,7 +2317,14 @@ export class SupabaseRepository implements IRepository {
   }
 
   async deleteCourier(courierId: string, userId: string): Promise<void> {
-    const courier = await this.getCourierById(courierId);
+    const [{ data: courier }, { data: boxesData }, { data: looseData }, { data: photoRows }] =
+      await Promise.all([
+        this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
+        this.sb.from('boxes').select('id').eq('courier_id', courierId),
+        this.sb.from('courier_loose_items').select('parcel_id').eq('courier_id', courierId),
+        this.sb.from('courier_photos').select('storage_path, thumbnail_path').eq('courier_id', courierId),
+      ]);
+
     if (!courier) throw new Error('Courier not found');
     if (courier.status === 'in_transit') {
       throw new Error('Cannot delete courier truck while in transit. Revert to Loading first.');
@@ -2280,80 +2333,84 @@ export class SupabaseRepository implements IRepository {
       throw new Error('Cannot delete a delivered courier truck run.');
     }
 
-    const affectedParcelIds = new Set<string>();
-    for (const b of courier.boxes) {
-      for (const it of b.items) affectedParcelIds.add(it.parcel_id);
-    }
-    for (const li of courier.loose_items) affectedParcelIds.add(li.parcel_id);
+    const boxIds = (boxesData || []).map((b) => b.id as string);
+    const { data: boxItemsData } =
+      boxIds.length > 0
+        ? await this.sb.from('box_items').select('parcel_id').in('box_id', boxIds)
+        : { data: [] };
 
-    // Unlink loaded boxes back to active
-    await this.sb
-      .from('boxes')
-      .update({ courier_id: null, status: 'active' })
-      .eq('courier_id', courierId);
-
-    // Delete truck photos from Storage first
-    const { data: photoRows } = await this.sb
-      .from('courier_photos')
-      .select('storage_path, thumbnail_path')
-      .eq('courier_id', courierId);
-    await this.removeStoragePaths(
-      (photoRows || []).flatMap((r) => [r.storage_path, r.thumbnail_path])
+    const affectedParcelIds = Array.from(
+      new Set([
+        ...(boxItemsData || []).map((bi) => bi.parcel_id as string),
+        ...(looseData || []).map((li) => li.parcel_id as string),
+      ])
     );
+
+    await Promise.all([
+      this.sb.from('boxes').update({ courier_id: null, status: 'active' }).eq('courier_id', courierId),
+      this.removeStoragePaths((photoRows || []).flatMap((r) => [r.storage_path, r.thumbnail_path])),
+    ]);
 
     const { error } = await this.sb.from('couriers').delete().eq('id', courierId);
     if (error) throw new Error(error.message);
 
-    for (const pid of affectedParcelIds) {
-      await this.syncParcelStatus(pid, userId, `Deleted truck ${courier.truck_no}`);
+    if (affectedParcelIds.length > 0) {
+      await this.syncParcelStatusesBatch(affectedParcelIds, userId, `Deleted truck ${courier.truck_no}`);
     }
 
     this.invalidateCaches();
   }
 
   async addBoxToCourier(courierId: string, boxId: string, userId: string): Promise<void> {
-    const courier = await this.getCourierById(courierId);
+    const { data: courier } = await this.sb
+      .from('couriers')
+      .select('id, status, truck_no')
+      .eq('id', courierId)
+      .maybeSingle();
     if (!courier) throw new Error('Courier not found');
     if (courier.status !== 'draft') {
       throw new Error('Can only load cargo while courier is in Loading (draft) status.');
     }
 
-    const { error } = await this.sb.from('boxes').update({ courier_id: courierId }).eq('id', boxId);
+    const [{ error }] = await Promise.all([
+      this.sb.from('boxes').update({ courier_id: courierId }).eq('id', boxId),
+      this.logStatusChange({
+        entity_type: 'courier',
+        entity_id: courierId,
+        from_status: null,
+        to_status: 'loaded_box',
+        note: `Loaded box onto ${courier.truck_no}`,
+        changed_by: userId,
+      }),
+    ]);
     if (error) throw new Error(error.message);
-
-    await this.logStatusChange({
-      entity_type: 'courier',
-      entity_id: courierId,
-      from_status: null,
-      to_status: 'loaded_box',
-      note: `Loaded box onto ${courier.truck_no}`,
-      changed_by: userId,
-    });
 
     this.invalidateCaches();
   }
 
   async removeBoxFromCourier(courierId: string, boxId: string, userId: string): Promise<void> {
-    const courier = await this.getCourierById(courierId);
+    const { data: courier } = await this.sb
+      .from('couriers')
+      .select('id, status, truck_no')
+      .eq('id', courierId)
+      .maybeSingle();
     if (!courier) throw new Error('Courier not found');
     if (courier.status !== 'draft') {
       throw new Error('Can only unload cargo while courier is in Loading (draft) status.');
     }
 
-    const { error } = await this.sb
-      .from('boxes')
-      .update({ courier_id: null, status: 'active' })
-      .eq('id', boxId);
+    const [{ error }] = await Promise.all([
+      this.sb.from('boxes').update({ courier_id: null, status: 'active' }).eq('id', boxId),
+      this.logStatusChange({
+        entity_type: 'courier',
+        entity_id: courierId,
+        from_status: null,
+        to_status: 'unloaded_box',
+        note: `Unloaded box from ${courier.truck_no}`,
+        changed_by: userId,
+      }),
+    ]);
     if (error) throw new Error(error.message);
-
-    await this.logStatusChange({
-      entity_type: 'courier',
-      entity_id: courierId,
-      from_status: null,
-      to_status: 'unloaded_box',
-      note: `Unloaded box from ${courier.truck_no}`,
-      changed_by: userId,
-    });
 
     this.invalidateCaches();
   }
@@ -2365,32 +2422,36 @@ export class SupabaseRepository implements IRepository {
     qty: number,
     userId: string
   ): Promise<void> {
-    const courier = await this.getCourierById(courierId);
+    const [{ data: courier }, { data: rawParcel }, { data: existing }] = await Promise.all([
+      this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
+      this.sb.from('parcels').select(COLS.PARCEL).eq('id', parcelId).maybeSingle(),
+      this.sb
+        .from('courier_loose_items')
+        .select('id, qty')
+        .eq('courier_id', courierId)
+        .eq('parcel_item_id', parcelItemId)
+        .maybeSingle(),
+    ]);
+
     if (!courier) throw new Error('Courier not found');
     if (courier.status !== 'draft') {
       throw new Error('Can only load cargo while courier is in Loading (draft) status.');
     }
+    if (!rawParcel) throw new Error('Parcel not found');
 
-    const parcel = await this.getParcelById(parcelId);
-    if (!parcel) throw new Error('Parcel not found');
-    const item = parcel.items.find((it) => it.id === parcelItemId);
+    const parcel = (await this.hydrateParcels([rawParcel as Parcel], 'none'))[0];
+    const item = parcel?.items.find((it) => it.id === parcelItemId);
     if (!item) throw new Error('Package item not found');
     if (qty <= 0 || qty > item.stored_qty) {
       throw new Error(`Invalid quantity. Available in storage: ${item.stored_qty} pcs`);
     }
 
-    const { data: existing } = await this.sb
-      .from('courier_loose_items')
-      .select('id, qty')
-      .eq('courier_id', courierId)
-      .eq('parcel_item_id', parcelItemId)
-      .maybeSingle();
-
     if (existing) {
-      await this.sb
+      const { error } = await this.sb
         .from('courier_loose_items')
         .update({ qty: toNum(existing.qty) + qty })
         .eq('id', existing.id);
+      if (error) throw new Error(error.message);
     } else {
       const { error } = await this.sb.from('courier_loose_items').insert({
         courier_id: courierId,
@@ -2401,7 +2462,7 @@ export class SupabaseRepository implements IRepository {
       if (error) throw new Error(error.message);
     }
 
-    await this.syncParcelStatus(parcelId, userId, `Loaded ${qty} loose pcs onto ${courier.truck_no}`);
+    await this.syncParcelStatusesBatch([parcelId], userId, `Loaded ${qty} loose pcs onto ${courier.truck_no}`);
     this.invalidateCaches();
   }
 
@@ -2410,22 +2471,20 @@ export class SupabaseRepository implements IRepository {
     itemId: string,
     userId: string
   ): Promise<void> {
-    const courier = await this.getCourierById(courierId);
+    const [{ data: courier }, { data: row }] = await Promise.all([
+      this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
+      this.sb.from('courier_loose_items').select('id, parcel_id, qty').eq('id', itemId).maybeSingle(),
+    ]);
     if (!courier) throw new Error('Courier not found');
     if (courier.status !== 'draft') {
       throw new Error('Can only unload cargo while courier is in Loading (draft) status.');
     }
-
-    const { data: row } = await this.sb
-      .from('courier_loose_items')
-      .select('id, parcel_id, qty')
-      .eq('id', itemId)
-      .maybeSingle();
     if (!row) return;
 
-    await this.sb.from('courier_loose_items').delete().eq('id', itemId);
-    await this.syncParcelStatus(
-      row.parcel_id as string,
+    const { error } = await this.sb.from('courier_loose_items').delete().eq('id', itemId);
+    if (error) throw new Error(error.message);
+    await this.syncParcelStatusesBatch(
+      [row.parcel_id as string],
       userId,
       `Unloaded ${row.qty} loose pcs from ${courier.truck_no}`
     );
@@ -2439,7 +2498,15 @@ export class SupabaseRepository implements IRepository {
     note?: string,
     dispatchDate?: string
   ): Promise<CourierWithDetails> {
-    const courier = await this.getCourierById(courierId);
+    // 1. Lightweight single-RTT parallel fetch (zero photo signing!)
+    const [{ data: courier, error: cErr }, { data: loadedBoxes }, { data: looseRows }] =
+      await Promise.all([
+        this.sb.from('couriers').select(COLS.COURIER).eq('id', courierId).maybeSingle(),
+        this.sb.from('boxes').select('id').eq('courier_id', courierId),
+        this.sb.from('courier_loose_items').select('parcel_id').eq('courier_id', courierId),
+      ]);
+
+    if (cErr) throw new Error(cErr.message);
     if (!courier) throw new Error('Courier not found');
 
     if (toStatus === 'delivered' || courier.status === 'delivered') {
@@ -2458,39 +2525,47 @@ export class SupabaseRepository implements IRepository {
       }
     }
 
-    const { error: uErr } = await this.sb.from('couriers').update(updates).eq('id', courierId);
-    if (uErr) throw new Error(uErr.message);
-
-    // Cascade status to all loaded boxes
     const boxStatus =
       toStatus === 'delivered' ? 'delivered' : toStatus === 'in_transit' ? 'in_transit' : 'active';
-    await this.sb.from('boxes').update({ status: boxStatus }).eq('courier_id', courierId);
-
     const historyNote =
       note ||
       (toStatus === 'in_transit' && updates.dispatch_date
         ? `Dispatched on ${updates.dispatch_date}`
         : null);
 
-    await this.logStatusChange({
-      entity_type: 'courier',
-      entity_id: courierId,
-      from_status: courier.status,
-      to_status: toStatus,
-      note: historyNote,
-      changed_by: userId,
-    });
+    const boxIds = (loadedBoxes || []).map((b) => b.id as string);
 
-    // Cascade status to all affected parcels
-    const affectedParcelIds = new Set<string>();
-    for (const b of courier.boxes) {
-      for (const it of b.items) affectedParcelIds.add(it.parcel_id);
-    }
-    for (const li of courier.loose_items) affectedParcelIds.add(li.parcel_id);
+    // 2. Parallel write (courier + boxes + audit log) AND fetch box parcel IDs in ONE RTT!
+    const [{ error: uErr }, , , boxItemsRes] = await Promise.all([
+      this.sb.from('couriers').update(updates).eq('id', courierId),
+      boxIds.length > 0
+        ? this.sb.from('boxes').update({ status: boxStatus }).eq('courier_id', courierId)
+        : Promise.resolve({ error: null }),
+      this.logStatusChange({
+        entity_type: 'courier',
+        entity_id: courierId,
+        from_status: courier.status as string,
+        to_status: toStatus,
+        note: historyNote,
+        changed_by: userId,
+      }),
+      boxIds.length > 0
+        ? this.sb.from('box_items').select('parcel_id').in('box_id', boxIds)
+        : Promise.resolve({ data: [] }),
+    ]);
+    if (uErr) throw new Error(uErr.message);
 
-    for (const pid of affectedParcelIds) {
-      await this.syncParcelStatus(
-        pid,
+    // 3. Batch-sync ALL affected parcels in 2 parallel RTTs (instead of N*5 sequential calls!)
+    const affectedParcelIds = Array.from(
+      new Set([
+        ...((boxItemsRes?.data || []) as Array<{ parcel_id: string }>).map((bi) => bi.parcel_id),
+        ...(looseRows || []).map((li) => li.parcel_id as string),
+      ])
+    );
+
+    if (affectedParcelIds.length > 0) {
+      await this.syncParcelStatusesBatch(
+        affectedParcelIds,
         userId,
         `Truck ${courier.truck_no} (${courier.courier_code}) -> ${toStatus}`
       );
@@ -2567,26 +2642,57 @@ export class SupabaseRepository implements IRepository {
     this.invalidateCaches('couriers');
   }
 
-  private async syncParcelStatus(parcelId: string, userId: string, note: string): Promise<void> {
-    const { data: raw } = await this.sb
+  private async syncParcelStatusesBatch(
+    parcelIds: string[],
+    userId: string,
+    note: string
+  ): Promise<void> {
+    const uniqueIds = Array.from(new Set(parcelIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+
+    const { data: rawRows } = await this.sb
       .from('parcels')
       .select(COLS.PARCEL)
-      .eq('id', parcelId)
-      .maybeSingle();
-    if (!raw) return;
-    if (raw.status === 'to_be_returned' || raw.status === 'returned') return;
+      .in('id', uniqueIds);
 
-    const hydrated = (await this.hydrateParcels([raw as Parcel], 'none'))[0];
-    if (hydrated && hydrated.status !== raw.status) {
-      await this.sb.from('parcels').update({ status: hydrated.status }).eq('id', parcelId);
-      await this.logStatusChange({
-        entity_type: 'parcel',
-        entity_id: parcelId,
-        from_status: raw.status as string,
-        to_status: hydrated.status,
-        note,
-        changed_by: userId,
-      });
+    const eligible = ((rawRows || []) as Parcel[]).filter(
+      (r) => r.status !== 'to_be_returned' && r.status !== 'returned'
+    );
+    if (eligible.length === 0) return;
+
+    const hydrated = await this.hydrateParcels(eligible, 'none');
+    const rawMap = new Map<string, Parcel>(eligible.map((r) => [r.id, r]));
+    const now = new Date().toISOString();
+
+    const updatePromises: PromiseLike<unknown>[] = [];
+    const historyRows: StatusHistory[] = [];
+
+    for (const h of hydrated) {
+      const raw = rawMap.get(h.id);
+      if (raw && h.status !== raw.status) {
+        updatePromises.push(
+          this.sb.from('parcels').update({ status: h.status }).eq('id', h.id)
+        );
+        historyRows.push({
+          id: crypto.randomUUID(),
+          entity_type: 'parcel',
+          entity_id: h.id,
+          from_status: raw.status,
+          to_status: h.status,
+          note,
+          changed_by: userId,
+          changed_at: now,
+        });
+      }
+    }
+
+    if (updatePromises.length > 0) {
+      await Promise.all([
+        ...updatePromises,
+        historyRows.length > 0
+          ? this.sb.from('status_history').insert(historyRows)
+          : Promise.resolve(),
+      ]);
     }
   }
 
@@ -2768,6 +2874,45 @@ export class SupabaseRepository implements IRepository {
     const trendMap = new Map<string, DailyVolumeTrend>();
     const custAgg = new Map<string, { parcelsCount: number; piecesCount: number; totalWeightKg: number }>();
 
+    // 1. LIVE "Right now" KPIs (Warehouse Stock & In Transit) — NEVER affected by date filter!
+    for (const p of parcels) {
+      if (p.status === 'to_be_returned' || p.status === 'returned') continue;
+      const qty = p.total_qty || 0;
+      const totalWeight = p.total_weight_kg || 0;
+
+      if ((p.breakdown?.stored_qty ?? 0) > 0) {
+        storedParcelsCount += 1;
+        storedPieces += p.breakdown.stored_qty;
+        let w = 0;
+        if (p.items && p.items.length > 0) {
+          for (const it of p.items) {
+            const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
+            w += (it.stored_qty || 0) * unitW;
+          }
+        }
+        if (w === 0 && qty > 0) {
+          w = totalWeight * (p.breakdown.stored_qty / qty);
+        }
+        storedWeightKg += w;
+      }
+      if ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit') {
+        inTransitParcelsCount += 1;
+        let w = 0;
+        if (p.items && p.items.length > 0) {
+          for (const it of p.items) {
+            const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
+            w += (it.in_transit_qty || 0) * unitW;
+          }
+        }
+        if (w === 0 && qty > 0) {
+          const transitQty = p.breakdown?.in_transit_qty || qty;
+          w = totalWeight * (transitQty / qty);
+        }
+        inTransitWeightKg += w;
+      }
+    }
+
+    // 2. Date-filtered Period KPIs (Intake, Delivered, Returned, Trends, Top Customers)
     for (const p of inRangeParcels) {
       const qty = p.total_qty || 0;
       const weight = p.total_weight_kg || 0;
@@ -2822,17 +2967,6 @@ export class SupabaseRepository implements IRepository {
         returnedPieces += qty;
         returnedWeightKg += weight;
       } else {
-        if ((p.breakdown?.stored_qty ?? 0) > 0) {
-          storedParcelsCount += 1;
-          storedPieces += p.breakdown.stored_qty;
-          const ratio = qty > 0 ? p.breakdown.stored_qty / qty : 1;
-          storedWeightKg += weight * ratio;
-        }
-        if ((p.breakdown?.in_transit_qty ?? 0) > 0) {
-          inTransitParcelsCount += 1;
-          const ratio = qty > 0 ? p.breakdown.in_transit_qty / qty : 1;
-          inTransitWeightKg += weight * ratio;
-        }
         if ((p.breakdown?.delivered_qty ?? 0) > 0 || p.status === 'delivered') {
           deliveredParcelsCount += 1;
           deliveredPieces += p.breakdown?.delivered_qty || qty;

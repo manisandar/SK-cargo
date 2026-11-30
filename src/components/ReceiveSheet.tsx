@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useRepository, Customer, CustomerSubName } from '../data';
 import { useAuth } from '../context/AuthContext';
 import { strings } from '../strings';
-import { getTodayIsoDate, isFutureDate } from '../utils/date';
+import { getTodayIsoDate, isFutureDate, formatDisplayDate } from '../utils/date';
 import { PackageCard, PackageFormData } from './PackageCard';
 import { CustomerPickerModal } from './CustomerPickerModal';
 import { SimilarCustomerModal } from './SimilarCustomerModal';
@@ -487,12 +487,18 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
             )}
           </div>
 
-          {/* Date received section - Clickable calendar icon */}
+          {/* Date received section - Full box & calendar icon clickable, zero iOS overflow */}
           <div className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
             <label className="text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
               {strings.receive.dateReceivedLabel}
             </label>
-            <div className="relative">
+            <div className="relative w-full min-w-0 overflow-hidden">
+              <div className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-800 min-h-[42px] flex items-center justify-between gap-2">
+                <span className="truncate">
+                  {dateReceived ? formatDisplayDate(dateReceived) : 'Select date'}
+                </span>
+                <Calendar className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
+              </div>
               <input
                 ref={dateInputRef}
                 type="date"
@@ -502,26 +508,13 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
                   try {
                     (e.target as HTMLInputElement).showPicker?.();
                   } catch {
-                    // Fallback
+                    // iOS opens native date picker on tap
                   }
                 }}
                 max={getTodayIsoDate()}
-                className="w-full px-3 py-1.5 pr-10 border border-slate-300 dark:border-slate-700 rounded-xl text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 bg-white dark:bg-slate-800 min-h-[38px] cursor-pointer [&::-webkit-calendar-picker-indicator]:hidden"
+                aria-label={strings.receive.dateReceivedLabel}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
               />
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    dateInputRef.current?.showPicker?.();
-                  } catch {
-                    dateInputRef.current?.focus();
-                  }
-                }}
-                title="Choose date"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-500 dark:text-slate-400 hover:text-[#1E75BB] dark:hover:text-[#2D8AD1] transition-colors rounded-lg flex items-center justify-center cursor-pointer"
-              >
-                <Calendar className="w-4 h-4" />
-              </button>
             </div>
             {dateError && (
               <p className="text-xs text-red-600 dark:text-red-400 font-medium">{dateError}</p>
