@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useRef, useMemo, useEffect } from 'react';
 import {
   X,
   Edit2,
@@ -28,12 +28,35 @@ interface ParcelDetailModalProps {
 }
 
 export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
-  parcel,
+  parcel: initialParcel,
   onClose,
   onUpdated,
 }) => {
   const repository = useRepository();
   const { user } = useAuth();
+
+  // Immediately render with list-view data (thumbnails), then upgrade to full-res signed photos on open
+  const [fullParcel, setFullParcel] = useState<ParcelWithDetails | null>(initialParcel);
+  const parcel = fullParcel || initialParcel;
+
+  useEffect(() => {
+    setFullParcel(initialParcel);
+    if (!initialParcel?.id) return;
+    let cancelled = false;
+    repository
+      .getParcelById(initialParcel.id)
+      .then((detailed) => {
+        if (!cancelled && detailed) {
+          setFullParcel(detailed);
+        }
+      })
+      .catch(() => {
+        // Keep initialParcel on transient failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialParcel, repository]);
 
   const [selectedItemToEdit, setSelectedItemToEdit] = useState<ParcelItemWithDetails | null>(null);
   const [editItemName, setEditItemName] = useState('');
@@ -95,6 +118,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
           list.push({
             id: ph.id,
             url: ph.url,
+            thumbnailUrl: ph.thumbnail_url || ph.url,
             title,
             subtitle,
           });

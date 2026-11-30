@@ -1,13 +1,17 @@
 import React, { createContext, useContext } from 'react';
 import { IRepository } from './repository';
 import { LocalRepository } from './localRepository';
+import { SupabaseRepository } from './supabaseRepository';
+import { isSupabaseConfigured } from './supabaseClient';
 
-// Switchable Repository Provider
-// In the future:
-// import { SupabaseRepository } from './supabaseRepository';
-// export const repository: IRepository = new SupabaseRepository();
+// Switchable Repository Provider:
+// Uses SupabaseRepository when VITE_DATA_BACKEND=supabase and Supabase env vars are set.
+const useSupabase =
+  import.meta.env.VITE_DATA_BACKEND === 'supabase' && isSupabaseConfigured;
 
-export const repository: IRepository = new LocalRepository();
+export const repository: IRepository = useSupabase
+  ? new SupabaseRepository()
+  : new LocalRepository();
 
 const RepositoryContext = createContext<IRepository>(repository);
 
