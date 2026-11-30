@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   PackageSearch,
   Plus,
@@ -12,165 +12,116 @@ import {
   RotateCcw,
   CheckCircle2,
 } from 'lucide-react';
-import { useRepository, ParcelWithDetails } from '../data';
+import { useRepository, ParcelWithDetails, ParcelStatus, ParcelTabCounts } from '../data';
 import { strings } from '../strings';
 import { formatLocalDate, formatDisplayDate } from '../utils/date';
 import { useDateFilter } from '../context/DateFilterContext';
 import { ReceiveSheet } from '../components/ReceiveSheet';
 import { ParcelDetailModal } from '../components/ParcelDetailModal';
+import { LoadMoreBar } from '../components/LoadMoreBar';
+
+const PAGE_SIZE = 15;
+
+const EMPTY_TAB_COUNTS: ParcelTabCounts = {
+  all: 0,
+  stored: 0,
+  packed: 0,
+  in_transit: 0,
+  delivered: 0,
+  to_be_returned: 0,
+  returned: 0,
+};
 
 export const ParcelsScreen: React.FC = () => {
   const repository = useRepository();
 
   const [parcels, setParcels] = useState<ParcelWithDetails[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [totalPieces, setTotalPieces] = useState(0);
+  const [totalWeight, setTotalWeight] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [tabCounts, setTabCounts] = useState<ParcelTabCounts>(EMPTY_TAB_COUNTS);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [isReceiveSheetOpen, setIsReceiveSheetOpen] = useState(false);
 
   // Global sticky date filter
   const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const dateInputRef = useRef<HTMLInputElement>(null);
+  const requestIdRef = useRef(0);
 
   // Detail & Edit Modal State
   const [selectedParcel, setSelectedParcel] = useState<ParcelWithDetails | null>(null);
 
-  const loadParcels = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await repository.getParcels();
-      setParcels(data);
-    } catch (err) {
-      console.error('Failed to load parcels:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [repository]);
-
+  // Debounce search input (250ms) so typing does not trigger queries per keystroke
   useEffect(() => {
-    loadParcels();
-  }, [loadParcels]);
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
-  // Enhanced search & date filter:
-  // When search query is entered, search across ALL dates!
-  // When search query is empty, filter by selectedDate.
-  // Base list of parcels respecting search query and date selection before status filtering
-  const baseParcelsForTabs = useMemo(() => {
-    let result = parcels;
+  const fetchParcels = useCallback(
+    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+      const reqId = ++requestIdRef.current;
 
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      result = result.filter((p) => {
-        const codeMatch = p.parcel_code.toLowerCase().includes(q);
-        const custMatch = p.customer?.name.toLowerCase().includes(q);
-        const custCodeMatch = p.customer?.code.toLowerCase().includes(q);
-        const phoneMatch = p.customer?.phone?.toLowerCase().includes(q);
-        const itemMatch = p.items?.some(
-          (it) =>
-            it.item_name?.toLowerCase().includes(q) ||
-            it.name_on_parcel.toLowerCase().includes(q)
-        );
-
-        // Status name matching for mobile & general text search
-        let statusMatch = false;
-        if (q === 'stored' && ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored')) {
-          statusMatch = true;
-        } else if (q === 'packed' && ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed')) {
-          statusMatch = true;
-        } else if (
-          (q === 'transit' || q === 'in transit') &&
-          ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit')
-        ) {
-          statusMatch = true;
-        } else if (
-          q === 'delivered' &&
-          (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0)
-        ) {
-          statusMatch = true;
-        } else if (
-          (q === 'return' || q === 'returned' || q === 'to return' || q === 'to be returned') &&
-          (p.status === 'to_be_returned' || p.status === 'returned')
-        ) {
-          statusMatch = true;
-        } else if (p.status.toLowerCase().includes(q)) {
-          statusMatch = true;
+      try {
+        if (append) {
+          setLoadingMore(true);
+        } else {
+          setLoading(true);
         }
 
-        return codeMatch || custMatch || custCodeMatch || phoneMatch || itemMatch || statusMatch;
-      });
-    } else if (selectedDate !== 'all') {
-      result = result.filter((p) => {
-        const pDate = formatLocalDate(p.received_at);
-        return pDate === selectedDate;
-      });
-    }
+        const res = await repository.getParcelsPaginated({
+          date: selectedDate,
+          query: debouncedSearch || undefined,
+          status: statusFilter !== 'all' ? (statusFilter as ParcelStatus) : undefined,
+          limit,
+          offset,
+        });
 
-    return result;
-  }, [parcels, selectedDate, searchQuery]);
+        if (reqId !== requestIdRef.current) return;
 
-  // Tab counts for website pill buttons
-  const tabCounts = useMemo(() => {
-    return {
-      all: baseParcelsForTabs.length,
-      stored: baseParcelsForTabs.filter(
-        (p) =>
-          ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
-          p.status !== 'to_be_returned' &&
-          p.status !== 'returned'
-      ).length,
-      packed: baseParcelsForTabs.filter(
-        (p) => (p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed'
-      ).length,
-      in_transit: baseParcelsForTabs.filter(
-        (p) => (p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit'
-      ).length,
-      delivered: baseParcelsForTabs.filter(
-        (p) =>
-          p.status === 'delivered' ||
-          (p.breakdown?.delivered_qty ?? 0) > 0
-      ).length,
-      to_be_returned: baseParcelsForTabs.filter((p) => p.status === 'to_be_returned').length,
-      returned: baseParcelsForTabs.filter((p) => p.status === 'returned').length,
-    };
-  }, [baseParcelsForTabs]);
-
-  const filteredParcels = useMemo(() => {
-    if (statusFilter === 'all') return baseParcelsForTabs;
-
-    return baseParcelsForTabs.filter((p) => {
-      if (statusFilter === 'stored') {
-        return (
-          ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
-          p.status !== 'to_be_returned' &&
-          p.status !== 'returned'
-        );
+        setParcels((prev) => (append ? [...prev, ...res.items] : res.items));
+        setTotalCount(res.total);
+        setTotalPieces(res.totalPieces);
+        setTotalWeight(res.totalWeightKg);
+        setHasMore(res.hasMore);
+        setTabCounts(res.counts);
+      } catch (err) {
+        console.error('Failed to load parcels:', err);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
-      if (statusFilter === 'packed') {
-        return (p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed';
-      }
-      if (statusFilter === 'in_transit') {
-        return (p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit';
-      }
-      if (statusFilter === 'delivered') {
-        return (
-          p.status === 'delivered' ||
-          (p.breakdown?.delivered_qty ?? 0) > 0
-        );
-      }
-      if (statusFilter === 'to_be_returned') return p.status === 'to_be_returned';
-      if (statusFilter === 'returned') return p.status === 'returned';
-      return p.status === statusFilter;
-    });
-  }, [baseParcelsForTabs, statusFilter]);
+    },
+    [repository, selectedDate, debouncedSearch, statusFilter]
+  );
 
-  // Aggregate totals
-  const totalPieces = useMemo(() => {
-    return filteredParcels.reduce((sum, p) => sum + (p.total_qty || 0), 0);
-  }, [filteredParcels]);
+  useEffect(() => {
+    fetchParcels({ offset: 0, limit: PAGE_SIZE, append: false });
+  }, [fetchParcels]);
 
-  const totalWeight = useMemo(() => {
-    return filteredParcels.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0);
-  }, [filteredParcels]);
+  const handleLoadMore = () => {
+    if (loadingMore || !hasMore) return;
+    fetchParcels({ offset: parcels.length, limit: PAGE_SIZE, append: true });
+  };
+
+  const refreshCurrentList = useCallback(() => {
+    const currentCount = Math.max(PAGE_SIZE, parcels.length);
+    fetchParcels({ offset: 0, limit: currentCount, append: false });
+  }, [fetchParcels, parcels.length]);
 
   return (
     <div className="p-3 sm:p-5 lg:p-8 space-y-2.5 sm:space-y-3.5 max-w-7xl mx-auto w-full">
@@ -182,7 +133,7 @@ export const ParcelsScreen: React.FC = () => {
             <span>{strings.parcelsList.title}</span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
-            {strings.parcelsList.totalFound(filteredParcels.length, totalPieces)} •{' '}
+            {strings.parcelsList.totalFound(totalCount, totalPieces)} •{' '}
             {(totalWeight || 0).toFixed(2)} kg total
           </p>
         </div>
@@ -349,19 +300,19 @@ export const ParcelsScreen: React.FC = () => {
           <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
           <span>{strings.common.loading}</span>
         </div>
-      ) : filteredParcels.length === 0 ? (
+      ) : parcels.length === 0 ? (
         <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3 transition-colors">
           <PackageSearch className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto" />
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium max-w-sm mx-auto">
             {strings.parcelsList.noParcelsFound}
           </p>
           <div className="flex items-center justify-center gap-2">
-            {selectedDate !== 'all' && parcels.length > 0 && (
+            {selectedDate !== 'all' && (
               <button
                 onClick={() => setSelectedDate('all')}
                 className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold"
               >
-                Show {strings.parcelsList.allDates} ({parcels.length})
+                Show {strings.parcelsList.allDates}
               </button>
             )}
             <button
@@ -373,8 +324,9 @@ export const ParcelsScreen: React.FC = () => {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
-          {filteredParcels.map((p) => {
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+            {parcels.map((p) => {
             const items = p.items || [];
             // Prioritize lightweight thumbnail preview for list views (egress & storage optimization)
             let previewPhotoUrl: string | null = null;
@@ -528,7 +480,18 @@ export const ParcelsScreen: React.FC = () => {
               </div>
             );
           })}
-        </div>
+          </div>
+
+          <LoadMoreBar
+            loadedCount={parcels.length}
+            totalCount={totalCount}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            onLoadMore={handleLoadMore}
+            itemLabel="parcels"
+            pageSize={PAGE_SIZE}
+          />
+        </>
       )}
 
       {/* Slide-Up Bottom Sheet for Receiving New Parcels */}
@@ -536,7 +499,7 @@ export const ParcelsScreen: React.FC = () => {
         isOpen={isReceiveSheetOpen}
         onClose={() => setIsReceiveSheetOpen(false)}
         onSuccess={() => {
-          loadParcels();
+          refreshCurrentList();
         }}
       />
 
@@ -551,7 +514,7 @@ export const ParcelsScreen: React.FC = () => {
             } else {
               setSelectedParcel(updated);
             }
-            loadParcels();
+            refreshCurrentList();
           }}
         />
       )}

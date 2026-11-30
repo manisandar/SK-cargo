@@ -4,6 +4,15 @@ import {
   CreateParcelInput,
   CreatePackageItemInput,
   ParcelFilters,
+  PaginatedResult,
+  PaginatedParcelsResult,
+  ParcelTabCounts,
+  BoxFilters,
+  CourierFilters,
+  PaginatedCouriersResult,
+  CourierTabCounts,
+  CustomerFilters,
+  CustomerWithStats,
 } from './repository';
 import {
   Customer,
@@ -43,7 +52,7 @@ import {
   SEED_COURIERS,
   SEED_PARCELS,
 } from './seedData';
-import { getTodayIsoDate } from '../utils/date';
+import { getTodayIsoDate, formatLocalDate } from '../utils/date';
 
 // SSR / Node safe localStorage / sessionStorage helper supporting Remember Me
 const safeStorage = {
@@ -277,6 +286,71 @@ export class LocalRepository implements IRepository {
     return db.customers.orderBy('created_at').reverse().toArray();
   }
 
+  async getCustomersPaginated(filters?: CustomerFilters): Promise<PaginatedResult<CustomerWithStats>> {
+    const limit = filters?.limit && filters.limit > 0 ? filters.limit : 15;
+    const offset = filters?.offset && filters.offset > 0 ? filters.offset : 0;
+    const sort = filters?.sort || 'shipments';
+    const q = filters?.query?.trim().toLowerCase() || '';
+
+    const [allCustomers, allParcels] = await Promise.all([
+      db.customers.toArray(),
+      db.parcels.toArray(),
+    ]);
+
+    // Lightweight aggregate per customer (zero photo or item reads)
+    const statsMap = new Map<string, { count: number; weight: number }>();
+    for (const p of allParcels) {
+      const existing = statsMap.get(p.customer_id);
+      if (existing) {
+        existing.count += 1;
+        existing.weight += p.total_weight_kg || 0;
+      } else {
+        statsMap.set(p.customer_id, { count: 1, weight: p.total_weight_kg || 0 });
+      }
+    }
+
+    let list: CustomerWithStats[] = allCustomers.map((c) => {
+      const stats = statsMap.get(c.id);
+      return {
+        ...c,
+        shipment_count: stats?.count || 0,
+        total_weight_kg: Number((stats?.weight || 0).toFixed(2)),
+      };
+    });
+
+    if (q) {
+      list = list.filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          c.code.toLowerCase().includes(q) ||
+          (c.phone && c.phone.toLowerCase().includes(q)) ||
+          (c.address && c.address.toLowerCase().includes(q))
+      );
+    }
+
+    list.sort((a, b) => {
+      if (sort === 'shipments') {
+        if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
+        if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
+        return a.name.localeCompare(b.name);
+      }
+      if (sort === 'weight') {
+        if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
+        if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
+        return a.name.localeCompare(b.name);
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    const total = list.length;
+    const items = list.slice(offset, offset + limit);
+    return {
+      items,
+      total,
+      hasMore: offset + items.length < total,
+    };
+  }
+
   async getCustomerById(id: string): Promise<Customer | null> {
     const customer = await db.customers.get(id);
     return customer || null;
@@ -450,7 +524,11 @@ export class LocalRepository implements IRepository {
   // ----------------------------------------------------
   // Parcels Enrichment Helper
   // ----------------------------------------------------
-  private async enrichParcel(p: Parcel): Promise<ParcelWithDetails> {
+  private async enrichParcel(
+    p: Parcel,
+    options: { includePhotos?: boolean } = {}
+  ): Promise<ParcelWithDetails> {
+    const includePhotos = options.includePhotos !== false;
     const customer = await db.customers.get(p.customer_id);
     let rawItems = await db.parcel_items.where('parcel_id').equals(p.id).sortBy('item_index');
 
@@ -494,7 +572,9 @@ export class LocalRepository implements IRepository {
       rawItems = [synthItem];
     }
 
-    const photos = await db.parcel_photos.where('parcel_id').equals(p.id).toArray();
+    const photos = includePhotos
+      ? await db.parcel_photos.where('parcel_id').equals(p.id).toArray()
+      : [];
 
     const enrichedItems: ParcelItemWithDetails[] = [];
     const locations: ParcelStatusLocation[] = [];
@@ -510,12 +590,17 @@ export class LocalRepository implements IRepository {
         subName = (await db.customer_sub_names.get(it.sub_name_id)) || null;
       }
 
-      const itemPhotos = photos.filter((ph) => ph.parcel_item_id === it.id);
-      const photoObjects = itemPhotos.map((ph) => ({
-        id: ph.id,
-        url: URL.createObjectURL(ph.blob),
-        thumbnail_url: ph.thumbnail_blob ? URL.createObjectURL(ph.thumbnail_blob) : URL.createObjectURL(ph.blob),
-      }));
+      const itemPhotos = includePhotos ? photos.filter((ph) => ph.parcel_item_id === it.id) : [];
+      const photoObjects = includePhotos
+        ? itemPhotos.map((ph) => {
+            const fullUrl = URL.createObjectURL(ph.blob);
+            return {
+              id: ph.id,
+              url: fullUrl,
+              thumbnail_url: ph.thumbnail_blob ? URL.createObjectURL(ph.thumbnail_blob) : fullUrl,
+            };
+          })
+        : [];
       const photoUrls = photoObjects.map((po) => po.url);
       const thumbnailUrls = photoObjects.map((po) => po.thumbnail_url || po.url);
 
@@ -716,6 +801,152 @@ export class LocalRepository implements IRepository {
     }
 
     return enriched;
+  }
+
+  async getParcelsPaginated(filters?: ParcelFilters): Promise<PaginatedParcelsResult> {
+    const limit = filters?.limit && filters.limit > 0 ? filters.limit : 15;
+    const offset = filters?.offset && filters.offset > 0 ? filters.offset : 0;
+    const q = filters?.query?.trim().toLowerCase() || '';
+
+    let rawParcels = await db.parcels.orderBy('created_at').reverse().toArray();
+
+    if (filters?.customerId) {
+      rawParcels = rawParcels.filter((p) => p.customer_id === filters.customerId);
+      // Sort customer history by received_at desc, then created_at desc
+      rawParcels.sort((a, b) => {
+        const dateDiff = (b.received_at || '').localeCompare(a.received_at || '');
+        if (dateDiff !== 0) return dateDiff;
+        return (b.created_at || '').localeCompare(a.created_at || '');
+      });
+    }
+
+    // Apply date filter BEFORE enrichment when search query is empty
+    if (!q && filters?.date && filters.date !== 'all') {
+      rawParcels = rawParcels.filter((p) => formatLocalDate(p.received_at) === filters.date);
+    }
+
+    // Lightweight enrichment WITHOUT decoding photo blobs
+    const rawMap = new Map<string, Parcel>(rawParcels.map((p) => [p.id, p]));
+    let candidates = await Promise.all(
+      rawParcels.map((p) => this.enrichParcel(p, { includePhotos: false }))
+    );
+
+    if (q) {
+      candidates = candidates.filter((p) => {
+        const codeMatch = p.parcel_code.toLowerCase().includes(q);
+        const custMatch = p.customer?.name.toLowerCase().includes(q);
+        const custCodeMatch = p.customer?.code.toLowerCase().includes(q);
+        const phoneMatch = p.customer?.phone?.toLowerCase().includes(q);
+        const itemMatch = p.items?.some(
+          (it) =>
+            it.item_name?.toLowerCase().includes(q) ||
+            it.name_on_parcel.toLowerCase().includes(q)
+        );
+
+        let statusMatch = false;
+        if (q === 'stored' && ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored')) {
+          statusMatch = true;
+        } else if (q === 'packed' && ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed')) {
+          statusMatch = true;
+        } else if (
+          (q === 'transit' || q === 'in transit') &&
+          ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit')
+        ) {
+          statusMatch = true;
+        } else if (
+          q === 'delivered' &&
+          (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0)
+        ) {
+          statusMatch = true;
+        } else if (
+          (q === 'return' || q === 'returned' || q === 'to return' || q === 'to be returned') &&
+          (p.status === 'to_be_returned' || p.status === 'returned')
+        ) {
+          statusMatch = true;
+        } else if (p.status.toLowerCase().includes(q)) {
+          statusMatch = true;
+        }
+
+        return codeMatch || custMatch || custCodeMatch || phoneMatch || itemMatch || statusMatch;
+      });
+    }
+
+    // Compute exact counts across all status tabs
+    const counts: ParcelTabCounts = {
+      all: candidates.length,
+      stored: 0,
+      packed: 0,
+      in_transit: 0,
+      delivered: 0,
+      to_be_returned: 0,
+      returned: 0,
+    };
+
+    for (const p of candidates) {
+      if (
+        ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
+        p.status !== 'to_be_returned' &&
+        p.status !== 'returned'
+      ) {
+        counts.stored += 1;
+      }
+      if ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed') {
+        counts.packed += 1;
+      }
+      if ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit') {
+        counts.in_transit += 1;
+      }
+      if (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0) {
+        counts.delivered += 1;
+      }
+      if (p.status === 'to_be_returned') counts.to_be_returned += 1;
+      if (p.status === 'returned') counts.returned += 1;
+    }
+
+    // Filter by active status tab
+    let matched = candidates;
+    if (filters?.status) {
+      const s = filters.status;
+      matched = candidates.filter((p) => {
+        if (s === 'to_be_returned') return p.status === 'to_be_returned';
+        if (s === 'returned') return p.status === 'returned';
+        if (s === 'stored') {
+          return (
+            ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
+            p.status !== 'to_be_returned' &&
+            p.status !== 'returned'
+          );
+        }
+        if (s === 'packed') return (p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed';
+        if (s === 'in_transit') return (p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit';
+        if (s === 'delivered') return p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0;
+        return p.status === s;
+      });
+    }
+
+    const total = matched.length;
+    const totalPieces = matched.reduce((sum, p) => sum + (p.total_qty || 0), 0);
+    const totalWeightKg = Number(
+      matched.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0).toFixed(2)
+    );
+    const pageSlice = matched.slice(offset, offset + limit);
+
+    // Hydrate photos ONLY for the current page slice (max 15 parcels)
+    const items = await Promise.all(
+      pageSlice.map((p) => {
+        const raw = rawMap.get(p.id);
+        return raw ? this.enrichParcel(raw, { includePhotos: true }) : Promise.resolve(p);
+      })
+    );
+
+    return {
+      items,
+      total,
+      hasMore: offset + items.length < total,
+      counts,
+      totalPieces,
+      totalWeightKg,
+    };
   }
 
   async getParcelById(id: string): Promise<ParcelWithDetails | null> {
@@ -1205,6 +1436,61 @@ export class LocalRepository implements IRepository {
     return Promise.all(boxes.map((b) => this.enrichBox(b)));
   }
 
+  async getBoxesPaginated(filters?: BoxFilters): Promise<PaginatedResult<BoxWithDetails>> {
+    const limit = filters?.limit && filters.limit > 0 ? filters.limit : 15;
+    const offset = filters?.offset && filters.offset > 0 ? filters.offset : 0;
+    const q = filters?.query?.trim().toLowerCase() || '';
+
+    let rawBoxes = await db.boxes.orderBy('created_at').reverse().toArray();
+
+    // Fast path: no search query -> date filter + slice BEFORE enriching items/photos
+    if (!q) {
+      if (filters?.date && filters.date !== 'all') {
+        rawBoxes = rawBoxes.filter((b) => formatLocalDate(b.created_at) === filters.date);
+      }
+      const total = rawBoxes.length;
+      const pageRaw = rawBoxes.slice(offset, offset + limit);
+      const items = await Promise.all(pageRaw.map((b) => this.enrichBox(b)));
+      return {
+        items,
+        total,
+        hasMore: offset + items.length < total,
+      };
+    }
+
+    // Search path across all dates
+    const allEnriched = await Promise.all(rawBoxes.map((b) => this.enrichBox(b)));
+    const matched = allEnriched.filter((b) => {
+      const matchesCode = b.box_code.toLowerCase().includes(q);
+      const matchesCourier =
+        b.courier?.truck_no?.toLowerCase().includes(q) ||
+        b.courier?.courier_code?.toLowerCase().includes(q);
+      const matchesItem = (b.items || []).some((it) => {
+        const pCode = it.parcel?.parcel_code?.toLowerCase() || '';
+        const cName = it.parcel?.customer?.name?.toLowerCase() || '';
+        const cCode = it.parcel?.customer?.code?.toLowerCase() || '';
+        const itName = it.item?.item_name?.toLowerCase() || '';
+        const rName = it.item?.name_on_parcel?.toLowerCase() || '';
+        return (
+          pCode.includes(q) ||
+          cName.includes(q) ||
+          cCode.includes(q) ||
+          itName.includes(q) ||
+          rName.includes(q)
+        );
+      });
+      return matchesCode || matchesCourier || matchesItem;
+    });
+
+    const total = matched.length;
+    const items = matched.slice(offset, offset + limit);
+    return {
+      items,
+      total,
+      hasMore: offset + items.length < total,
+    };
+  }
+
   async getBoxById(id: string): Promise<BoxWithDetails | null> {
     const box = await db.boxes.get(id);
     if (!box) return null;
@@ -1426,6 +1712,116 @@ export class LocalRepository implements IRepository {
   async getCouriers(): Promise<CourierWithDetails[]> {
     const couriers = await db.couriers.orderBy('created_at').reverse().toArray();
     return Promise.all(couriers.map((c) => this.enrichCourier(c)));
+  }
+
+  async getCouriersPaginated(filters?: CourierFilters): Promise<PaginatedCouriersResult> {
+    const limit = filters?.limit && filters.limit > 0 ? filters.limit : 15;
+    const offset = filters?.offset && filters.offset > 0 ? filters.offset : 0;
+    const q = filters?.query?.trim().toLowerCase() || '';
+
+    let rawCouriers = await db.couriers.orderBy('created_at').reverse().toArray();
+
+    // Fast path: no search query -> date filter + count + status filter + slice BEFORE enriching
+    if (!q) {
+      if (filters?.date && filters.date !== 'all') {
+        rawCouriers = rawCouriers.filter(
+          (c) => formatLocalDate(c.dispatch_date || c.created_at) === filters.date
+        );
+      }
+
+      const counts: CourierTabCounts = {
+        all: rawCouriers.length,
+        draft: rawCouriers.filter((c) => c.status === 'draft').length,
+        in_transit: rawCouriers.filter((c) => c.status === 'in_transit').length,
+        delivered: rawCouriers.filter((c) => c.status === 'delivered').length,
+      };
+
+      const filteredRaw = filters?.status
+        ? rawCouriers.filter((c) => c.status === filters.status)
+        : rawCouriers;
+
+      const total = filteredRaw.length;
+      const pageRaw = filteredRaw.slice(offset, offset + limit);
+      const items = await Promise.all(pageRaw.map((c) => this.enrichCourier(c)));
+
+      return {
+        items,
+        total,
+        hasMore: offset + items.length < total,
+        counts,
+      };
+    }
+
+    // Search path across all dates
+    const allEnriched = await Promise.all(rawCouriers.map((c) => this.enrichCourier(c)));
+    const searchMatched = allEnriched.filter((c) => {
+      const matchesCode = c.courier_code?.toLowerCase().includes(q);
+      const matchesTruck = c.truck_no?.toLowerCase().includes(q);
+      const isDraft = c.status === 'draft';
+      const isTransit = c.status === 'in_transit';
+      const isDelivered = c.status === 'delivered';
+
+      const matchesStatus =
+        c.status.toLowerCase().includes(q) ||
+        (isDraft && (q === 'loading' || q === 'load' || q === 'draft')) ||
+        (isTransit && (q === 'transit' || q === 'in transit' || q === 'in_transit' || q === 'on the road')) ||
+        (isDelivered && (q === 'delivered' || q === 'deliver'));
+
+      const matchesBox = (c.boxes || []).some((b) => {
+        if (b.box_code?.toLowerCase().includes(q)) return true;
+        return (b.items || []).some((bi) => {
+          const pCode = bi.parcel?.parcel_code?.toLowerCase() || '';
+          const cName = bi.parcel?.customer?.name?.toLowerCase() || '';
+          const cCode = bi.parcel?.customer?.code?.toLowerCase() || '';
+          const itName = bi.item?.item_name?.toLowerCase() || '';
+          const rName = bi.item?.name_on_parcel?.toLowerCase() || '';
+          return (
+            pCode.includes(q) ||
+            cName.includes(q) ||
+            cCode.includes(q) ||
+            itName.includes(q) ||
+            rName.includes(q)
+          );
+        });
+      });
+
+      const matchesLoose = (c.loose_items || []).some((li) => {
+        const pCode = li.parcel?.parcel_code?.toLowerCase() || '';
+        const cName = li.parcel?.customer?.name?.toLowerCase() || '';
+        const cCode = li.parcel?.customer?.code?.toLowerCase() || '';
+        const itName = li.item?.item_name?.toLowerCase() || '';
+        const rName = li.item?.name_on_parcel?.toLowerCase() || '';
+        return (
+          pCode.includes(q) ||
+          cName.includes(q) ||
+          cCode.includes(q) ||
+          itName.includes(q) ||
+          rName.includes(q)
+        );
+      });
+
+      return matchesCode || matchesTruck || matchesStatus || matchesBox || matchesLoose;
+    });
+
+    const counts: CourierTabCounts = {
+      all: searchMatched.length,
+      draft: searchMatched.filter((c) => c.status === 'draft').length,
+      in_transit: searchMatched.filter((c) => c.status === 'in_transit').length,
+      delivered: searchMatched.filter((c) => c.status === 'delivered').length,
+    };
+
+    const statusMatched = filters?.status
+      ? searchMatched.filter((c) => c.status === filters.status)
+      : searchMatched;
+
+    const total = statusMatched.length;
+    const items = statusMatched.slice(offset, offset + limit);
+    return {
+      items,
+      total,
+      hasMore: offset + items.length < total,
+      counts,
+    };
   }
 
   async getCourierById(id: string): Promise<CourierWithDetails | null> {
@@ -1691,7 +2087,8 @@ export class LocalRepository implements IRepository {
     courierId: string,
     toStatus: CourierStatus,
     userId: string,
-    note?: string
+    note?: string,
+    dispatchDate?: string
   ): Promise<CourierWithDetails> {
     const courier = await db.couriers.get(courierId);
     if (!courier) throw new Error('Courier not found');
@@ -1710,8 +2107,12 @@ export class LocalRepository implements IRepository {
 
     await db.transaction('rw', [db.couriers, db.boxes, db.status_history], async () => {
       const updates: Partial<Courier> = { status: toStatus };
-      if (toStatus === 'in_transit' && !courier.dispatch_date) {
-        updates.dispatch_date = getTodayIsoDate();
+      if (toStatus === 'in_transit') {
+        if (dispatchDate && dispatchDate.trim()) {
+          updates.dispatch_date = dispatchDate.trim();
+        } else if (!courier.dispatch_date) {
+          updates.dispatch_date = getTodayIsoDate();
+        }
       }
 
       await db.couriers.update(courierId, updates);
@@ -1723,13 +2124,19 @@ export class LocalRepository implements IRepository {
         await db.boxes.update(b.id, { status: boxStatus });
       }
 
+      const historyNote =
+        note ||
+        (toStatus === 'in_transit' && updates.dispatch_date
+          ? `Dispatched on ${updates.dispatch_date}`
+          : null);
+
       await db.status_history.add({
         id: crypto.randomUUID(),
         entity_type: 'courier',
         entity_id: courierId,
         from_status: fromStatus,
         to_status: toStatus,
-        note: note || null,
+        note: historyNote,
         changed_by: userId,
         changed_at: now,
       });
@@ -1770,16 +2177,31 @@ export class LocalRepository implements IRepository {
   }
 
   async getNextCourierCode(): Promise<string> {
+    const currentYearShort = String(new Date().getFullYear()).slice(-2);
     const couriers = await db.couriers.toArray();
     let max = 0;
     for (const c of couriers) {
-      const match = c.courier_code.match(/(?:SK|CR-?)(\d+)/i);
-      if (match) {
-        const num = parseInt(match[1], 10);
-        if (num > max) max = num;
+      const yearMatch = c.courier_code.match(/^SK(\d+)\/(\d{2})$/i);
+      if (yearMatch) {
+        if (yearMatch[2] === currentYearShort) {
+          const num = parseInt(yearMatch[1], 10);
+          if (num > max) max = num;
+        }
+      } else {
+        // Legacy format without year suffix (e.g. SK0001 or CR-0001) created in current year
+        const createdYearShort = c.created_at
+          ? String(new Date(c.created_at).getFullYear()).slice(-2)
+          : currentYearShort;
+        if (createdYearShort === currentYearShort) {
+          const legacyMatch = c.courier_code.match(/(?:SK|CR-?)(\d+)/i);
+          if (legacyMatch) {
+            const num = parseInt(legacyMatch[1], 10);
+            if (num > max) max = num;
+          }
+        }
       }
     }
-    return `SK${String(max + 1).padStart(4, '0')}`;
+    return `SK${String(max + 1).padStart(4, '0')}/${currentYearShort}`;
   }
 
   async addCourierPhotos(courierId: string, photos: Blob[], _userId?: string): Promise<CourierWithDetails> {
@@ -2278,9 +2700,10 @@ export class LocalRepository implements IRepository {
     await db.customers.bulkAdd([cust1, cust2, cust3, cust4, cust5]);
 
     // 4. Add Couriers (across dates: Today, -1d, -3d)
+    const sampleYearShort = String(now.getFullYear()).slice(-2);
     const cr1: Courier = {
       id: 'cr111111-1111-4111-8111-111111111111',
-      courier_code: 'SK0001',
+      courier_code: `SK0001/${sampleYearShort}`,
       truck_no: '7D-4521 (Yangon Line)',
       dispatch_date: dateMinus1,
       status: 'in_transit',
@@ -2289,7 +2712,7 @@ export class LocalRepository implements IRepository {
     };
     const cr2: Courier = {
       id: 'cr222222-2222-4222-8222-222222222222',
-      courier_code: 'SK0002',
+      courier_code: `SK0002/${sampleYearShort}`,
       truck_no: '3B-1189 (Mandalay Line)',
       dispatch_date: dateMinus3,
       status: 'delivered',
@@ -2298,7 +2721,7 @@ export class LocalRepository implements IRepository {
     };
     const cr3: Courier = {
       id: 'cr333333-3333-4333-8333-333333333333',
-      courier_code: 'SK0003',
+      courier_code: `SK0003/${sampleYearShort}`,
       truck_no: '1A-8899 (Express Daily)',
       dispatch_date: '',
       status: 'draft',
@@ -2312,7 +2735,7 @@ export class LocalRepository implements IRepository {
       {
         id: crypto.randomUUID(),
         courier_id: cr1.id,
-        blob: makeSvgBlob('TRUCK 7D-4521', 'SK0001 In Transit Cargo', '#2563EB'),
+        blob: makeSvgBlob('TRUCK 7D-4521', `SK0001/${sampleYearShort} In Transit Cargo`, '#2563EB'),
         created_at: new Date(now.getTime() - 1 * 86400000).toISOString(),
       },
       {

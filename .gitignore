@@ -15,11 +15,33 @@ dist/
 dist-ssr/
 *.local
 
-# Environment variables
+# Environment variables & secrets (NEVER commit real keys)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.env
+.dev.vars
+.dev.vars.*
+
+# Supabase & Cloudflare local CLI state / secrets
+supabase/.temp/
+supabase/.branches/
+.supabase/
+.wrangler/
+
+# Certificates, private keys, service accounts & DB backups
+*.pem
+*.key
+*.crt
+*.cert
+*.p12
+*.sqlite
+*.db
+*.dump
+*.sql.bak
+backup-*.sql
+service-account*.json
+*credentials*.json
 
 # TypeScript build info
 *.tsbuildinfo

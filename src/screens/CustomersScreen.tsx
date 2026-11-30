@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { useRepository } from '../data';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useRepository, CustomerWithStats } from '../data';
 import { Customer, ParcelWithDetails } from '../types';
 import { strings } from '../strings';
 import { formatLocalDate } from '../utils/date';
 import { ParcelDetailModal } from '../components/ParcelDetailModal';
 import { CustomerMergeModal } from '../components/CustomerMergeModal';
+import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
 import {
   Search,
@@ -26,25 +27,45 @@ import {
   GitMerge,
 } from 'lucide-react';
 
+const PAGE_SIZE = 15;
+
 export const CustomersScreen: React.FC = () => {
   const repository = useRepository();
 
-  const [customers, setCustomers] = useState<Customer[]>([]);
-  const [parcels, setParcels] = useState<ParcelWithDetails[]>([]);
+  // Paginated customer directory state
+  const [customers, setCustomers] = useState<CustomerWithStats[]>([]);
+  const [totalCustomers, setTotalCustomers] = useState(0);
+  const [hasMoreCustomers, setHasMoreCustomers] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMoreCustomers, setLoadingMoreCustomers] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [customerSort, setCustomerSort] = useState<'shipments' | 'weight' | 'name'>('shipments');
+  const customerReqIdRef = useRef(0);
+  const loadedCustomersRef = useRef(0);
+  loadedCustomersRef.current = customers.length;
 
-  // Selected customer for Detail & History View
+  // Selected customer for Detail & History View (paginated per customer)
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+  const [selectedCustomer, setSelectedCustomer] = useState<CustomerWithStats | null>(null);
+  const [customerLogs, setCustomerLogs] = useState<ParcelWithDetails[]>([]);
+  const [customerLogsTotal, setCustomerLogsTotal] = useState(0);
+  const [hasMoreLogs, setHasMoreLogs] = useState(false);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
+  const logsReqIdRef = useRef(0);
+  const loadedLogsRef = useRef(0);
+  loadedLogsRef.current = customerLogs.length;
 
   // Selected parcel lot for detail/edit modal
-  const [selectedParcelId, setSelectedParcelId] = useState<string | null>(null);
+  const [selectedParcel, setSelectedParcel] = useState<ParcelWithDetails | null>(null);
 
-  // Modals for Create & Edit Customer
+  // Modals for Create, Edit & Merge Customer
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isMergeModalOpen, setIsMergeModalOpen] = useState(false);
+  const [mergeData, setMergeData] = useState<{ customers: Customer[]; parcels: ParcelWithDetails[] } | null>(null);
+  const [loadingMergeData, setLoadingMergeData] = useState(false);
   const { user } = useAuth();
 
   // Form State for Customer (Create / Edit)
@@ -55,91 +76,155 @@ export const CustomersScreen: React.FC = () => {
   const [formError, setFormError] = useState<string | null>(null);
   const [isSavingCustomer, setIsSavingCustomer] = useState(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  // Debounce customer search (250ms)
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedSearch(trimmed), 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const fetchCustomers = useCallback(
+    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+      const reqId = ++customerReqIdRef.current;
+      try {
+        if (append) {
+          setLoadingMoreCustomers(true);
+        } else {
+          setLoading(true);
+        }
+        const res = await repository.getCustomersPaginated({
+          query: debouncedSearch || undefined,
+          sort: customerSort,
+          limit,
+          offset,
+        });
+        if (reqId !== customerReqIdRef.current) return;
+        setCustomers((prev) => (append ? [...prev, ...res.items] : res.items));
+        setTotalCustomers(res.total);
+        setHasMoreCustomers(res.hasMore);
+      } catch (err) {
+        console.error('Failed to load customers:', err);
+      } finally {
+        if (reqId === customerReqIdRef.current) {
+          setLoading(false);
+          setLoadingMoreCustomers(false);
+        }
+      }
+    },
+    [repository, debouncedSearch, customerSort]
+  );
+
+  useEffect(() => {
+    fetchCustomers({ offset: 0, limit: PAGE_SIZE, append: false });
+  }, [fetchCustomers]);
+
+  const fetchCustomerHistory = useCallback(
+    async (customerId: string, options: { offset?: number; limit?: number; append?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+      const reqId = ++logsReqIdRef.current;
+      try {
+        if (append) {
+          setLoadingMoreLogs(true);
+        } else {
+          setLoadingLogs(true);
+        }
+        const [custRecord, parcelsRes] = await Promise.all([
+          repository.getCustomerById(customerId),
+          repository.getParcelsPaginated({
+            customerId,
+            limit,
+            offset,
+          }),
+        ]);
+        if (reqId !== logsReqIdRef.current) return;
+
+        setCustomerLogs((prev) => (append ? [...prev, ...parcelsRes.items] : parcelsRes.items));
+        setCustomerLogsTotal(parcelsRes.total);
+        setHasMoreLogs(parcelsRes.hasMore);
+
+        if (custRecord) {
+          // Keep total weight from directory stats if available, or sum loaded shipments
+          setSelectedCustomer((prev) => {
+            const fromDir = customers.find((c) => c.id === customerId);
+            const fallbackWeight = parcelsRes.items.reduce((s, p) => s + (p.total_weight_kg || 0), 0);
+            return {
+              ...custRecord,
+              shipment_count: parcelsRes.total,
+              total_weight_kg: fromDir?.total_weight_kg ?? prev?.total_weight_kg ?? Number(fallbackWeight.toFixed(2)),
+            };
+          });
+        }
+      } catch (err) {
+        console.error('Failed to load customer history:', err);
+      } finally {
+        if (reqId === logsReqIdRef.current) {
+          setLoadingLogs(false);
+          setLoadingMoreLogs(false);
+        }
+      }
+    },
+    [repository, customers]
+  );
+
+  useEffect(() => {
+    if (selectedCustomerId) {
+      const existing = customers.find((c) => c.id === selectedCustomerId);
+      if (existing) setSelectedCustomer(existing);
+      fetchCustomerHistory(selectedCustomerId, { offset: 0, limit: PAGE_SIZE, append: false });
+    } else {
+      setSelectedCustomer(null);
+      setCustomerLogs([]);
+      setCustomerLogsTotal(0);
+      setHasMoreLogs(false);
+    }
+    // Intentionally trigger history reload only when selectedCustomerId changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedCustomerId]);
+
+  const refreshData = useCallback(async () => {
+    const custLimit = Math.max(PAGE_SIZE, loadedCustomersRef.current);
+    await fetchCustomers({ offset: 0, limit: custLimit, append: false });
+    if (selectedCustomerId) {
+      const logsLimit = Math.max(PAGE_SIZE, loadedLogsRef.current);
+      await fetchCustomerHistory(selectedCustomerId, { offset: 0, limit: logsLimit, append: false });
+    }
+  }, [fetchCustomers, fetchCustomerHistory, selectedCustomerId]);
+
+  const handleLoadMoreCustomers = () => {
+    if (loadingMoreCustomers || !hasMoreCustomers) return;
+    fetchCustomers({ offset: customers.length, limit: PAGE_SIZE, append: true });
+  };
+
+  const handleLoadMoreLogs = () => {
+    if (!selectedCustomerId || loadingMoreLogs || !hasMoreLogs) return;
+    fetchCustomerHistory(selectedCustomerId, {
+      offset: customerLogs.length,
+      limit: PAGE_SIZE,
+      append: true,
+    });
+  };
+
+  const handleOpenMergeModal = async () => {
+    setLoadingMergeData(true);
     try {
-      const [custData, parcelData] = await Promise.all([
+      const [allCusts, allParcels] = await Promise.all([
         repository.getCustomers(),
         repository.getParcels(),
       ]);
-      setCustomers(custData);
-      setParcels(parcelData);
+      setMergeData({ customers: allCusts, parcels: allParcels });
+      setIsMergeModalOpen(true);
+    } catch (err) {
+      console.error('Failed to load merge data:', err);
+      alert('Failed to load customer merge list.');
     } finally {
-      setLoading(false);
+      setLoadingMergeData(false);
     }
-  }, [repository]);
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  // Group parcels by customer_id, sorted by received_at descending (latest at top)
-  const parcelsByCustomer = useMemo(() => {
-    const map = new Map<string, ParcelWithDetails[]>();
-    for (const p of parcels) {
-      const list = map.get(p.customer_id) || [];
-      list.push(p);
-      map.set(p.customer_id, list);
-    }
-    for (const [custId, list] of map.entries()) {
-      list.sort((a, b) => {
-        const dateDiff = (b.received_at || '').localeCompare(a.received_at || '');
-        if (dateDiff !== 0) return dateDiff;
-        return (b.created_at || '').localeCompare(a.created_at || '');
-      });
-      map.set(custId, list);
-    }
-    return map;
-  }, [parcels]);
-
-  const filteredCustomers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = customers.filter((c) => {
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        c.code.toLowerCase().includes(q) ||
-        (c.phone && c.phone.toLowerCase().includes(q)) ||
-        (c.address && c.address.toLowerCase().includes(q))
-      );
-    });
-
-    return list.sort((a, b) => {
-      const aParcels = parcelsByCustomer.get(a.id) || [];
-      const bParcels = parcelsByCustomer.get(b.id) || [];
-      const aShipments = aParcels.length;
-      const bShipments = bParcels.length;
-      const aWeight = aParcels.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0);
-      const bWeight = bParcels.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0);
-
-      if (customerSort === 'shipments') {
-        if (bShipments !== aShipments) return bShipments - aShipments;
-        if (bWeight !== aWeight) return bWeight - aWeight;
-        return a.name.localeCompare(b.name);
-      }
-      if (customerSort === 'weight') {
-        if (bWeight !== aWeight) return bWeight - aWeight;
-        if (bShipments !== aShipments) return bShipments - aShipments;
-        return a.name.localeCompare(b.name);
-      }
-      return a.name.localeCompare(b.name);
-    });
-  }, [customers, searchQuery, parcelsByCustomer, customerSort]);
-
-  const selectedCustomer = useMemo(
-    () => customers.find((c) => c.id === selectedCustomerId) || null,
-    [customers, selectedCustomerId]
-  );
-
-  const selectedCustomerLogs = useMemo(() => {
-    if (!selectedCustomerId) return [];
-    return parcelsByCustomer.get(selectedCustomerId) || [];
-  }, [parcelsByCustomer, selectedCustomerId]);
-
-  const selectedParcel = useMemo(
-    () => parcels.find((p) => p.id === selectedParcelId) || null,
-    [parcels, selectedParcelId]
-  );
+  };
 
   // Open Create Customer Modal
   const handleOpenCreateCustomer = () => {
@@ -168,12 +253,9 @@ export const CustomersScreen: React.FC = () => {
       return;
     }
 
-    // Check for exact duplicate customer name (case-insensitive)
-    const duplicate = customers.find(
-      (c) =>
-        c.name.trim().toLowerCase() === trimmedName.toLowerCase() &&
-        (!isEditing || c.id !== selectedCustomer?.id)
-    );
+    // Check for exact duplicate customer name (case-insensitive) across the full repository
+    const exactMatches = await repository.findSimilarCustomers(trimmedName);
+    const duplicate = exactMatches.find((c) => !isEditing || c.id !== selectedCustomer?.id);
     if (duplicate) {
       setFormError(`A customer named "${duplicate.name}" already exists (${duplicate.code}).`);
       return;
@@ -200,7 +282,7 @@ export const CustomersScreen: React.FC = () => {
         setIsCreateModalOpen(false);
         setSelectedCustomerId(created.id);
       }
-      await loadData();
+      await refreshData();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to save customer';
       setFormError(msg);
@@ -210,8 +292,7 @@ export const CustomersScreen: React.FC = () => {
   };
 
   const handleDeleteCustomer = async (customerId: string) => {
-    const shipmentCount = (parcelsByCustomer.get(customerId) || []).length;
-    if (shipmentCount > 0) {
+    if (customerLogsTotal > 0) {
       alert(strings.customers.cannotDeleteWithShipments);
       return;
     }
@@ -220,7 +301,7 @@ export const CustomersScreen: React.FC = () => {
     try {
       await repository.deleteCustomer(customerId);
       setSelectedCustomerId(null);
-      await loadData();
+      await refreshData();
     } catch (err) {
       console.error('Failed to delete customer:', err);
       alert('Could not delete customer.');
@@ -244,12 +325,17 @@ export const CustomersScreen: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
-              {user?.role === 'admin' && customers.length > 1 && (
+              {user?.role === 'admin' && totalCustomers > 1 && (
                 <button
-                  onClick={() => setIsMergeModalOpen(true)}
-                  className="px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 min-h-[38px]"
+                  onClick={handleOpenMergeModal}
+                  disabled={loadingMergeData}
+                  className="px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 min-h-[38px] disabled:opacity-60"
                 >
-                  <GitMerge className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1]" />
+                  {loadingMergeData ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#1E75BB] dark:text-[#2D8AD1]" />
+                  ) : (
+                    <GitMerge className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1]" />
+                  )}
                   <span>{strings.admin.mergeCustomersButton}</span>
                 </button>
               )}
@@ -327,7 +413,7 @@ export const CustomersScreen: React.FC = () => {
             <div className="bg-white dark:bg-slate-900 rounded-xl p-12 text-center border border-slate-200 dark:border-slate-800 text-slate-400 text-xs font-semibold">
               {strings.common.loading}
             </div>
-          ) : filteredCustomers.length === 0 ? (
+          ) : customers.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-xl p-12 text-center border border-slate-200 dark:border-slate-800 space-y-3">
               <Users className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
               <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
@@ -341,12 +427,12 @@ export const CustomersScreen: React.FC = () => {
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
-              {filteredCustomers.map((cust) => {
-                const custParcels = parcelsByCustomer.get(cust.id) || [];
-                const shipmentCount = custParcels.length;
-                const totalWeight = custParcels.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0);
-                return (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+                {customers.map((cust) => {
+                  const shipmentCount = cust.shipment_count;
+                  const totalWeight = cust.total_weight_kg;
+                  return (
                   <div
                     key={cust.id}
                     onClick={() => setSelectedCustomerId(cust.id)}
@@ -394,7 +480,18 @@ export const CustomersScreen: React.FC = () => {
                   </div>
                 );
               })}
-            </div>
+              </div>
+
+              <LoadMoreBar
+                loadedCount={customers.length}
+                totalCount={totalCustomers}
+                hasMore={hasMoreCustomers}
+                loadingMore={loadingMoreCustomers}
+                onLoadMore={handleLoadMoreCustomers}
+                itemLabel="customers"
+                pageSize={PAGE_SIZE}
+              />
+            </>
           )}
         </>
       ) : (
@@ -420,7 +517,7 @@ export const CustomersScreen: React.FC = () => {
                     {selectedCustomer.code}
                   </span>
                   <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    • {strings.customers.totalShipments(selectedCustomerLogs.length)} • {selectedCustomerLogs.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0).toFixed(2)} kg
+                    • {strings.customers.totalShipments(customerLogsTotal)} • {(selectedCustomer.total_weight_kg || 0).toFixed(2)} kg
                   </span>
                 </div>
 
@@ -461,7 +558,7 @@ export const CustomersScreen: React.FC = () => {
                 <span>{strings.customers.editProfileButton}</span>
               </button>
 
-              {selectedCustomerLogs.length === 0 && (
+              {customerLogsTotal === 0 && !loadingLogs && (
                 <button
                   type="button"
                   onClick={() => handleDeleteCustomer(selectedCustomer.id)}
@@ -477,10 +574,15 @@ export const CustomersScreen: React.FC = () => {
           {/* Receive Logs sorted by latest date at the top (decreasing dates) */}
           <div>
             <h3 className="text-xs font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-2 px-1">
-              Shipment History ({selectedCustomerLogs.length})
+              Shipment History ({customerLogsTotal})
             </h3>
 
-            {selectedCustomerLogs.length === 0 ? (
+            {loadingLogs ? (
+              <div className="bg-white dark:bg-slate-900 rounded-xl p-12 text-center border border-slate-200 dark:border-slate-800 text-slate-400 text-xs font-semibold flex flex-col items-center gap-2">
+                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" />
+                <span>{strings.common.loading}</span>
+              </div>
+            ) : customerLogs.length === 0 ? (
               <div className="bg-white dark:bg-slate-900 rounded-xl p-12 text-center border border-slate-200 dark:border-slate-800 space-y-2">
                 <Package className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
@@ -488,13 +590,14 @@ export const CustomersScreen: React.FC = () => {
                 </p>
               </div>
             ) : (
-              <div className="space-y-3">
-                {selectedCustomerLogs.map((log) => {
-                  const receiveDate = formatLocalDate(log.received_at);
-                  return (
-                    <div
-                      key={log.id}
-                      onClick={() => setSelectedParcelId(log.id)}
+              <>
+                <div className="space-y-3">
+                  {customerLogs.map((log) => {
+                    const receiveDate = formatLocalDate(log.received_at);
+                    return (
+                      <div
+                        key={log.id}
+                        onClick={() => setSelectedParcel(log)}
                       className="bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-[#1E75BB] dark:hover:border-[#2D8AD1] hover:shadow-md transition-all cursor-pointer space-y-3 group"
                     >
                       {/* Log Top Row: Date, Parcel Lot ID, Total Packages & Total Weight */}
@@ -564,7 +667,18 @@ export const CustomersScreen: React.FC = () => {
                     </div>
                   );
                 })}
-              </div>
+                </div>
+
+                <LoadMoreBar
+                  loadedCount={customerLogs.length}
+                  totalCount={customerLogsTotal}
+                  hasMore={hasMoreLogs}
+                  loadingMore={loadingMoreLogs}
+                  onLoadMore={handleLoadMoreLogs}
+                  itemLabel="shipments"
+                  pageSize={PAGE_SIZE}
+                />
+              </>
             )}
           </div>
         </div>
@@ -686,24 +800,29 @@ export const CustomersScreen: React.FC = () => {
       {selectedParcel && (
         <ParcelDetailModal
           parcel={selectedParcel}
-          onClose={() => setSelectedParcelId(null)}
+          onClose={() => setSelectedParcel(null)}
           onUpdated={(fresh) => {
             if (!fresh) {
-              setSelectedParcelId(null);
+              setSelectedParcel(null);
+            } else {
+              setSelectedParcel(fresh);
             }
-            loadData();
+            refreshData();
           }}
         />
       )}
 
-      {isMergeModalOpen && (
+      {isMergeModalOpen && mergeData && (
         <CustomerMergeModal
-          customers={customers}
-          parcels={parcels}
+          customers={mergeData.customers}
+          parcels={mergeData.parcels}
           initialTargetCustomerId={selectedCustomerId}
-          onClose={() => setIsMergeModalOpen(false)}
+          onClose={() => {
+            setIsMergeModalOpen(false);
+            setMergeData(null);
+          }}
           onMerged={async () => {
-            await loadData();
+            await refreshData();
           }}
         />
       )}

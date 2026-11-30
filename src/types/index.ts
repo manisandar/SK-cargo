@@ -161,7 +161,7 @@ export type CourierStatus = 'draft' | 'in_transit' | 'delivered';
 
 export interface Courier {
   id: string; // UUID
-  courier_code: string; // e.g. SK0001
+  courier_code: string; // e.g. SK0001/26
   truck_no: string; // e.g. 7D-4521
   dispatch_date: string; // YYYY-MM-DD
   status: CourierStatus;

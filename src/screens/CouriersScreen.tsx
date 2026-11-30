@@ -19,15 +19,25 @@ import {
   Truck,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
+import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
 import { useDateFilter } from '../context/DateFilterContext';
-import { BoxWithDetails, CourierWithDetails, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
+import { BoxWithDetails, CourierTabCounts, CourierWithDetails, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
 import { CourierStatus } from '../types';
 import { formatDisplayDate, formatLocalDate } from '../utils/date';
 import { compressPhoto } from '../utils/imageCompression';
+
+const PAGE_SIZE = 15;
+
+const EMPTY_COURIER_COUNTS: CourierTabCounts = {
+  all: 0,
+  draft: 0,
+  in_transit: 0,
+  delivered: 0,
+};
 
 export const CouriersScreen: React.FC = () => {
   const repository = useRepository();
@@ -35,13 +45,21 @@ export const CouriersScreen: React.FC = () => {
   const isAdmin = user?.role === 'admin';
 
   const [couriers, setCouriers] = useState<CourierWithDetails[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [tabCounts, setTabCounts] = useState<CourierTabCounts>(EMPTY_COURIER_COUNTS);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | CourierStatus>('all');
 
   // Sticky Date Bar from Context
   const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
   const dateInputRef = useRef<HTMLInputElement>(null);
+  const requestIdRef = useRef(0);
+  const loadedCountRef = useRef(0);
+  loadedCountRef.current = couriers.length;
 
   // Lightbox State
   const [lightboxPhotos, setLightboxPhotos] = useState<LightboxPhoto[]>([]);
@@ -68,6 +86,11 @@ export const CouriersScreen: React.FC = () => {
   const [isEditingTruckNo, setIsEditingTruckNo] = useState(false);
   const [editedTruckNo, setEditedTruckNo] = useState('');
   const [isSavingTruckNo, setIsSavingTruckNo] = useState(false);
+
+  // Dispatch Date Chooser Modal State (all roles)
+  const [dispatchTargetCourier, setDispatchTargetCourier] = useState<CourierWithDetails | null>(null);
+  const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>(todayIso);
+  const [isDispatching, setIsDispatching] = useState(false);
 
   // Manage Modal View State: 'details' | 'load_box' | 'load_parcel'
   const [modalView, setModalView] = useState<'details' | 'load_box' | 'load_parcel'>('details');
@@ -122,21 +145,64 @@ export const CouriersScreen: React.FC = () => {
     }
   };
 
-  const loadCouriers = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await repository.getCouriers();
-      setCouriers(data);
-    } catch (err) {
-      console.error('Failed to load couriers:', err);
-    } finally {
-      setLoading(false);
+  // Debounce search input (250ms)
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
     }
-  }, [repository]);
+    const timer = setTimeout(() => setDebouncedSearch(trimmed), 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const fetchCouriers = useCallback(
+    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+      const reqId = ++requestIdRef.current;
+      try {
+        if (append) {
+          setLoadingMore(true);
+        } else {
+          setLoading(true);
+        }
+        const res = await repository.getCouriersPaginated({
+          date: selectedDate,
+          query: debouncedSearch || undefined,
+          status: statusFilter !== 'all' ? statusFilter : undefined,
+          limit,
+          offset,
+        });
+        if (reqId !== requestIdRef.current) return;
+        setCouriers((prev) => (append ? [...prev, ...res.items] : res.items));
+        setTotalCount(res.total);
+        setHasMore(res.hasMore);
+        setTabCounts(res.counts);
+      } catch (err) {
+        console.error('Failed to load couriers:', err);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [repository, selectedDate, debouncedSearch, statusFilter]
+  );
+
+  const loadCouriers = useCallback(async () => {
+    const currentCount = Math.max(PAGE_SIZE, loadedCountRef.current);
+    await fetchCouriers({ offset: 0, limit: currentCount, append: false });
+  }, [fetchCouriers]);
 
   useEffect(() => {
-    loadCouriers();
-  }, [loadCouriers]);
+    fetchCouriers({ offset: 0, limit: PAGE_SIZE, append: false });
+  }, [fetchCouriers]);
+
+  const handleLoadMore = () => {
+    if (loadingMore || !hasMore) return;
+    fetchCouriers({ offset: couriers.length, limit: PAGE_SIZE, append: true });
+  };
 
   // Load detailed courier when selected
   const loadCourierDetails = useCallback(async (courierId: string) => {
@@ -350,6 +416,44 @@ export const CouriersScreen: React.FC = () => {
     }
   };
 
+  // Open Dispatch Date Chooser Box (for all roles)
+  const handleOpenDispatchModal = (courier: CourierWithDetails) => {
+    setSelectedDispatchDate(courier.dispatch_date || todayIso);
+    setDispatchTargetCourier(courier);
+  };
+
+  // Confirm Dispatch with Selected Date
+  const handleConfirmDispatch = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!dispatchTargetCourier || !selectedDispatchDate) return;
+
+    setIsDispatching(true);
+    const userId = user?.id || crypto.randomUUID();
+    try {
+      await repository.updateCourierStatus(
+        dispatchTargetCourier.id,
+        'in_transit',
+        userId,
+        undefined,
+        selectedDispatchDate
+      );
+      if (activeCourier && activeCourier.id === dispatchTargetCourier.id) {
+        await loadCourierDetails(dispatchTargetCourier.id);
+      }
+      await loadCouriers();
+      setActionSuccess(
+        `Truck ${dispatchTargetCourier.truck_no} dispatched (${formatLocalDate(selectedDispatchDate)})`
+      );
+      setTimeout(() => setActionSuccess(null), 3000);
+      setDispatchTargetCourier(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to dispatch truck';
+      alert(msg);
+    } finally {
+      setIsDispatching(false);
+    }
+  };
+
   // Status transitions
   const handleUpdateStatus = async (toStatus: CourierStatus) => {
     if (!activeCourier) return;
@@ -398,79 +502,6 @@ export const CouriersScreen: React.FC = () => {
         return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
     }
   };
-
-  // Filter couriers with date and deep search
-  const filteredCouriers = useMemo(() => {
-    return couriers.filter((c) => {
-      // Status filter pill (Web/Desktop)
-      if (statusFilter !== 'all' && c.status !== statusFilter) {
-        return false;
-      }
-
-      // Deep search (matches courier code, truck, status, boxes, customers, item names across ALL dates)
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchesCode = c.courier_code?.toLowerCase().includes(q);
-        const matchesTruck = c.truck_no?.toLowerCase().includes(q);
-
-        // Status keywords matching (supports typing status in mobile view where pills are hidden)
-        const statusLabel = (strings.statuses[c.status] || c.status).toLowerCase();
-        const isDraft = c.status === 'draft';
-        const isTransit = c.status === 'in_transit';
-        const isDelivered = c.status === 'delivered';
-
-        const matchesStatus =
-          statusLabel.includes(q) ||
-          c.status.toLowerCase().includes(q) ||
-          (isDraft && (q === 'loading' || q === 'load' || q === 'draft')) ||
-          (isTransit && (q === 'transit' || q === 'in transit' || q === 'in_transit' || q === 'on the road')) ||
-          (isDelivered && (q === 'delivered' || q === 'deliver'));
-
-        const matchesBox = (c.boxes || []).some((b) => {
-          if (b.box_code?.toLowerCase().includes(q)) return true;
-          return (b.items || []).some((bi) => {
-            const pCode = bi.parcel?.parcel_code?.toLowerCase() || '';
-            const cName = bi.parcel?.customer?.name?.toLowerCase() || '';
-            const cCode = bi.parcel?.customer?.code?.toLowerCase() || '';
-            const itName = bi.item?.item_name?.toLowerCase() || '';
-            const rName = bi.item?.name_on_parcel?.toLowerCase() || '';
-            return (
-              pCode.includes(q) ||
-              cName.includes(q) ||
-              cCode.includes(q) ||
-              itName.includes(q) ||
-              rName.includes(q)
-            );
-          });
-        });
-
-        const matchesLoose = (c.loose_items || []).some((li) => {
-          const pCode = li.parcel?.parcel_code?.toLowerCase() || '';
-          const cName = li.parcel?.customer?.name?.toLowerCase() || '';
-          const cCode = li.parcel?.customer?.code?.toLowerCase() || '';
-          const itName = li.item?.item_name?.toLowerCase() || '';
-          const rName = li.item?.name_on_parcel?.toLowerCase() || '';
-          return (
-            pCode.includes(q) ||
-            cName.includes(q) ||
-            cCode.includes(q) ||
-            itName.includes(q) ||
-            rName.includes(q)
-          );
-        });
-
-        if (!matchesCode && !matchesTruck && !matchesStatus && !matchesBox && !matchesLoose) {
-          return false;
-        }
-      } else if (selectedDate !== 'all') {
-        // Date filter only when search query is empty
-        const effectiveDate = formatLocalDate(c.dispatch_date || c.created_at);
-        if (effectiveDate !== selectedDate) return false;
-      }
-
-      return true;
-    });
-  }, [couriers, statusFilter, selectedDate, searchQuery]);
 
   return (
     <div className="p-3 sm:p-5 lg:p-8 space-y-2.5 sm:space-y-3.5 max-w-7xl mx-auto w-full">
@@ -613,16 +644,26 @@ export const CouriersScreen: React.FC = () => {
             { id: 'delivered', label: strings.couriers.filterDelivered },
           ].map((tab) => {
             const active = statusFilter === tab.id;
+            const count = tabCounts[tab.id as keyof CourierTabCounts] ?? 0;
             return (
               <button
                 key={tab.id}
                 onClick={() => setStatusFilter(tab.id as 'all' | CourierStatus)}
-                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all text-xs ${active
+                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all text-xs flex items-center gap-1.5 ${active
                   ? 'bg-[#1E75BB] text-white shadow-xs'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
                   }`}
               >
-                {tab.label}
+                <span>{tab.label}</span>
+                <span
+                  className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                    active
+                      ? 'bg-white/20 text-white'
+                      : 'bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {count}
+                </span>
               </button>
             );
           })}
@@ -635,7 +676,7 @@ export const CouriersScreen: React.FC = () => {
           <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
           <span>{strings.common.loading}</span>
         </div>
-      ) : filteredCouriers.length === 0 ? (
+      ) : couriers.length === 0 ? (
         <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3 transition-colors">
           <Truck className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto" />
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium max-w-sm mx-auto">
@@ -649,8 +690,9 @@ export const CouriersScreen: React.FC = () => {
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
-          {filteredCouriers.map((c) => {
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+            {couriers.map((c) => {
             const courierPhotos: LightboxPhoto[] = [];
             // 1. Truck Run / Courier's own photos first
             (c.photos || []).forEach((cp, pi) => {
@@ -800,7 +842,18 @@ export const CouriersScreen: React.FC = () => {
               </div>
             );
           })}
-        </div>
+          </div>
+
+          <LoadMoreBar
+            loadedCount={couriers.length}
+            totalCount={totalCount}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            onLoadMore={handleLoadMore}
+            itemLabel="couriers"
+            pageSize={PAGE_SIZE}
+          />
+        </>
       )}
 
       {/* Create Courier Modal - Prompt only Truck Number */}
@@ -1009,7 +1062,7 @@ export const CouriersScreen: React.FC = () => {
 
                   {(activeCourier.photos || []).length === 0 ? (
                     <p className="text-[11px] text-slate-400 dark:text-slate-500 italic">
-                      No photos of the truck or dispatch load yet. Tap &quot;+ Add Photo&quot; to upload vehicle or cargo photos.
+                      Tap &quot;+ Add Photo&quot; to upload vehicle photos.
                     </p>
                   ) : (
                     <div className="flex items-center gap-2 overflow-x-auto py-1">
@@ -1075,7 +1128,8 @@ export const CouriersScreen: React.FC = () => {
                   {activeCourier.status === 'draft' && (
                     <>
                       <button
-                        onClick={() => handleUpdateStatus('in_transit')}
+                        type="button"
+                        onClick={() => handleOpenDispatchModal(activeCourier)}
                         className="flex-1 py-2.5 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px]"
                       >
                         <Send className="w-4 h-4" />
@@ -1493,6 +1547,97 @@ export const CouriersScreen: React.FC = () => {
               </>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Dispatch Date Chooser Modal (All Roles) */}
+      {dispatchTargetCourier && (
+        <div
+          className="fixed inset-0 z-[60] overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in"
+          onClick={() => {
+            if (!isDispatching) setDispatchTargetCourier(null);
+          }}
+        >
+          <form
+            onSubmit={handleConfirmDispatch}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden p-5 space-y-4 animate-in zoom-in-95"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2 min-w-0">
+                <Send className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
+                <h3 className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
+                  {strings.couriers.dispatchButton}
+                </h3>
+                <span className="px-2 py-0.5 bg-blue-50 dark:bg-blue-950/50 text-[#1E75BB] dark:text-[#2D8AD1] border border-blue-200 dark:border-blue-900/50 rounded-md text-[10px] font-black shrink-0">
+                  {dispatchTargetCourier.courier_code}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isDispatching}
+                onClick={() => setDispatchTargetCourier(null)}
+                className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-200 dark:border-slate-700 text-xs space-y-1">
+              <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <Truck className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
+                <span>{dispatchTargetCourier.truck_no}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {dispatchTargetCourier.total_boxes_count || 0} boxes •{' '}
+                {dispatchTargetCourier.total_pieces_count || 0} pieces (
+                {(dispatchTargetCourier.total_weight_kg || 0).toFixed(2)} kg)
+              </div>
+            </div>
+
+            <div className="space-y-1.5 text-xs">
+              <label className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-bold">
+                <Calendar className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
+                <span>{strings.couriers.selectDispatchDateLabel}</span>
+              </label>
+              <input
+                type="date"
+                value={selectedDispatchDate}
+                onChange={(e) => setSelectedDispatchDate(e.target.value)}
+                required
+                className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 min-h-[44px]"
+                autoFocus
+              />
+              {selectedDispatchDate && (
+                <div className="text-[11px] font-semibold text-[#1E75BB] dark:text-[#2D8AD1]">
+                  {formatDisplayDate(selectedDispatchDate)}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={isDispatching}
+                onClick={() => setDispatchTargetCourier(null)}
+                className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+              >
+                {strings.common.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={isDispatching || !selectedDispatchDate}
+                className="px-4 py-2 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-sm transition-all min-h-[44px] flex items-center gap-1.5"
+              >
+                {isDispatching ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>{strings.couriers.confirmDispatchButton}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

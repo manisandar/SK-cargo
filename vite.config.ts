@@ -9,7 +9,7 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'masked-icon.svg'],
       manifest: {
-        name: 'SK Cargo - Logistics & Parcel Service',
+        name: 'SK Cargo',
         short_name: 'SK Cargo',
         description: 'Thai ⇄ Myanmar parcel management and logistics service',
         theme_color: '#1E75BB',

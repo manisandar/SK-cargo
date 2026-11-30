@@ -166,7 +166,11 @@ async function runTests() {
     logged.id
   );
 
-  console.assert(courier.courier_code.startsWith('SK'), `Courier code should start with SK, got ${courier.courier_code}`);
+  const expectedYearSuffix = String(new Date().getFullYear()).slice(-2);
+  console.assert(
+    new RegExp(`^SK\\d{4}/${expectedYearSuffix}$`).test(courier.courier_code),
+    `Courier code should match SK0001/${expectedYearSuffix} format, got ${courier.courier_code}`
+  );
   console.assert(courier.truck_no === '7D-9999 (Express Line)', 'Truck no should match');
 
   // Add the big box to courier
@@ -433,10 +437,13 @@ async function runTests() {
   const updatedRun = await repo.updateCourierTruckNo(newRun.id, 'TR-EDITED', logged.id);
   console.assert(updatedRun.truck_no === 'TR-EDITED', 'Truck number should be updated to TR-EDITED');
 
-  // Dispatch run -> should set dispatch_date automatically
-  const dispatched = await repo.updateCourierStatus(newRun.id, 'in_transit', logged.id);
+  // Dispatch run with explicit chosen dispatch_date (allowed for all roles including staff)
+  const dispatched = await repo.updateCourierStatus(newRun.id, 'in_transit', logged.id, undefined, '2026-11-28');
   console.assert(dispatched.status === 'in_transit', 'Status should be in_transit');
-  console.assert(Boolean(dispatched.dispatch_date), 'Dispatch date should be auto-set on dispatch');
+  console.assert(
+    dispatched.dispatch_date === '2026-11-28',
+    `Dispatch date should match chosen date 2026-11-28, got ${dispatched.dispatch_date}`
+  );
 
   // Edit truck number while in_transit (allowed in all stages)
   const editedInTransit = await repo.updateCourierTruckNo(newRun.id, 'TR-TRANSIT-EDIT', logged.id);
@@ -618,6 +625,36 @@ async function runTests() {
   console.assert(auditLogs.length > 0, 'Audit logs should contain activity entries');
   console.assert(auditLogs[0].changed_by_name !== undefined, 'Enriched staff name should be present');
   console.log('✅ Test 17 Passed: Audit logs stream verified.');
+
+  // ==========================================
+  // Test 18: Paginated Queries (Parcels, Boxes, Couriers, Customers)
+  // ==========================================
+  console.log('Test 18: Testing Paginated Queries & Exact Status Counts...');
+  const pPage1 = await repo.getParcelsPaginated({ date: 'all', limit: 2, offset: 0 });
+  console.assert(pPage1.items.length === 2, `Expected 2 parcels on page 1, got ${pPage1.items.length}`);
+  console.assert(pPage1.total >= 3, `Expected total >= 3 parcels, got ${pPage1.total}`);
+  console.assert(pPage1.hasMore === true, 'Expected hasMore=true on page 1');
+  console.assert(pPage1.counts.all === pPage1.total, 'counts.all must match total for all-status query');
+
+  const pPage2 = await repo.getParcelsPaginated({ date: 'all', limit: 2, offset: 2 });
+  console.assert(pPage2.items.length > 0, 'Expected items on page 2');
+  console.assert(pPage2.items[0].id !== pPage1.items[0].id, 'Page 2 must not repeat page 1 items');
+
+  const bPage1 = await repo.getBoxesPaginated({ date: 'all', limit: 1, offset: 0 });
+  console.assert(bPage1.items.length === 1, 'Expected 1 box on page 1');
+  console.assert(bPage1.total >= 1, 'Expected total >= 1 boxes');
+
+  const cPage1 = await repo.getCouriersPaginated({ date: 'all', limit: 2, offset: 0 });
+  console.assert(cPage1.items.length === 2, 'Expected 2 couriers on page 1');
+  console.assert(cPage1.counts.all === cPage1.total, 'Courier counts.all must match total');
+  console.assert(cPage1.hasMore === (cPage1.total > 2), 'Courier hasMore flag accurate');
+
+  const custPage1 = await repo.getCustomersPaginated({ sort: 'shipments', limit: 2, offset: 0 });
+  console.assert(custPage1.items.length === 2, 'Expected 2 customers on page 1');
+  console.assert(custPage1.total >= 3, 'Expected total >= 3 customers');
+  console.assert(typeof custPage1.items[0].shipment_count === 'number', 'Customer stats must include shipment_count');
+  console.assert(typeof custPage1.items[0].total_weight_kg === 'number', 'Customer stats must include total_weight_kg');
+  console.log('✅ Test 18 Passed: All 4 paginated query endpoints & counts verified.');
 
   console.log('🎉 ALL REPOSITORY TESTS PASSED SUCCESSFULLY!');
 }

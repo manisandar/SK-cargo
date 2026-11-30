@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
+import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
 import { useDateFilter } from '../context/DateFilterContext';
 import { BoxWithDetails, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
@@ -38,17 +39,26 @@ const getCourierBadgeStyle = (status?: string) => {
   }
 };
 
+const PAGE_SIZE = 15;
+
 export const RepackingScreen: React.FC = () => {
   const repository = useRepository();
   const { user } = useAuth();
 
   const [boxes, setBoxes] = useState<BoxWithDetails[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
 
   // Sticky Date Bar from Context
   const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
   const dateInputRef = useRef<HTMLInputElement>(null);
+  const requestIdRef = useRef(0);
+  const loadedCountRef = useRef(0);
+  loadedCountRef.current = boxes.length;
 
   // Lightbox State
   const [lightboxPhotos, setLightboxPhotos] = useState<LightboxPhoto[]>([]);
@@ -135,21 +145,62 @@ export const RepackingScreen: React.FC = () => {
     }
   };
 
-  const loadBoxes = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await repository.getBoxes();
-      setBoxes(data);
-    } catch (err) {
-      console.error('Failed to load boxes:', err);
-    } finally {
-      setLoading(false);
+  // Debounce search input (250ms)
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
     }
-  }, [repository]);
+    const timer = setTimeout(() => setDebouncedSearch(trimmed), 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const fetchBoxes = useCallback(
+    async (options: { offset?: number; limit?: number; append?: boolean } = {}) => {
+      const { offset = 0, limit = PAGE_SIZE, append = false } = options;
+      const reqId = ++requestIdRef.current;
+      try {
+        if (append) {
+          setLoadingMore(true);
+        } else {
+          setLoading(true);
+        }
+        const res = await repository.getBoxesPaginated({
+          date: selectedDate,
+          query: debouncedSearch || undefined,
+          limit,
+          offset,
+        });
+        if (reqId !== requestIdRef.current) return;
+        setBoxes((prev) => (append ? [...prev, ...res.items] : res.items));
+        setTotalCount(res.total);
+        setHasMore(res.hasMore);
+      } catch (err) {
+        console.error('Failed to load boxes:', err);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [repository, selectedDate, debouncedSearch]
+  );
+
+  const loadBoxes = useCallback(async () => {
+    const currentCount = Math.max(PAGE_SIZE, loadedCountRef.current);
+    await fetchBoxes({ offset: 0, limit: currentCount, append: false });
+  }, [fetchBoxes]);
 
   useEffect(() => {
-    loadBoxes();
-  }, [loadBoxes]);
+    fetchBoxes({ offset: 0, limit: PAGE_SIZE, append: false });
+  }, [fetchBoxes]);
+
+  const handleLoadMore = () => {
+    if (loadingMore || !hasMore) return;
+    fetchBoxes({ offset: boxes.length, limit: PAGE_SIZE, append: true });
+  };
 
   // Load detailed box when selected
   const loadBoxDetails = useCallback(async (boxId: string) => {
@@ -330,42 +381,6 @@ export const RepackingScreen: React.FC = () => {
     return Array.from(map.values());
   }, [activeBox?.items]);
 
-  // Filter boxes list with date and similarity / deep item search
-  const filteredBoxes = useMemo(() => {
-    return boxes.filter((b) => {
-      // Search query filter (searches across ALL dates when query present)
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchesCode = b.box_code.toLowerCase().includes(q);
-        const matchesCourier =
-          b.courier?.truck_no?.toLowerCase().includes(q) ||
-          b.courier?.courier_code?.toLowerCase().includes(q);
-
-        const matchesItem = (b.items || []).some((it) => {
-          const pCode = it.parcel?.parcel_code?.toLowerCase() || '';
-          const cName = it.parcel?.customer?.name?.toLowerCase() || '';
-          const cCode = it.parcel?.customer?.code?.toLowerCase() || '';
-          const itName = it.item?.item_name?.toLowerCase() || '';
-          const rName = it.item?.name_on_parcel?.toLowerCase() || '';
-          return (
-            pCode.includes(q) ||
-            cName.includes(q) ||
-            cCode.includes(q) ||
-            itName.includes(q) ||
-            rName.includes(q)
-          );
-        });
-
-        if (!matchesCode && !matchesCourier && !matchesItem) return false;
-      } else if (selectedDate !== 'all') {
-        const boxDate = formatLocalDate(b.created_at);
-        if (boxDate !== selectedDate) return false;
-      }
-
-      return true;
-    });
-  }, [boxes, selectedDate, searchQuery]);
-
   return (
     <div className="p-3 sm:p-5 lg:p-8 space-y-2.5 sm:space-y-3.5 max-w-7xl mx-auto w-full">
       {/* Header */}
@@ -496,7 +511,7 @@ export const RepackingScreen: React.FC = () => {
           <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
           <span>{strings.common.loading}</span>
         </div>
-      ) : filteredBoxes.length === 0 ? (
+      ) : boxes.length === 0 ? (
         <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 transition-colors">
           <Boxes className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto" />
           <p className="text-xs text-slate-500 dark:text-slate-400 font-medium max-w-sm mx-auto">
@@ -510,8 +525,9 @@ export const RepackingScreen: React.FC = () => {
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
-          {filteredBoxes.map((box) => {
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+            {boxes.map((box) => {
             const boxPhotos: LightboxPhoto[] = [];
             // 1. Repacked Master Box's own photos first
             (box.photos || []).forEach((bp, pi) => {
@@ -623,7 +639,18 @@ export const RepackingScreen: React.FC = () => {
               </div>
             );
           })}
-        </div>
+          </div>
+
+          <LoadMoreBar
+            loadedCount={boxes.length}
+            totalCount={totalCount}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            onLoadMore={handleLoadMore}
+            itemLabel="boxes"
+            pageSize={PAGE_SIZE}
+          />
+        </>
       )}
 
       {/* Manage Box Modal */}

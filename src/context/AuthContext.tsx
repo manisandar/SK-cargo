@@ -20,15 +20,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshUser = useCallback(async () => {
     try {
-      // In development mode, auto-migrate to fresh sample data spanning 4 dates if not yet updated.
-      // In production, ensure seed users exist without resetting user data.
-      const sampleDataVersion = localStorage.getItem('sk_sample_data_version');
-      if (import.meta.env.DEV && sampleDataVersion !== 'v7') {
-        await repository.resetToSampleData();
-        localStorage.setItem('sk_sample_data_version', 'v7');
-      } else {
-        await repository.seedInitialData();
-      }
+      // Production-ready initialization: never auto-inject sample parcels/customers/couriers.
+      await repository.seedInitialData();
       const currentUser = await repository.getCurrentUser();
       setUser(currentUser);
     } catch (err) {
