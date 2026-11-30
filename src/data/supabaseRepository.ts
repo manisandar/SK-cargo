@@ -643,7 +643,11 @@ export class SupabaseRepository implements IRepository {
   // --------------------------------------------------------------------------
   private async hydrateParcels(
     rawParcels: Parcel[],
-    photoMode: PhotoSignMode
+    photoMode: PhotoSignMode,
+    known?: {
+      boxes?: Map<string, Box>;
+      couriers?: Map<string, Courier>;
+    }
   ): Promise<ParcelWithDetails[]> {
     if (rawParcels.length === 0) return [];
 
@@ -676,34 +680,7 @@ export class SupabaseRepository implements IRepository {
     if (biErr) throw new Error(biErr.message);
     if (liErr) throw new Error(liErr.message);
 
-    const subNameIds = Array.from(
-      new Set((itemsData || []).map((it) => it.sub_name_id).filter(Boolean) as string[])
-    );
-    const boxIds = Array.from(new Set((boxItemsData || []).map((bi) => bi.box_id as string)));
-    const looseCourierIds = Array.from(
-      new Set((looseItemsData || []).map((li) => li.courier_id as string))
-    );
-
-    const [{ data: subNamesData }, { data: boxesData }] = await Promise.all([
-      subNameIds.length > 0
-        ? this.sb.from('customer_sub_names').select(COLS.SUB_NAME).in('id', subNameIds)
-        : Promise.resolve({ data: [] }),
-      boxIds.length > 0
-        ? this.sb.from('boxes').select(COLS.BOX).in('id', boxIds)
-        : Promise.resolve({ data: [] }),
-    ]);
-
-    const boxCourierIds = ((boxesData || []) as Box[])
-      .map((b) => b.courier_id)
-      .filter(Boolean) as string[];
-    const allCourierIds = Array.from(new Set([...looseCourierIds, ...boxCourierIds]));
-
-    const { data: couriersData } =
-      allCourierIds.length > 0
-        ? await this.sb.from('couriers').select(COLS.COURIER).in('id', allCourierIds)
-        : { data: [] };
-
-    // Collect ONLY the storage paths needed for this mode and batch-sign in ONE request
+    // Kick off batch photo URL signing immediately in parallel with secondary lookups!
     const rawPhotos = (photosData || []) as RawPhotoRow[];
     const pathsToSign: string[] = [];
     if (photoMode === 'thumbnail') {
@@ -716,14 +693,59 @@ export class SupabaseRepository implements IRepository {
         if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
       }
     }
-    const signedMap = photoMode === 'none' ? new Map<string, string>() : await this.signPathsBatch(pathsToSign);
+    const signedMapPromise =
+      photoMode === 'none' || pathsToSign.length === 0
+        ? Promise.resolve(new Map<string, string>())
+        : this.signPathsBatch(pathsToSign);
+
+    const subNameIds = Array.from(
+      new Set((itemsData || []).map((it) => it.sub_name_id).filter(Boolean) as string[])
+    );
+    const boxIds = Array.from(new Set((boxItemsData || []).map((bi) => bi.box_id as string)));
+    const missingBoxIds = known?.boxes ? boxIds.filter((id) => !known.boxes!.has(id)) : boxIds;
+    const looseCourierIds = Array.from(
+      new Set((looseItemsData || []).map((li) => li.courier_id as string))
+    );
+
+    const [{ data: subNamesData }, { data: fetchedBoxesData }] = await Promise.all([
+      subNameIds.length > 0
+        ? this.sb.from('customer_sub_names').select(COLS.SUB_NAME).in('id', subNameIds)
+        : Promise.resolve({ data: [] }),
+      missingBoxIds.length > 0
+        ? this.sb.from('boxes').select(COLS.BOX).in('id', missingBoxIds)
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const boxMap = new Map<string, Box>(known?.boxes ? Array.from(known.boxes.entries()) : []);
+    for (const b of (fetchedBoxesData || []) as Box[]) {
+      boxMap.set(b.id, b);
+    }
+
+    const boxCourierIds: string[] = [];
+    for (const bid of boxIds) {
+      const b = boxMap.get(bid);
+      if (b?.courier_id) boxCourierIds.push(b.courier_id);
+    }
+    const allCourierIds = Array.from(new Set([...looseCourierIds, ...boxCourierIds]));
+    const missingCourierIds = known?.couriers
+      ? allCourierIds.filter((id) => !known.couriers!.has(id))
+      : allCourierIds;
+
+    const [{ data: fetchedCouriersData }, signedMap] = await Promise.all([
+      missingCourierIds.length > 0
+        ? this.sb.from('couriers').select(COLS.COURIER).in('id', missingCourierIds)
+        : Promise.resolve({ data: [] }),
+      signedMapPromise,
+    ]);
 
     const customerMap = new Map<string, Customer>(((customersData || []) as Customer[]).map((c) => [c.id, c]));
     const subNameMap = new Map<string, CustomerSubName>(
       ((subNamesData || []) as CustomerSubName[]).map((s) => [s.id, s])
     );
-    const boxMap = new Map<string, Box>(((boxesData || []) as Box[]).map((b) => [b.id, b]));
-    const courierMap = new Map<string, Courier>(((couriersData || []) as Courier[]).map((c) => [c.id, c]));
+    const courierMap = new Map<string, Courier>(known?.couriers ? Array.from(known.couriers.entries()) : []);
+    for (const c of (fetchedCouriersData || []) as Courier[]) {
+      courierMap.set(c.id, c);
+    }
 
     const itemsByParcel = new Map<string, ParcelItem[]>();
     for (const row of (itemsData || []) as ParcelItem[]) {
@@ -931,6 +953,79 @@ export class SupabaseRepository implements IRepository {
     });
   }
 
+  /**
+   * Lightweight photo-only enrichment for an already-hydrated page of parcels.
+   * Avoids re-fetching customers, parcel_items, box_items, boxes, and couriers.
+   */
+  private async attachParcelPhotos(
+    parcels: ParcelWithDetails[],
+    photoMode: 'thumbnail' | 'full'
+  ): Promise<ParcelWithDetails[]> {
+    if (parcels.length === 0) return [];
+    const parcelIds = parcels.map((p) => p.id);
+    const { data: photosData, error: phErr } = await this.sb
+      .from('parcel_photos')
+      .select(COLS.PARCEL_PHOTO)
+      .in('parcel_id', parcelIds);
+
+    if (phErr) throw new Error(phErr.message);
+    const rawPhotos = (photosData || []) as RawPhotoRow[];
+    if (rawPhotos.length === 0) return parcels;
+
+    const pathsToSign: string[] = [];
+    if (photoMode === 'thumbnail') {
+      for (const ph of rawPhotos) {
+        pathsToSign.push(ph.thumbnail_path || ph.storage_path);
+      }
+    } else {
+      for (const ph of rawPhotos) {
+        pathsToSign.push(ph.storage_path);
+        if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
+      }
+    }
+    const signedMap = await this.signPathsBatch(pathsToSign);
+
+    const photosByParcel = new Map<string, RawPhotoRow[]>();
+    for (const ph of rawPhotos) {
+      if (!ph.parcel_id) continue;
+      const arr = photosByParcel.get(ph.parcel_id) || [];
+      arr.push(ph);
+      photosByParcel.set(ph.parcel_id, arr);
+    }
+
+    return parcels.map((p) => {
+      const pPhotos = photosByParcel.get(p.id) || [];
+      if (pPhotos.length === 0) return p;
+      const enrichedItems = p.items.map((it) => {
+        const itemPhotos = pPhotos.filter((ph) => ph.parcel_item_id === it.id);
+        const photoObjects: ParcelItemPhoto[] = itemPhotos.map((ph) => {
+          const thumbKey = ph.thumbnail_path || ph.storage_path;
+          const thumbUrl = signedMap.get(thumbKey) || '';
+          const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
+          return {
+            id: ph.id,
+            url: fullUrl,
+            thumbnail_url: thumbUrl,
+            storage_path: ph.storage_path,
+            thumbnail_path: ph.thumbnail_path || undefined,
+          };
+        });
+        return {
+          ...it,
+          photos_count: itemPhotos.length,
+          photo_urls: photoObjects.map((po) => po.url),
+          thumbnail_urls: photoObjects.map((po) => po.thumbnail_url || po.url),
+          photos: photoObjects,
+        };
+      });
+      return {
+        ...p,
+        items: enrichedItems,
+        photos_count: pPhotos.length,
+      };
+    });
+  }
+
   // --------------------------------------------------------------------------
   // Parcels
   // --------------------------------------------------------------------------
@@ -977,10 +1072,14 @@ export class SupabaseRepository implements IRepository {
     if (error) throw new Error(error.message);
 
     const rawParcels = (rawRows || []) as Parcel[];
-    const rawMap = new Map<string, Parcel>(rawParcels.map((p) => [p.id, p]));
 
-    // Hydrate metadata/breakdowns WITHOUT signing any photo URLs first
-    let candidates = await this.hydrateParcels(rawParcels, 'none');
+    // Fast path: when all candidate rows already fit on one page (common daily view),
+    // hydrate metadata + thumbnail URLs in a SINGLE pass (zero second hydration!).
+    const singlePassWithThumbnails = rawParcels.length <= limit && offset === 0;
+    let candidates = await this.hydrateParcels(
+      rawParcels,
+      singlePassWithThumbnails ? 'thumbnail' : 'none'
+    );
 
     if (q) {
       candidates = candidates.filter((p) => {
@@ -1072,11 +1171,13 @@ export class SupabaseRepository implements IRepository {
       matched.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0).toFixed(2)
     );
 
-    const pageIds = matched.slice(offset, offset + limit).map((p) => p.id);
-    const pageRaw = pageIds.map((id) => rawMap.get(id)!).filter(Boolean);
+    const pageSlice = matched.slice(offset, offset + limit);
 
-    // Sign ONLY thumbnails for the <= 15 parcels on this page in ONE batch call
-    const items = await this.hydrateParcels(pageRaw, 'thumbnail');
+    // If not already hydrated with thumbnails in single pass, attach ONLY thumbnail photos
+    // to these <= 15 already-hydrated parcels (no redundant DB re-hydration!)
+    const items = singlePassWithThumbnails
+      ? pageSlice
+      : await this.attachParcelPhotos(pageSlice, 'thumbnail');
 
     const result: PaginatedParcelsResult = {
       items,
@@ -1594,19 +1695,26 @@ export class SupabaseRepository implements IRepository {
   // --------------------------------------------------------------------------
   // Boxes (Repacking)
   // --------------------------------------------------------------------------
-  private async hydrateBoxes(rawBoxes: Box[], photoMode: PhotoSignMode): Promise<BoxWithDetails[]> {
+  private async hydrateBoxes(
+    rawBoxes: Box[],
+    photoMode: PhotoSignMode,
+    knownCouriers?: Map<string, Courier>
+  ): Promise<BoxWithDetails[]> {
     if (rawBoxes.length === 0) return [];
 
     const boxIds = rawBoxes.map((b) => b.id);
     const courierIds = Array.from(new Set(rawBoxes.map((b) => b.courier_id).filter(Boolean) as string[]));
+    const missingCourierIds = knownCouriers
+      ? courierIds.filter((id) => !knownCouriers.has(id))
+      : courierIds;
 
     const [
-      { data: couriersData },
+      { data: fetchedCouriersData },
       { data: boxItemsData, error: biErr },
       { data: boxPhotosData, error: bpErr },
     ] = await Promise.all([
-      courierIds.length > 0
-        ? this.sb.from('couriers').select(COLS.COURIER).in('id', courierIds)
+      missingCourierIds.length > 0
+        ? this.sb.from('couriers').select(COLS.COURIER).in('id', missingCourierIds)
         : Promise.resolve({ data: [] }),
       this.sb.from('box_items').select(COLS.BOX_ITEM).in('box_id', boxIds),
       photoMode === 'none'
@@ -1617,15 +1725,11 @@ export class SupabaseRepository implements IRepository {
     if (biErr) throw new Error(biErr.message);
     if (bpErr) throw new Error(bpErr.message);
 
-    const parcelIds = Array.from(new Set((boxItemsData || []).map((bi) => bi.parcel_id as string)));
-    const { data: rawParcels } =
-      parcelIds.length > 0
-        ? await this.sb.from('parcels').select(COLS.PARCEL).in('id', parcelIds)
-        : { data: [] };
-
-    const hydratedParcels = await this.hydrateParcels((rawParcels || []) as Parcel[], photoMode);
-    const parcelMap = new Map<string, ParcelWithDetails>(hydratedParcels.map((p) => [p.id, p]));
-    const courierMap = new Map<string, Courier>(((couriersData || []) as Courier[]).map((c) => [c.id, c]));
+    const boxMap = new Map<string, Box>(rawBoxes.map((b) => [b.id, b]));
+    const courierMap = new Map<string, Courier>(knownCouriers ? Array.from(knownCouriers.entries()) : []);
+    for (const c of (fetchedCouriersData || []) as Courier[]) {
+      courierMap.set(c.id, c);
+    }
 
     const rawBoxPhotos = (boxPhotosData || []) as RawPhotoRow[];
     const pathsToSign: string[] = [];
@@ -1637,7 +1741,30 @@ export class SupabaseRepository implements IRepository {
         if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
       }
     }
-    const signedMap = photoMode === 'none' ? new Map<string, string>() : await this.signPathsBatch(pathsToSign);
+
+    const parcelIds = Array.from(new Set((boxItemsData || []).map((bi) => bi.parcel_id as string)));
+
+    // Run box photo URL signing IN PARALLEL with fetching & hydrating contained parcels
+    // (passing known boxes & couriers so hydrateParcels makes ZERO duplicate box/courier queries!)
+    const [hydratedParcels, signedMap] = await Promise.all([
+      parcelIds.length > 0
+        ? this.sb
+            .from('parcels')
+            .select(COLS.PARCEL)
+            .in('id', parcelIds)
+            .then(({ data: rawParcels }) =>
+              this.hydrateParcels((rawParcels || []) as Parcel[], photoMode, {
+                boxes: boxMap,
+                couriers: courierMap,
+              })
+            )
+        : Promise.resolve([] as ParcelWithDetails[]),
+      photoMode === 'none' || pathsToSign.length === 0
+        ? Promise.resolve(new Map<string, string>())
+        : this.signPathsBatch(pathsToSign),
+    ]);
+
+    const parcelMap = new Map<string, ParcelWithDetails>(hydratedParcels.map((p) => [p.id, p]));
 
     return rawBoxes.map((b) => {
       const courier = b.courier_id ? courierMap.get(b.courier_id) || null : null;
@@ -2001,6 +2128,8 @@ export class SupabaseRepository implements IRepository {
     if (rawCouriers.length === 0) return [];
 
     const courierIds = rawCouriers.map((c) => c.id);
+    const courierMap = new Map<string, Courier>(rawCouriers.map((c) => [c.id, c]));
+
     const [
       { data: boxesData },
       { data: looseData },
@@ -2013,16 +2142,9 @@ export class SupabaseRepository implements IRepository {
         : this.sb.from('courier_photos').select(COLS.COURIER_PHOTO).in('courier_id', courierIds),
     ]);
 
-    const hydratedBoxes = await this.hydrateBoxes((boxesData || []) as Box[], photoMode);
-
+    const rawBoxes = (boxesData || []) as Box[];
+    const boxMap = new Map<string, Box>(rawBoxes.map((b) => [b.id, b]));
     const looseParcelIds = Array.from(new Set((looseData || []).map((li) => li.parcel_id as string)));
-    const { data: rawLooseParcels } =
-      looseParcelIds.length > 0
-        ? await this.sb.from('parcels').select(COLS.PARCEL).in('id', looseParcelIds)
-        : { data: [] };
-
-    const hydratedLooseParcels = await this.hydrateParcels((rawLooseParcels || []) as Parcel[], photoMode);
-    const parcelMap = new Map<string, ParcelWithDetails>(hydratedLooseParcels.map((p) => [p.id, p]));
 
     const rawPhotos = (photosData || []) as RawPhotoRow[];
     const pathsToSign: string[] = [];
@@ -2034,7 +2156,29 @@ export class SupabaseRepository implements IRepository {
         if (ph.thumbnail_path) pathsToSign.push(ph.thumbnail_path);
       }
     }
-    const signedMap = photoMode === 'none' ? new Map<string, string>() : await this.signPathsBatch(pathsToSign);
+
+    // Run box hydration, loose parcel hydration, and courier photo signing ALL IN PARALLEL,
+    // passing known couriers & boxes so ZERO duplicate couriers/boxes queries are ever fired!
+    const [hydratedBoxes, hydratedLooseParcels, signedMap] = await Promise.all([
+      this.hydrateBoxes(rawBoxes, photoMode, courierMap),
+      looseParcelIds.length > 0
+        ? this.sb
+            .from('parcels')
+            .select(COLS.PARCEL)
+            .in('id', looseParcelIds)
+            .then(({ data: rawLooseParcels }) =>
+              this.hydrateParcels((rawLooseParcels || []) as Parcel[], photoMode, {
+                boxes: boxMap,
+                couriers: courierMap,
+              })
+            )
+        : Promise.resolve([] as ParcelWithDetails[]),
+      photoMode === 'none' || pathsToSign.length === 0
+        ? Promise.resolve(new Map<string, string>())
+        : this.signPathsBatch(pathsToSign),
+    ]);
+
+    const parcelMap = new Map<string, ParcelWithDetails>(hydratedLooseParcels.map((p) => [p.id, p]));
 
     return rawCouriers.map((c) => {
       const cBoxes = hydratedBoxes.filter((b) => b.courier_id === c.id);
@@ -2837,9 +2981,19 @@ export class SupabaseRepository implements IRepository {
         this.sb.from('customers').select('id, name, code'),
       ]);
 
-    const parcels = await this.hydrateParcels((rawParcels || []) as Parcel[], 'none');
     const boxes = (rawBoxes || []) as Box[];
-    const allCouriers = await this.hydrateCouriers((rawCouriers || []) as Courier[], 'none');
+    const couriersList = (rawCouriers || []) as Courier[];
+    const boxMap = new Map<string, Box>(boxes.map((b) => [b.id, b]));
+    const courierMap = new Map<string, Courier>(couriersList.map((c) => [c.id, c]));
+    const rawActiveCouriers = couriersList.filter((c) => c.status === 'draft' || c.status === 'in_transit');
+
+    const [parcels, activeCouriers] = await Promise.all([
+      this.hydrateParcels((rawParcels || []) as Parcel[], 'none', {
+        boxes: boxMap,
+        couriers: courierMap,
+      }),
+      this.hydrateCouriers(rawActiveCouriers, 'none'),
+    ]);
     const customerMap = new Map<string, { id: string; name: string; code: string }>(
       ((rawCustomers || []) as Array<{ id: string; name: string; code: string }>).map((c) => [c.id, c])
     );
@@ -2990,7 +3144,6 @@ export class SupabaseRepository implements IRepository {
       .sort((a, b) => b.totalWeightKg - a.totalWeightKg)
       .slice(0, 5);
 
-    const activeCouriers = allCouriers.filter((c) => c.status === 'draft' || c.status === 'in_transit');
     const inTransitBoxesCount = boxes.filter((b) => b.status === 'in_transit').length;
 
     const kpi: AdminKPIData = {

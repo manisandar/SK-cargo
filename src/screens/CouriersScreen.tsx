@@ -127,7 +127,6 @@ export const CouriersScreen: React.FC = () => {
       }
       await repository.addCourierPhotos(activeCourier.id, blobs);
       await loadCourierDetails(activeCourier.id);
-      void loadCouriers();
     } catch (err: unknown) {
       console.error('Failed to upload truck photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
@@ -143,7 +142,6 @@ export const CouriersScreen: React.FC = () => {
     try {
       await repository.deleteCourierPhoto(photoId);
       await loadCourierDetails(activeCourier.id);
-      void loadCouriers();
     } catch (err: unknown) {
       console.error('Failed to delete photo:', err);
       alert('Failed to delete photo.');
@@ -209,7 +207,7 @@ export const CouriersScreen: React.FC = () => {
     fetchCouriers({ offset: couriers.length, limit: PAGE_SIZE, append: true });
   };
 
-  // Load detailed courier when selected
+  // Load detailed courier when selected (and sync matching card in list in-place)
   const loadCourierDetails = useCallback(async (courierId: string) => {
     const reqId = ++courierDetailReqIdRef.current;
     setLoadingCourierDetails(true);
@@ -217,6 +215,9 @@ export const CouriersScreen: React.FC = () => {
       const c = await repository.getCourierById(courierId);
       if (reqId === courierDetailReqIdRef.current) {
         setActiveCourier(c);
+        if (c) {
+          setCouriers((prev) => prev.map((row) => (row.id === c.id ? c : row)));
+        }
       }
     } catch (err) {
       console.error('Failed to load courier details:', err);
@@ -304,7 +305,6 @@ export const CouriersScreen: React.FC = () => {
       setIsEditingTruckNo(false);
       setActionSuccess(`Updated truck number to "${trimmed}"`);
       setTimeout(() => setActionSuccess(null), 3000);
-      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update truck number';
       alert(msg);
@@ -365,7 +365,6 @@ export const CouriersScreen: React.FC = () => {
       await repository.addBoxToCourier(activeCourier.id, boxId, userId);
       await loadCourierDetails(activeCourier.id);
       setModalView('details');
-      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load box';
       alert(msg);
@@ -382,7 +381,6 @@ export const CouriersScreen: React.FC = () => {
       const userId = user?.id || crypto.randomUUID();
       await repository.removeBoxFromCourier(activeCourier.id, boxId, userId);
       await loadCourierDetails(activeCourier.id);
-      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove box';
       alert(msg);
@@ -433,7 +431,6 @@ export const CouriersScreen: React.FC = () => {
       await repository.addLooseParcelItemPiecesToCourier(activeCourier.id, parcel.id, item.id, qtyToLoad, userId);
       await loadCourierDetails(activeCourier.id);
       setModalView('details');
-      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load parcel';
       alert(msg);
@@ -450,7 +447,6 @@ export const CouriersScreen: React.FC = () => {
       const userId = user?.id || crypto.randomUUID();
       await repository.removeLooseParcelItemPiecesFromCourier(activeCourier.id, itemId, userId);
       await loadCourierDetails(activeCourier.id);
-      void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove parcel';
       alert(msg);

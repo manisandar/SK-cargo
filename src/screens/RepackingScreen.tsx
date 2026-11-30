@@ -143,7 +143,6 @@ export const RepackingScreen: React.FC = () => {
       }
       await repository.addBoxPhotos(activeBox.id, blobs);
       await loadBoxDetails(activeBox.id);
-      void loadBoxes();
     } catch (err: unknown) {
       console.error('Failed to upload box photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
@@ -163,7 +162,6 @@ export const RepackingScreen: React.FC = () => {
     try {
       await repository.deleteBoxPhoto(photoId);
       await loadBoxDetails(activeBox.id);
-      void loadBoxes();
     } catch (err: unknown) {
       console.error('Failed to delete photo:', err);
       alert('Failed to delete photo.');
@@ -227,7 +225,7 @@ export const RepackingScreen: React.FC = () => {
     fetchBoxes({ offset: boxes.length, limit: PAGE_SIZE, append: true });
   };
 
-  // Load detailed box when selected
+  // Load detailed box when selected (and sync matching card in list in-place)
   const loadBoxDetails = useCallback(async (boxId: string) => {
     const reqId = ++boxDetailReqIdRef.current;
     setLoadingBoxDetails(true);
@@ -235,6 +233,9 @@ export const RepackingScreen: React.FC = () => {
       const box = await repository.getBoxById(boxId);
       if (reqId === boxDetailReqIdRef.current) {
         setActiveBox(box);
+        if (box) {
+          setBoxes((prev) => prev.map((b) => (b.id === box.id ? box : b)));
+        }
       }
     } catch (err) {
       console.error('Failed to load box details:', err);
@@ -346,10 +347,9 @@ export const RepackingScreen: React.FC = () => {
       const userId = user?.id || crypto.randomUUID();
       await repository.addParcelItemPiecesToBox(activeBox.id, parcel.id, item.id, qtyToTake, userId);
 
-      // Refresh box details and switch back to details view (refresh list in background)
+      // Refresh box details (which also updates the card in list in-place)
       await loadBoxDetails(activeBox.id);
       setModalView('details');
-      void loadBoxes();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to pack parcel';
       alert(msg);
@@ -370,7 +370,6 @@ export const RepackingScreen: React.FC = () => {
       const userId = user?.id || crypto.randomUUID();
       await repository.removeParcelItemPiecesFromBox(activeBox.id, boxItemId, userId);
       await loadBoxDetails(activeBox.id);
-      void loadBoxes();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove from box';
       alert(msg);
