@@ -171,7 +171,7 @@ export const Layout: React.FC = () => {
       {/* ----------------------------------------------------------------- */}
       {/* MOBILE TOP APP BAR & DRAWER (< lg screens)                         */}
       {/* ----------------------------------------------------------------- */}
-      <header className="lg:hidden shrink-0 bg-[#1E75BB] dark:bg-slate-900 text-white px-3.5 py-2.5 z-40 shadow-sm border-b border-blue-400/20 dark:border-slate-800 w-full flex items-center justify-between">
+      <header className="lg:hidden shrink-0 bg-[#1E75BB] dark:bg-slate-900 text-white px-3.5 header-safe-top z-40 shadow-sm border-b border-blue-400/20 dark:border-slate-800 w-full flex items-center justify-between">
         <div className="flex items-center gap-2">
           {/* Hamburger Menu Toggle (Admin only on mobile) */}
           {isAdmin && (
@@ -251,7 +251,7 @@ export const Layout: React.FC = () => {
           {/* Drawer Content */}
           <div className="relative w-72 max-w-[80vw] bg-white dark:bg-slate-900 h-full shadow-2xl flex flex-col z-50 text-slate-800 dark:text-slate-100 animate-in slide-in-from-left duration-200">
             {/* Drawer Header */}
-            <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-800/40">
+            <div className="px-4 pb-4 drawer-safe-top border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-800/40">
               <div className="flex items-center gap-2.5">
                 <div className="h-9 w-9 rounded-lg bg-white p-0.5 shadow-sm border border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden shrink-0">
                   <img
@@ -307,7 +307,7 @@ export const Layout: React.FC = () => {
             </div>
 
             {/* Drawer Footer */}
-            <div className="p-3 border-t border-slate-100 dark:border-slate-800 space-y-2 bg-slate-50/50 dark:bg-slate-800/40">
+            <div className="p-3 nav-safe-bottom border-t border-slate-100 dark:border-slate-800 space-y-2 bg-slate-50/50 dark:bg-slate-800/40">
               <div className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center justify-between">
                 <span className="flex items-center gap-1">
                   <span>{user?.name}</span>
@@ -340,7 +340,7 @@ export const Layout: React.FC = () => {
         {/* ----------------------------------------------------------------- */}
         {/* MOBILE BOTTOM NAVIGATION BAR (< lg screens only)                  */}
         {/* ----------------------------------------------------------------- */}
-        <nav className="lg:hidden shrink-0 h-[58px] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shadow-xl z-40 flex items-center justify-center px-2 no-print transition-colors duration-200">
+        <nav className="lg:hidden shrink-0 min-h-[58px] pt-1 nav-safe-bottom bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shadow-xl z-40 flex items-center justify-center px-2 no-print transition-colors duration-200">
           <div className="w-full max-w-md mx-auto flex items-center justify-around">
             {isAdmin ? (
               <>

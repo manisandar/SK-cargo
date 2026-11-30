@@ -46,7 +46,7 @@ export const LoginScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#FAF9F6] dark:bg-slate-950 flex flex-col items-center justify-center p-4 transition-colors">
+    <div className="min-h-screen bg-[#FAF9F6] dark:bg-slate-950 flex flex-col items-center justify-center p-4 safe-top safe-bottom transition-colors">
       {/* Mobile container constraint 390px */}
       <div className="w-full max-w-[390px] bg-white dark:bg-slate-900 rounded-2xl shadow-xl overflow-hidden border border-slate-200 dark:border-slate-800">
         {/* Navy Header with Official Logo */}

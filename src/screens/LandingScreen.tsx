@@ -250,7 +250,7 @@ export const LandingScreen: React.FC = () => {
   return (
     <div className={`landing-root ${lang === 'my' ? 'font-myanmar-serif' : ''}`} data-lang={lang}>
       {/* 1. STICKY TOP NAVIGATION */}
-      <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-[#D8E6F3]">
+      <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-[#D8E6F3] safe-top">
         <div className="max-w-[1140px] mx-auto px-4 sm:px-5 h-[68px] flex items-center justify-between gap-2">
           {/* Logo & Brand Identity */}
           <a href="#top" className="flex items-center gap-2.5 sm:gap-3 group min-w-0">

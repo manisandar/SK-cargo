@@ -26,6 +26,28 @@ button, input, select, textarea, a {
   touch-action: manipulation;
 }
 
+/* iOS Add-to-Home-Screen (Standalone PWA) Safe Area Support */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.header-safe-top {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 0.625rem);
+  padding-bottom: 0.625rem;
+}
+
+.drawer-safe-top {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 1rem);
+}
+
+.nav-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
 /* Print styles for QR labels */
 @media print {
   body {
