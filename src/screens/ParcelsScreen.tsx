@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { logDevError } from '../utils/logger';
 import {
   PackageSearch,
   Plus,
@@ -132,7 +133,7 @@ export const ParcelsScreen: React.FC = () => {
         setHasMore(res.hasMore);
         setTabCounts(res.counts);
       } catch (err) {
-        console.error('Failed to load parcels:', err);
+        logDevError('Failed to load parcels:', err);
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);

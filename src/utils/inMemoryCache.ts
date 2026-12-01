@@ -33,12 +33,17 @@ export type CacheResourcePrefix = 'parcels' | 'boxes' | 'couriers' | 'customers'
 
 class InMemorySignedUrlCache {
   private cache = new Map<string, SignedUrlEntry>();
+  private generation = 0;
 
   /**
    * Default validity is 50 minutes (3000 seconds) for a 60-minute (3600 seconds) Supabase signed URL.
    * This provides a 10-minute safe buffer before the token expires.
    */
   private defaultTtlMs = 50 * 60 * 1000;
+
+  getGeneration(): number {
+    return this.generation;
+  }
 
   get(path: string): string | null {
     const entry = this.cache.get(path);
@@ -50,7 +55,8 @@ class InMemorySignedUrlCache {
     return entry.data;
   }
 
-  set(path: string, signedUrl: string, ttlMs: number = this.defaultTtlMs): void {
+  set(path: string, signedUrl: string, ttlMs: number = this.defaultTtlMs, expectedGen?: number): void {
+    if (expectedGen !== undefined && expectedGen !== this.generation) return;
     this.cache.set(path, {
       data: signedUrl,
       expiresAt: Date.now() + ttlMs,
@@ -80,7 +86,12 @@ class InMemorySignedUrlCache {
     return { cached, missing };
   }
 
-  setBatch(entries: Array<{ path: string; signedUrl: string }>, ttlMs: number = this.defaultTtlMs): void {
+  setBatch(
+    entries: Array<{ path: string; signedUrl: string }>,
+    ttlMs: number = this.defaultTtlMs,
+    expectedGen?: number
+  ): void {
+    if (expectedGen !== undefined && expectedGen !== this.generation) return;
     const now = Date.now();
     for (const item of entries) {
       this.cache.set(item.path, {
@@ -91,6 +102,7 @@ class InMemorySignedUrlCache {
   }
 
   clear(): void {
+    this.generation += 1;
     this.cache.clear();
   }
 

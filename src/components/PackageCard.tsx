@@ -2,6 +2,7 @@ import React, { useRef, useEffect } from 'react';
 import { CustomerSubName } from '../types';
 import { strings } from '../strings';
 import { compressPhoto } from '../utils/imageCompression';
+import { logDevError } from '../utils/logger';
 import { Plus, X, Loader2, Edit3, Trash2 } from 'lucide-react';
 
 export interface PackageFormData {
@@ -85,7 +86,7 @@ export const PackageCard: React.FC<PackageCardProps> = ({
         photoUrls: [...data.photoUrls, ...newUrls],
       });
     } catch (err: unknown) {
-      console.error('Photo compression error:', err);
+      logDevError('Photo compression error:', err);
       const msg = err instanceof Error ? err.message : strings.receive.photoCaptureFailed;
       alert(msg);
     } finally {

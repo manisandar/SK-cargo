@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useRepository, AdminKPIData } from '../../data';
 import { strings } from '../../strings';
 import { getTodayIsoDate } from '../../utils/date';
+import { escapeCSV } from '../../utils/csv';
+import { logDevError } from '../../utils/logger';
 import { dataQueryCache, getAdminKpiCacheKey } from '../../utils/inMemoryCache';
 import {
   LayoutDashboard,
@@ -93,7 +95,7 @@ export const AdminDashboardScreen: React.FC = () => {
       const data = await repository.getAdminKPIs(range);
       setKpis(data);
     } catch (err) {
-      console.error('Failed to load KPIs:', err);
+      logDevError('Failed to load KPIs:', err);
     } finally {
       setLoading(false);
       setIsSyncing(false);
@@ -396,12 +398,6 @@ export const AdminDashboardScreen: React.FC = () => {
         'Notes',
       ];
 
-      const escapeCSV = (val: any) => {
-        if (val === null || val === undefined) return '""';
-        const str = String(val).replace(/"/g, '""');
-        return `"${str}"`;
-      };
-
       const csvLines = [
         headers.join(','),
         ...rows.map((r) =>
@@ -437,7 +433,7 @@ export const AdminDashboardScreen: React.FC = () => {
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
     } catch (err) {
-      console.error('Failed to export CSV:', err);
+      logDevError('Failed to export CSV:', err);
       alert('Failed to generate CSV export. Please try again.');
     } finally {
       setIsExporting(false);

@@ -1,4 +1,5 @@
 import React, { useState, useRef, useMemo, useEffect } from 'react';
+import { logDevError } from '../utils/logger';
 import {
   X,
   Edit2,
@@ -156,7 +157,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
         }
       }
     } catch (err) {
-      console.error('Failed to delete photo:', err);
+      logDevError('Failed to delete photo:', err);
       setEditError('Could not delete photo. Please retry.');
     }
   };
@@ -175,7 +176,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       setAlsoDeleteCustomer(isSole);
       setShowDeleteConfirm(true);
     } catch (err) {
-      console.error('Failed to check customer parcels:', err);
+      logDevError('Failed to check customer parcels:', err);
       setShowDeleteConfirm(true);
     }
   };
@@ -241,7 +242,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       onUpdated(updated);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Could not update parcel status.';
-      console.error('Failed to update parcel status:', err);
+      logDevError('Failed to update parcel status:', err);
       setEditError(msg);
     } finally {
       setIsUpdatingStatus(false);
@@ -258,7 +259,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       onUpdated(updated);
       onClose();
     } catch (err) {
-      console.error('Failed to mark parcel as returned:', err);
+      logDevError('Failed to mark parcel as returned:', err);
       setEditError('Could not update status to Returned.');
     } finally {
       setIsUpdatingStatus(false);
@@ -305,7 +306,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       setNewItemPhotos((prev) => [...prev, ...addedBlobs]);
       setNewItemPhotoUrls((prev) => [...prev, ...addedUrls]);
     } catch (err: unknown) {
-      console.error('Failed to compress photo:', err);
+      logDevError('Failed to compress photo:', err);
       const msg = err instanceof Error ? err.message : strings.receive.photoCaptureFailed;
       setEditError(msg);
     } finally {
@@ -442,7 +443,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       setNewPhotos((prev) => [...prev, ...addedBlobs]);
       setNewPhotoUrls((prev) => [...prev, ...addedUrls]);
     } catch (err: unknown) {
-      console.error('Failed to compress photo:', err);
+      logDevError('Failed to compress photo:', err);
       const msg = err instanceof Error ? err.message : strings.receive.photoCaptureFailed;
       setEditError(msg);
     } finally {

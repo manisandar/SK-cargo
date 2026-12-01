@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRepository, EnrichedStatusHistory, StaffUser } from '../../data';
 import { strings } from '../../strings';
+import { logDevError } from '../../utils/logger';
 import {
   FileText,
   Search,
@@ -46,7 +47,7 @@ export const AuditLogsScreen: React.FC = () => {
       setLogs(historyData);
       setStaffUsers(usersData);
     } catch (err) {
-      console.error('Failed to load audit logs:', err);
+      logDevError('Failed to load audit logs:', err);
     } finally {
       setLoading(false);
     }

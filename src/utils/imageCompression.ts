@@ -138,7 +138,9 @@ export async function compressPhoto(
       compressed = await imageCompression(file, options);
     } catch (workerErr) {
       if (options.useWebWorker) {
-        console.warn('Web worker compression failed, retrying on main thread:', workerErr);
+        if (import.meta.env.DEV) {
+          console.warn('Web worker compression failed, retrying on main thread:', workerErr);
+        }
         compressed = await imageCompression(file, { ...options, useWebWorker: false });
       } else {
         throw workerErr;
@@ -148,7 +150,9 @@ export async function compressPhoto(
     // Verify if WebP was requested but browser silently converted to PNG/JPEG or failed
     if (chosenMimeType === 'image/webp' && compressed.type !== 'image/webp') {
       // Browser didn't encode as WebP; retry with explicit JPEG
-      console.warn(`Browser produced ${compressed.type} instead of WebP, normalizing to JPEG`);
+      if (import.meta.env.DEV) {
+        console.warn(`Browser produced ${compressed.type} instead of WebP, normalizing to JPEG`);
+      }
       compressed = await imageCompression(file, {
         ...options,
         fileType: PHOTO_COMPRESSION_CONFIG.fallbackMimeType,
@@ -177,7 +181,9 @@ export async function compressPhoto(
     // Attempt one last recovery pass with JPEG on main thread if WebP was requested
     if (options.fileType !== PHOTO_COMPRESSION_CONFIG.fallbackMimeType) {
       try {
-        console.warn('WebP compression failed; attempting fallback JPEG pass:', err);
+        if (import.meta.env.DEV) {
+          console.warn('WebP compression failed; attempting fallback JPEG pass:', err);
+        }
         const fallbackCompressed = await imageCompression(file, {
           ...options,
           fileType: PHOTO_COMPRESSION_CONFIG.fallbackMimeType,
@@ -191,7 +197,9 @@ export async function compressPhoto(
         }
         return fallbackCompressed;
       } catch (fallbackErr) {
-        console.error('Fallback JPEG compression also failed:', fallbackErr);
+        if (import.meta.env.DEV) {
+          console.error('Fallback JPEG compression also failed:', fallbackErr);
+        }
       }
     }
 

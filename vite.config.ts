@@ -3,11 +3,14 @@ import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
+  build: {
+    sourcemap: false,
+  },
   plugins: [
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'masked-icon.svg'],
+      includeAssets: ['favicon-32x32.png', 'apple-touch-icon.png', 'sk-logo.png', 'sk-logo.jpg'],
       manifest: {
         name: 'SK Cargo',
         short_name: 'SK Cargo',
@@ -36,15 +39,21 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        cleanupOutdatedCaches: true,
+        globPatterns: ['**/*.{js,css,html,ico,svg,woff2}'],
+        globIgnores: ['**/images/truck-hero.png'],
         runtimeCaching: [
           {
-            urlPattern: ({ request }) => request.destination === 'image',
+            // Strictly cache ONLY known same-origin public static assets — NEVER private Supabase photos!
+            urlPattern: ({ url, request }) =>
+              request.destination === 'image' &&
+              url.origin === self.location.origin &&
+              /^\/(images\/|sk-logo|pwa-|favicon|apple-touch-icon)/.test(url.pathname),
             handler: 'CacheFirst',
             options: {
-              cacheName: 'images-cache',
+              cacheName: 'public-static-images-v2',
               expiration: {
-                maxEntries: 50,
+                maxEntries: 25,
                 maxAgeSeconds: 60 * 60 * 24 * 30, // 30 Days
               },
             },
@@ -54,4 +63,3 @@ export default defineConfig({
     }),
   ],
 })
-

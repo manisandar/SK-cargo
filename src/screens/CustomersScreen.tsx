@@ -3,6 +3,7 @@ import { useRepository, CustomerWithStats, PaginatedResult } from '../data';
 import { Customer, ParcelWithDetails } from '../types';
 import { strings } from '../strings';
 import { formatLocalDate } from '../utils/date';
+import { logDevError } from '../utils/logger';
 import { dataQueryCache, getCustomersPageCacheKey } from '../utils/inMemoryCache';
 import { ParcelDetailModal } from '../components/ParcelDetailModal';
 import { CustomerMergeModal } from '../components/CustomerMergeModal';
@@ -138,7 +139,7 @@ export const CustomersScreen: React.FC = () => {
         setTotalCustomers(res.total);
         setHasMoreCustomers(res.hasMore);
       } catch (err) {
-        console.error('Failed to load customers:', err);
+        logDevError('Failed to load customers:', err);
       } finally {
         if (reqId === customerReqIdRef.current) {
           setLoading(false);
@@ -191,7 +192,7 @@ export const CustomersScreen: React.FC = () => {
           });
         }
       } catch (err) {
-        console.error('Failed to load customer history:', err);
+        logDevError('Failed to load customer history:', err);
       } finally {
         if (reqId === logsReqIdRef.current) {
           setLoadingLogs(false);
@@ -250,7 +251,7 @@ export const CustomersScreen: React.FC = () => {
       setMergeData({ customers: allCusts, parcels: allParcels });
       setIsMergeModalOpen(true);
     } catch (err) {
-      console.error('Failed to load merge data:', err);
+      logDevError('Failed to load merge data:', err);
       alert('Failed to load customer merge list.');
     } finally {
       setLoadingMergeData(false);
@@ -334,7 +335,7 @@ export const CustomersScreen: React.FC = () => {
       setSelectedCustomerId(null);
       await refreshData();
     } catch (err) {
-      console.error('Failed to delete customer:', err);
+      logDevError('Failed to delete customer:', err);
       alert('Could not delete customer.');
     }
   };

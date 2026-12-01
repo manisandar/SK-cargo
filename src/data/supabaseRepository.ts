@@ -45,7 +45,11 @@ import {
   ParcelStatusLocation,
   DailyVolumeTrend,
 } from '../types';
-import { getSupabaseClient } from './supabaseClient';
+import {
+  clearSupabaseLocalSession,
+  getSupabaseClient,
+  setSessionPersistence,
+} from './supabaseClient';
 import { formatLocalDate, getTodayIsoDate } from '../utils/date';
 import { generateThumbnail } from '../utils/imageCompression';
 import {
@@ -272,12 +276,20 @@ export class SupabaseRepository implements IRepository {
       return cached;
     }
 
+    const expectedGen = signedUrlCache.getGeneration();
     const { data, error } = await this.sb.storage
       .from(STORAGE_BUCKET)
       .createSignedUrls(missing, SIGNED_URL_EXPIRY_SEC);
 
+    // If session changed / user logged out while signing was in flight, drop results completely!
+    if (signedUrlCache.getGeneration() !== expectedGen) {
+      return new Map();
+    }
+
     if (error) {
-      console.error('Failed to batch sign storage URLs:', error.message);
+      if (import.meta.env.DEV) {
+        console.error('Failed to batch sign storage URLs:', error.message);
+      }
       return cached;
     }
 
@@ -290,7 +302,7 @@ export class SupabaseRepository implements IRepository {
     }
 
     if (newlySigned.length > 0) {
-      signedUrlCache.setBatch(newlySigned);
+      signedUrlCache.setBatch(newlySigned, undefined, expectedGen);
     }
 
     return cached;
@@ -349,7 +361,7 @@ export class SupabaseRepository implements IRepository {
     const clean = Array.from(new Set(paths.filter((p): p is string => Boolean(p && p.trim()))));
     if (clean.length === 0) return;
     const { error } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
-    if (error) {
+    if (error && import.meta.env.DEV) {
       console.error('Failed to remove storage objects:', error.message);
     }
   }
@@ -376,13 +388,14 @@ export class SupabaseRepository implements IRepository {
     return this.enrichUser(data as StaffUser);
   }
 
-  async login(identifier: string, password?: string): Promise<StaffUser> {
+  async login(identifier: string, password?: string, rememberMe: boolean = true): Promise<StaffUser> {
     const cleanEmail = identifier.trim().toLowerCase();
     if (!cleanEmail || !password) {
       throw new Error('Email and password are required.');
     }
 
     clearAllClientCaches();
+    setSessionPersistence(rememberMe !== false);
 
     const { data: authData, error: authError } = await this.sb.auth.signInWithPassword({
       email: cleanEmail,
@@ -400,12 +413,12 @@ export class SupabaseRepository implements IRepository {
       .maybeSingle();
 
     if (profileErr || !profile) {
-      await this.sb.auth.signOut();
+      await this.logout();
       throw new Error('Staff profile not found. Please contact the System Owner.');
     }
 
     if (profile.is_active === false) {
-      await this.sb.auth.signOut();
+      await this.logout();
       throw new Error('This account has been deactivated. Please contact an administrator.');
     }
 
@@ -414,7 +427,14 @@ export class SupabaseRepository implements IRepository {
 
   async logout(): Promise<void> {
     clearAllClientCaches();
-    await this.sb.auth.signOut();
+    try {
+      await this.sb.auth.signOut({ scope: 'local' });
+    } catch {
+      // Even when offline or revocation fails, local session is deterministically wiped below
+    } finally {
+      clearAllClientCaches();
+      clearSupabaseLocalSession();
+    }
   }
 
   async getStaffUsers(): Promise<StaffUser[]> {
@@ -2793,7 +2813,7 @@ export class SupabaseRepository implements IRepository {
       changed_at,
     };
     const { error } = await this.sb.from('status_history').insert(row);
-    if (error) {
+    if (error && import.meta.env.DEV) {
       console.error('Failed to write status_history:', error.message);
     }
     return row;

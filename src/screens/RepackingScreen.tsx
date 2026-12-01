@@ -1,3 +1,4 @@
+import { logDevError } from '../utils/logger';
 import {
   AlertCircle,
   ArrowLeft,
@@ -152,7 +153,7 @@ export const RepackingScreen: React.FC = () => {
       await repository.addBoxPhotos(activeBox.id, blobs);
       await loadBoxDetails(activeBox.id);
     } catch (err: unknown) {
-      console.error('Failed to upload box photo:', err);
+      logDevError('Failed to upload box photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
       alert(msg);
     } finally {
@@ -171,7 +172,7 @@ export const RepackingScreen: React.FC = () => {
       await repository.deleteBoxPhoto(photoId);
       await loadBoxDetails(activeBox.id);
     } catch (err: unknown) {
-      console.error('Failed to delete photo:', err);
+      logDevError('Failed to delete photo:', err);
       alert('Failed to delete photo.');
     }
   };
@@ -231,7 +232,7 @@ export const RepackingScreen: React.FC = () => {
         setTotalCount(res.total);
         setHasMore(res.hasMore);
       } catch (err) {
-        console.error('Failed to load boxes:', err);
+        logDevError('Failed to load boxes:', err);
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);
@@ -275,7 +276,7 @@ export const RepackingScreen: React.FC = () => {
         }
       }
     } catch (err) {
-      console.error('Failed to load box details:', err);
+      logDevError('Failed to load box details:', err);
     } finally {
       if (reqId === boxDetailReqIdRef.current) {
         setLoadingBoxDetails(false);
@@ -324,7 +325,7 @@ export const RepackingScreen: React.FC = () => {
       });
       setPackQtyMap(qMap);
     } catch (err) {
-      console.error('Failed to load stored parcels:', err);
+      logDevError('Failed to load stored parcels:', err);
     } finally {
       setLoadingStoredParcels(false);
     }
@@ -357,7 +358,7 @@ export const RepackingScreen: React.FC = () => {
       }
       void loadBoxes();
     } catch (err) {
-      console.error('Failed to create box:', err);
+      logDevError('Failed to create box:', err);
       alert('Could not create box. Please retry.');
     } finally {
       setIsCreatingBox(false);

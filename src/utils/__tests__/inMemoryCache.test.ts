@@ -6,6 +6,7 @@ import {
   getParcelsPageCacheKey,
   signedUrlCache,
 } from '../inMemoryCache';
+import { escapeCSV } from '../csv';
 
 function assert(cond: boolean, msg: string) {
   if (!cond) {
@@ -91,7 +92,38 @@ async function runTests() {
   assert(dataQueryCache.peek('kpi:all:all') === null, 'Mid-flight pre-logout fetch must NOT pollute cleared cache');
   console.log('✅ Test 5 Passed: Logout clears all caches and blocks mid-flight leakage.');
 
-  console.log('🎉 ALL IN-MEMORY SWR CACHE TESTS PASSED!');
+  // Test 6: signedUrlCache generation isolation across logout/account switch
+  console.log('Test 6: signedUrlCache generation isolation...');
+  const oldGen = signedUrlCache.getGeneration();
+  clearAllClientCaches();
+  signedUrlCache.set('parcels/old-user.webp', 'https://signed.example/stale', undefined, oldGen);
+  signedUrlCache.setBatch([{ path: 'parcels/batch-old.webp', signedUrl: 'https://signed.example/stale2' }], undefined, oldGen);
+  assert(signedUrlCache.get('parcels/old-user.webp') === null, 'Old-generation single set must be dropped');
+  assert(signedUrlCache.get('parcels/batch-old.webp') === null, 'Old-generation batch set must be dropped');
+  const currentGen = signedUrlCache.getGeneration();
+  signedUrlCache.setBatch([{ path: 'parcels/new-user.webp', signedUrl: 'https://signed.example/fresh' }], undefined, currentGen);
+  assert(
+    signedUrlCache.get('parcels/new-user.webp') === 'https://signed.example/fresh',
+    'Current-generation batch set must succeed'
+  );
+  console.log('✅ Test 6 Passed: signedUrlCache drops stale-session writes.');
+
+  // Test 7: CSV formula injection neutralization
+  console.log('Test 7: CSV formula neutralization...');
+  assert(escapeCSV('=CMD|\' /C calc\'!A0') === `"'=CMD|' /C calc'!A0"`, 'Leading = must be neutralized');
+  assert(escapeCSV('+1+1') === `"'` + `+1+1"`, 'Leading + must be neutralized');
+  assert(escapeCSV('-2+3') === `"'` + `-2+3"`, 'Leading - formula must be neutralized');
+  assert(escapeCSV('@SUM(1,1)') === `"'@SUM(1,1)"`, 'Leading @ must be neutralized');
+  assert(escapeCSV('  =HYPERLINK("http://evil")') === `"'  =HYPERLINK(""http://evil"")"`, 'Leading space + = must be neutralized and quotes escaped');
+  assert(escapeCSV('\t=1+1') === `"'\t=1+1"`, 'Leading tab must be neutralized');
+  assert(escapeCSV('\r=1+1') === `"'\r=1+1"`, 'Leading CR must be neutralized');
+  assert(escapeCSV('-') === '"-"', 'Literal empty dash placeholder stays intact');
+  assert(escapeCSV(42.5) === '"42.5"', 'Numbers stay unprefixed');
+  assert(escapeCSV('Kyaw Kyaw (CUST-001)') === '"Kyaw Kyaw (CUST-001)"', 'Normal text stays unchanged');
+  assert(escapeCSV(null) === '""', 'Null renders as empty quotes');
+  console.log('✅ Test 7 Passed: CSV formula injection neutralization verified.');
+
+  console.log('🎉 ALL IN-MEMORY SWR CACHE & SECURITY TESTS PASSED!');
 }
 
 runTests().catch((err) => {

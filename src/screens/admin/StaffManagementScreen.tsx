@@ -1,3 +1,4 @@
+import { logDevError } from '../../utils/logger';
 import {
   Check,
   ChevronDown,
@@ -41,7 +42,7 @@ export const StaffManagementScreen: React.FC = () => {
       const data = await repository.getStaffUsers();
       setStaffList(data);
     } catch (err) {
-      console.error('Failed to load staff list:', err);
+      logDevError('Failed to load staff list:', err);
     } finally {
       setLoading(false);
     }

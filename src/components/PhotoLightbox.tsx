@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { X, ChevronLeft, ChevronRight, Trash2, Loader2 } from 'lucide-react';
 import { strings } from '../strings';
+import { logDevError } from '../utils/logger';
 
 export interface LightboxPhoto {
   id?: string;
@@ -95,7 +96,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
         setCurrentIndex((prev) => Math.min(prev, photos.length - 2));
       }
     } catch (err) {
-      console.error('Failed to delete photo:', err);
+      logDevError('Failed to delete photo:', err);
     } finally {
       setIsDeleting(false);
     }

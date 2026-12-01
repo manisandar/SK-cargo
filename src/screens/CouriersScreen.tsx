@@ -1,3 +1,4 @@
+import { logDevError } from '../utils/logger';
 import {
   ArrowLeft,
   Boxes,
@@ -136,7 +137,7 @@ export const CouriersScreen: React.FC = () => {
       await repository.addCourierPhotos(activeCourier.id, blobs);
       await loadCourierDetails(activeCourier.id);
     } catch (err: unknown) {
-      console.error('Failed to upload truck photo:', err);
+      logDevError('Failed to upload truck photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
       alert(msg);
     } finally {
@@ -151,7 +152,7 @@ export const CouriersScreen: React.FC = () => {
       await repository.deleteCourierPhoto(photoId);
       await loadCourierDetails(activeCourier.id);
     } catch (err: unknown) {
-      console.error('Failed to delete photo:', err);
+      logDevError('Failed to delete photo:', err);
       alert('Failed to delete photo.');
     }
   };
@@ -215,7 +216,7 @@ export const CouriersScreen: React.FC = () => {
         setHasMore(res.hasMore);
         setTabCounts(res.counts);
       } catch (err) {
-        console.error('Failed to load couriers:', err);
+        logDevError('Failed to load couriers:', err);
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);
@@ -259,7 +260,7 @@ export const CouriersScreen: React.FC = () => {
         }
       }
     } catch (err) {
-      console.error('Failed to load courier details:', err);
+      logDevError('Failed to load courier details:', err);
     } finally {
       if (reqId === courierDetailReqIdRef.current) {
         setLoadingCourierDetails(false);
@@ -389,7 +390,7 @@ export const CouriersScreen: React.FC = () => {
       const unassigned = all.filter((b) => !b.courier_id);
       setAvailableBoxes(unassigned);
     } catch (err) {
-      console.error('Failed to load unassigned boxes:', err);
+      logDevError('Failed to load unassigned boxes:', err);
     } finally {
       setLoadingBoxes(false);
     }
@@ -447,7 +448,7 @@ export const CouriersScreen: React.FC = () => {
       });
       setLooseQtyMap(qMap);
     } catch (err) {
-      console.error('Failed to load loose parcels:', err);
+      logDevError('Failed to load loose parcels:', err);
     } finally {
       setLoadingParcels(false);
     }

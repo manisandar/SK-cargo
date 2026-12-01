@@ -3,6 +3,7 @@ import { useRepository, Customer, CustomerSubName } from '../data';
 import { useAuth } from '../context/AuthContext';
 import { strings } from '../strings';
 import { getTodayIsoDate, isFutureDate, formatDisplayDate } from '../utils/date';
+import { logDevError } from '../utils/logger';
 import { PackageCard, PackageFormData } from './PackageCard';
 import { CustomerPickerModal } from './CustomerPickerModal';
 import { SimilarCustomerModal } from './SimilarCustomerModal';
@@ -71,7 +72,7 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
       const list = await repository.getCustomers();
       setCustomers(list);
     } catch (err) {
-      console.error('Failed to load customers:', err);
+      logDevError('Failed to load customers:', err);
     }
   }, [repository]);
 
@@ -358,7 +359,7 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
       onSuccess();
       onClose();
     } catch (err: unknown) {
-      console.error('Save failed:', err);
+      logDevError('Save failed:', err);
       const message = err instanceof Error ? err.message : 'Unknown error';
       setGlobalError(`Save failed: ${message}`);
     } finally {

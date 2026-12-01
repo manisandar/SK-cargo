@@ -1,6 +1,6 @@
 import { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
-import { db } from '../data/db';
+import { logDevError } from '../utils/logger';
 
 interface Props {
   children: ReactNode;
@@ -24,7 +24,7 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('Unhandled Application Error caught by ErrorBoundary:', error, errorInfo);
+    logDevError('Unhandled Application Error caught by ErrorBoundary:', { error, errorInfo });
     this.setState({ errorInfo });
   }
 
@@ -32,15 +32,22 @@ export class ErrorBoundary extends Component<Props, State> {
     window.location.reload();
   };
 
-  private handleResetDatabase = async () => {
-    if (window.confirm('Reset local database to fix corrupted data and reload?')) {
+  private handleClearSessionAndReload = async () => {
+    if (window.confirm('Clear local cached session data and reload the app?')) {
       try {
-        await db.delete();
+        if (import.meta.env.DEV) {
+          const { db } = await import('../data/db');
+          await db.delete();
+        }
+        if (typeof caches !== 'undefined') {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+        }
         localStorage.clear();
         sessionStorage.clear();
         window.location.href = '/';
       } catch (err) {
-        console.error('Failed to reset DB:', err);
+        logDevError('Failed to clear local session:', err);
         window.location.reload();
       }
     }
@@ -48,23 +55,27 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public render() {
     if (this.state.hasError) {
+      const displayMessage = import.meta.env.DEV
+        ? this.state.error?.message || 'Unknown render error'
+        : 'An unexpected error occurred while displaying this screen. Please reload the page.';
+
       return (
         <div className="min-h-screen bg-[#FAF9F6] dark:bg-slate-950 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-red-200 overflow-hidden p-6 space-y-4">
-            <div className="flex items-center gap-3 text-red-600">
-              <div className="p-3 bg-red-100 rounded-xl">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-red-200 dark:border-red-900/50 overflow-hidden p-6 space-y-4">
+            <div className="flex items-center gap-3 text-red-600 dark:text-red-400">
+              <div className="p-3 bg-red-100 dark:bg-red-950/60 rounded-xl">
                 <AlertTriangle className="w-6 h-6" />
               </div>
               <div>
-                <h1 className="text-base font-extrabold text-[#1F3A5F]">Application Error</h1>
-                <p className="text-xs text-slate-500 font-medium">
+                <h1 className="text-base font-extrabold text-[#1F3A5F] dark:text-slate-100">Application Error</h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
                   An error occurred while loading this view.
                 </p>
               </div>
             </div>
 
-            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 font-mono overflow-x-auto max-h-36">
-              {this.state.error?.message || 'Unknown render error'}
+            <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-800 dark:text-red-300 font-mono overflow-x-auto max-h-36">
+              {displayMessage}
             </div>
 
             <div className="flex flex-col gap-2 pt-2">
@@ -79,11 +90,11 @@ export class ErrorBoundary extends Component<Props, State> {
 
               <button
                 type="button"
-                onClick={this.handleResetDatabase}
-                className="w-full py-2 bg-slate-100 hover:bg-red-50 hover:text-red-700 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors min-h-[38px]"
+                onClick={this.handleClearSessionAndReload}
+                className="w-full py-2 bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors min-h-[38px]"
               >
                 <Trash2 className="w-3.5 h-3.5 text-red-500" />
-                <span>Reset Corrupted Local Data & Restart</span>
+                <span>Clear Local Session & Restart</span>
               </button>
             </div>
           </div>
