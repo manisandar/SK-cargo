@@ -458,6 +458,7 @@ export const ParcelsScreen: React.FC = () => {
                           src={previewPhotoUrl}
                           alt="Preview"
                           loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover"
                         />
                         {extraPhotosCount > 0 && (

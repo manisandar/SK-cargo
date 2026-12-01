@@ -150,8 +150,14 @@ export const RepackingScreen: React.FC = () => {
         const compressed = await compressPhoto(files[i]);
         blobs.push(compressed);
       }
-      await repository.addBoxPhotos(activeBox.id, blobs);
-      await loadBoxDetails(activeBox.id);
+      const updated = await repository.addBoxPhotos(activeBox.id, blobs);
+      setActiveBox(updated);
+      setBoxes((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+      dataQueryCache.patchEntries<PaginatedResult<BoxWithDetails>>('boxes', (cached) =>
+        cached && Array.isArray(cached.items)
+          ? { ...cached, items: cached.items.map((b) => (b.id === updated.id ? updated : b)) }
+          : cached
+      );
     } catch (err: unknown) {
       logDevError('Failed to upload box photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
@@ -170,7 +176,17 @@ export const RepackingScreen: React.FC = () => {
     }
     try {
       await repository.deleteBoxPhoto(photoId);
-      await loadBoxDetails(activeBox.id);
+      const updated: BoxWithDetails = {
+        ...activeBox,
+        photos: (activeBox.photos || []).filter((p) => p.id !== photoId),
+      };
+      setActiveBox(updated);
+      setBoxes((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+      dataQueryCache.patchEntries<PaginatedResult<BoxWithDetails>>('boxes', (cached) =>
+        cached && Array.isArray(cached.items)
+          ? { ...cached, items: cached.items.map((b) => (b.id === updated.id ? updated : b)) }
+          : cached
+      );
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
       alert('Failed to delete photo.');
@@ -305,13 +321,13 @@ export const RepackingScreen: React.FC = () => {
     }
   }, [selectedBoxId, loadBoxDetails]);
 
-  // Load available stored parcels to pack
+  // Load available stored parcels to pack (lightweight query: stored parcels only)
   const loadAvailableStoredParcels = useCallback(async () => {
     try {
       setLoadingStoredParcels(true);
-      const all = await repository.getParcels({ status: 'stored' });
+      const res = await repository.getParcelsPaginated({ status: 'stored', limit: 200, offset: 0 });
       // Only parcels that have pieces remaining in warehouse storage
-      const available = all.filter((p) => p.breakdown.stored_qty > 0);
+      const available = res.items.filter((p) => p.breakdown.stored_qty > 0);
       setStoredParcels(available);
 
       // Initialize default quantities to pack per item
@@ -695,35 +711,44 @@ export const RepackingScreen: React.FC = () => {
                       className="flex items-center gap-1.5 pt-0.5 overflow-hidden"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {boxPhotos.slice(0, 3).map((ph, pi) => {
-                        const isBoxPhoto = pi < (box.photos || []).length;
-                        return (
-                          <div
-                            key={pi}
-                            onClick={() => handleOpenLightbox(boxPhotos, pi)}
-                            className={`relative w-11 h-11 rounded-lg border overflow-hidden bg-slate-50 dark:bg-slate-800 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs ${isBoxPhoto ? 'border-[#1E75BB] ring-1 ring-[#1E75BB]/30' : 'border-slate-200 dark:border-slate-700'
-                              }`}
-                            title={isBoxPhoto ? 'Repacked Master Box Photo' : 'Contents Photo'}
-                          >
-                            <img
-                              src={ph.thumbnailUrl || ph.url}
-                              alt={ph.title || `Box photo ${pi + 1}`}
-                              loading="lazy"
-                              className="w-full h-full object-cover"
-                            />
-                            {isBoxPhoto && (
-                              <span className="absolute bottom-0 inset-x-0 bg-[#1E75BB]/90 text-[7px] text-white font-black text-center py-0.5 tracking-tighter uppercase leading-none">
-                                Box
-                              </span>
-                            )}
-                            {pi === 2 && boxPhotos.length > 3 && (
-                              <div className="absolute inset-0 bg-black/60 text-white font-black text-[10px] flex items-center justify-center">
-                                +{boxPhotos.length - 3}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {(() => {
+                        const signedBoxPhotos = boxPhotos.filter((p) => Boolean(p.url));
+                        return signedBoxPhotos.slice(0, 3).map((ph, pi) => {
+                          const isBoxPhoto = pi < (box.photos || []).length;
+                          const isOverflowTile = pi === 2 && boxPhotos.length > 3;
+                          return (
+                            <div
+                              key={pi}
+                              onClick={() =>
+                                isOverflowTile
+                                  ? handleOpenBox(box)
+                                  : handleOpenLightbox(signedBoxPhotos, pi)
+                              }
+                              className={`relative w-11 h-11 rounded-lg border overflow-hidden bg-slate-50 dark:bg-slate-800 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs ${isBoxPhoto ? 'border-[#1E75BB] ring-1 ring-[#1E75BB]/30' : 'border-slate-200 dark:border-slate-700'
+                                }`}
+                              title={isBoxPhoto ? 'Repacked Master Box Photo' : 'Contents Photo'}
+                            >
+                              <img
+                                src={ph.thumbnailUrl || ph.url}
+                                alt={ph.title || `Box photo ${pi + 1}`}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                              {isBoxPhoto && (
+                                <span className="absolute bottom-0 inset-x-0 bg-[#1E75BB]/90 text-[7px] text-white font-black text-center py-0.5 tracking-tighter uppercase leading-none">
+                                  Box
+                                </span>
+                              )}
+                              {isOverflowTile && (
+                                <div className="absolute inset-0 bg-black/60 text-white font-black text-[10px] flex items-center justify-center">
+                                  +{boxPhotos.length - 3}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                   )}
                 </div>

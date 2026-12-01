@@ -1452,6 +1452,9 @@ export class LocalRepository implements IRepository {
     const q = filters?.query?.trim().toLowerCase() || '';
 
     let rawBoxes = await db.boxes.orderBy('created_at').reverse().toArray();
+    if (filters?.unassignedOnly) {
+      rawBoxes = rawBoxes.filter((b) => !b.courier_id && b.status === 'active');
+    }
 
     // Fast path: no search query -> date filter + slice BEFORE enriching items/photos
     if (!q) {

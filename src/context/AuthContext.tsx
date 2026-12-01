@@ -6,6 +6,8 @@ import {
   AUTH_SYNC_STORAGE_KEY,
   broadcastAuthSessionEvent,
   clearSupabaseLocalSession,
+  readCachedStaffProfileForSession,
+  writeCachedStaffProfile,
 } from '../data/supabaseClient';
 
 interface AuthContextType {
@@ -25,11 +27,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshUser = useCallback(async () => {
     try {
+      // Fast parallel startup: if a verified session-scoped staff profile exists for
+      // the active auth session, render immediately so the initial page data fetch
+      // runs in parallel with live staff_users verification.
+      const cachedProfile = await readCachedStaffProfileForSession();
+      if (cachedProfile) {
+        setUser(cachedProfile);
+        setLoading(false);
+      }
+
       // Production-ready initialization: never auto-inject sample parcels/customers/couriers.
       await repository.seedInitialData();
       const currentUser = await repository.getCurrentUser();
+      writeCachedStaffProfile(currentUser);
       setUser(currentUser);
     } catch {
+      writeCachedStaffProfile(null);
       setUser(null);
     } finally {
       setLoading(false);
@@ -54,6 +67,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const handleStorage = (e: StorageEvent) => {
       if (e.key === AUTH_SYNC_STORAGE_KEY && e.newValue) {
         clearAllClientCaches();
+        writeCachedStaffProfile(null);
         if (e.newValue.startsWith('logout:')) {
           clearSupabaseLocalSession();
           setUser(null);
@@ -63,6 +77,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else if (e.key && e.key.startsWith('sb-') && e.newValue === null) {
         // Supabase auth token removed in another tab
         clearAllClientCaches();
+        writeCachedStaffProfile(null);
         setUser(null);
       }
     };
@@ -72,7 +87,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = async (identifier: string, password?: string, rememberMe: boolean = true): Promise<StaffUser> => {
     clearAllClientCaches(); // Purge cache on user login/switch
+    writeCachedStaffProfile(null);
     const loggedUser = await repository.login(identifier, password, rememberMe);
+    writeCachedStaffProfile(loggedUser);
     setUser(loggedUser);
     broadcastAuthSessionEvent('login');
     return loggedUser;
@@ -80,6 +97,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async (): Promise<void> => {
     clearAllClientCaches(); // Purge all in-memory signed URLs and query caches immediately
+    writeCachedStaffProfile(null);
     setUser(null);
     try {
       await repository.logout();
@@ -87,6 +105,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // Deterministic logout: local session is still wiped even when offline or network fails
     } finally {
       clearAllClientCaches();
+      writeCachedStaffProfile(null);
       clearSupabaseLocalSession();
       broadcastAuthSessionEvent('logout');
     }

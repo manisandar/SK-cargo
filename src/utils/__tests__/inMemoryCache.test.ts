@@ -123,6 +123,17 @@ async function runTests() {
   assert(escapeCSV(null) === '""', 'Null renders as empty quotes');
   console.log('✅ Test 7 Passed: CSV formula injection neutralization verified.');
 
+  // Test 8: Bounded cache eviction cap
+  console.log('Test 8: Bounded cache eviction cap...');
+  clearAllClientCaches();
+  for (let i = 0; i < 550; i++) {
+    signedUrlCache.set(`parcels/p-${i}.webp`, `https://signed.example/${i}`);
+  }
+  assert(signedUrlCache.size() <= 500, `Expected signedUrlCache size <= 500, got ${signedUrlCache.size()}`);
+  assert(signedUrlCache.get('parcels/p-0.webp') === null, 'Oldest signed URL should be evicted');
+  assert(signedUrlCache.get('parcels/p-549.webp') === 'https://signed.example/549', 'Newest signed URL should stay cached');
+  console.log('✅ Test 8 Passed: Bounded cache eviction cap verified.');
+
   console.log('🎉 ALL IN-MEMORY SWR CACHE & SECURITY TESTS PASSED!');
 }
 

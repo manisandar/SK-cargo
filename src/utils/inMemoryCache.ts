@@ -34,12 +34,21 @@ export type CacheResourcePrefix = 'parcels' | 'boxes' | 'couriers' | 'customers'
 class InMemorySignedUrlCache {
   private cache = new Map<string, SignedUrlEntry>();
   private generation = 0;
+  private maxEntries = 500;
 
   /**
    * Default validity is 50 minutes (3000 seconds) for a 60-minute (3600 seconds) Supabase signed URL.
    * This provides a 10-minute safe buffer before the token expires.
    */
   private defaultTtlMs = 50 * 60 * 1000;
+
+  private enforceCap(): void {
+    while (this.cache.size > this.maxEntries) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cache.delete(oldestKey);
+    }
+  }
 
   getGeneration(): number {
     return this.generation;
@@ -57,10 +66,12 @@ class InMemorySignedUrlCache {
 
   set(path: string, signedUrl: string, ttlMs: number = this.defaultTtlMs, expectedGen?: number): void {
     if (expectedGen !== undefined && expectedGen !== this.generation) return;
+    if (this.cache.has(path)) this.cache.delete(path);
     this.cache.set(path, {
       data: signedUrl,
       expiresAt: Date.now() + ttlMs,
     });
+    this.enforceCap();
   }
 
   /**
@@ -94,11 +105,13 @@ class InMemorySignedUrlCache {
     if (expectedGen !== undefined && expectedGen !== this.generation) return;
     const now = Date.now();
     for (const item of entries) {
+      if (this.cache.has(item.path)) this.cache.delete(item.path);
       this.cache.set(item.path, {
         data: item.signedUrl,
         expiresAt: now + ttlMs,
       });
     }
+    this.enforceCap();
   }
 
   clear(): void {
@@ -115,9 +128,18 @@ class InMemoryDataQueryCache {
   private cache = new Map<string, DataCacheEntry<unknown>>();
   private inFlight = new Map<string, Promise<unknown>>();
   private generation = 0;
+  private maxEntries = 100;
 
   /** Default stale time: 45 seconds */
   private defaultTtlMs = 45 * 1000;
+
+  private enforceCap(): void {
+    while (this.cache.size > this.maxEntries) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cache.delete(oldestKey);
+    }
+  }
 
   /**
    * Returns data ONLY if it is fresh (not marked stale and within staleTime).
@@ -148,12 +170,14 @@ class InMemoryDataQueryCache {
 
   set<T>(key: string, data: T, ttlMs: number = this.defaultTtlMs): void {
     const now = Date.now();
+    if (this.cache.has(key)) this.cache.delete(key);
     this.cache.set(key, {
       data,
       fetchedAt: now,
       expiresAt: now + ttlMs,
       stale: false,
     });
+    this.enforceCap();
   }
 
   /**
@@ -260,6 +284,7 @@ export function getParcelsPageCacheKey(params: {
 export function getBoxesPageCacheKey(params: {
   date?: string;
   query?: string;
+  unassignedOnly?: boolean;
   limit?: number;
   offset?: number;
 }): string {
@@ -267,7 +292,8 @@ export function getBoxesPageCacheKey(params: {
   const offset = params.offset && params.offset > 0 ? params.offset : 0;
   const q = params.query?.trim().toLowerCase() || '';
   const date = params.date || 'all';
-  return `boxes:page:${date}:${q}:${limit}:${offset}`;
+  const unassigned = params.unassignedOnly ? 'unassigned' : 'all';
+  return `boxes:page:${date}:${unassigned}:${q}:${limit}:${offset}`;
 }
 
 export function getCouriersPageCacheKey(params: {

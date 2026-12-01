@@ -72,6 +72,7 @@ export interface PaginatedParcelsResult extends PaginatedResult<ParcelWithDetail
 export interface BoxFilters {
   date?: string; // 'YYYY-MM-DD' or 'all'
   query?: string;
+  unassignedOnly?: boolean;
   limit?: number;
   offset?: number;
 }

@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import type { StaffUser } from '../types';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
@@ -6,6 +7,7 @@ const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undef
 export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 
 const PERSIST_PREF_KEY = 'sk_auth_persist_mode';
+const STAFF_PROFILE_CACHE_KEY = 'sk_staff_profile_v1';
 export const AUTH_SYNC_STORAGE_KEY = 'sk_auth_session_sync';
 
 let preferPersistentStorage = true;
@@ -83,7 +85,7 @@ export function clearSupabaseLocalSession(): void {
       const keysToRemove: string[] = [];
       for (let i = 0; i < storage.length; i++) {
         const k = storage.key(i);
-        if (k && (k.startsWith('sb-') || k === PERSIST_PREF_KEY)) {
+        if (k && (k.startsWith('sb-') || k === PERSIST_PREF_KEY || k === STAFF_PROFILE_CACHE_KEY)) {
           keysToRemove.push(k);
         }
       }
@@ -102,6 +104,59 @@ export function clearSupabaseLocalSession(): void {
     }
   } catch {
     // Non-fatal
+  }
+}
+
+/**
+ * Stores a lightweight, session-scoped (sessionStorage-only) staff profile snapshot
+ * so page refreshes can render the shell and start loading data in parallel while
+ * `staff_users` is re-verified in the background. RLS still enforces all authorization
+ * on the server for every request.
+ */
+export function writeCachedStaffProfile(user: StaffUser | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!user) {
+      window.sessionStorage.removeItem(STAFF_PROFILE_CACHE_KEY);
+      return;
+    }
+    const snapshot: StaffUser = {
+      id: user.id,
+      email: user.email,
+      username: user.username,
+      name: user.name,
+      role: user.role,
+      is_owner: Boolean(user.is_owner),
+      is_active: user.is_active !== false,
+      created_at: user.created_at,
+    };
+    window.sessionStorage.setItem(STAFF_PROFILE_CACHE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Non-fatal
+  }
+}
+
+/**
+ * Reads the cached staff profile ONLY when an active local Supabase auth session
+ * exists for the exact same user ID (zero network requests).
+ */
+export async function readCachedStaffProfileForSession(): Promise<StaffUser | null> {
+  if (typeof window === 'undefined' || !isSupabaseConfigured) return null;
+  try {
+    const raw = window.sessionStorage.getItem(STAFF_PROFILE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StaffUser | null;
+    if (!parsed || !parsed.id || parsed.is_active === false) return null;
+
+    const { data } = await getSupabaseClient().auth.getSession();
+    const sessionUser = data?.session?.user;
+    if (!sessionUser || sessionUser.id !== parsed.id) {
+      window.sessionStorage.removeItem(STAFF_PROFILE_CACHE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
   }
 }
 

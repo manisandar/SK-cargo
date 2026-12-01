@@ -134,8 +134,14 @@ export const CouriersScreen: React.FC = () => {
         const compressed = await compressPhoto(files[i]);
         blobs.push(compressed);
       }
-      await repository.addCourierPhotos(activeCourier.id, blobs);
-      await loadCourierDetails(activeCourier.id);
+      const updated = await repository.addCourierPhotos(activeCourier.id, blobs);
+      setActiveCourier(updated);
+      setCouriers((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+      dataQueryCache.patchEntries<PaginatedCouriersResult>('couriers', (cached) =>
+        cached && Array.isArray(cached.items)
+          ? { ...cached, items: cached.items.map((row) => (row.id === updated.id ? updated : row)) }
+          : cached
+      );
     } catch (err: unknown) {
       logDevError('Failed to upload truck photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
@@ -150,7 +156,17 @@ export const CouriersScreen: React.FC = () => {
     if (!activeCourier) return;
     try {
       await repository.deleteCourierPhoto(photoId);
-      await loadCourierDetails(activeCourier.id);
+      const updated: CourierWithDetails = {
+        ...activeCourier,
+        photos: (activeCourier.photos || []).filter((p) => p.id !== photoId),
+      };
+      setActiveCourier(updated);
+      setCouriers((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+      dataQueryCache.patchEntries<PaginatedCouriersResult>('couriers', (cached) =>
+        cached && Array.isArray(cached.items)
+          ? { ...cached, items: cached.items.map((row) => (row.id === updated.id ? updated : row)) }
+          : cached
+      );
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
       alert('Failed to delete photo.');
@@ -381,13 +397,13 @@ export const CouriersScreen: React.FC = () => {
     }
   };
 
-  // Switch to Load Boxes View
+  // Switch to Load Boxes View (lightweight query: active unassigned boxes only)
   const handleOpenLoadBoxView = async () => {
     setModalView('load_box');
     setLoadingBoxes(true);
     try {
-      const all = await repository.getBoxes();
-      const unassigned = all.filter((b) => !b.courier_id);
+      const res = await repository.getBoxesPaginated({ unassignedOnly: true, limit: 200, offset: 0 });
+      const unassigned = res.items.filter((b) => !b.courier_id);
       setAvailableBoxes(unassigned);
     } catch (err) {
       logDevError('Failed to load unassigned boxes:', err);
@@ -429,13 +445,13 @@ export const CouriersScreen: React.FC = () => {
     }
   };
 
-  // Switch to Load Loose Parcels View
+  // Switch to Load Loose Parcels View (lightweight query: stored parcels only)
   const handleOpenLoadParcelView = async () => {
     setModalView('load_parcel');
     setLoadingParcels(true);
     try {
-      const all = await repository.getParcels({ status: 'stored' });
-      const available = all.filter((p) => p.breakdown.stored_qty > 0);
+      const res = await repository.getParcelsPaginated({ status: 'stored', limit: 200, offset: 0 });
+      const available = res.items.filter((p) => p.breakdown.stored_qty > 0);
       setAvailableParcels(available);
 
       const qMap: Record<string, string> = {};
@@ -886,35 +902,44 @@ export const CouriersScreen: React.FC = () => {
                       className="flex items-center gap-1.5 pt-0.5 overflow-hidden"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {courierPhotos.slice(0, 3).map((ph, pi) => {
-                        const isTruckPhoto = pi < (c.photos || []).length;
-                        return (
-                          <div
-                            key={pi}
-                            onClick={() => handleOpenLightbox(courierPhotos, pi)}
-                            className={`relative w-11 h-11 rounded-lg border overflow-hidden bg-slate-50 dark:bg-slate-800 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs ${isTruckPhoto ? 'border-[#1E75BB] ring-1 ring-[#1E75BB]/30' : 'border-slate-200 dark:border-slate-700'
-                              }`}
-                            title={isTruckPhoto ? 'Truck Photo' : 'Cargo Photo'}
-                          >
-                            <img
-                              src={ph.thumbnailUrl || ph.url}
-                              alt={ph.title || `Courier photo ${pi + 1}`}
-                              loading="lazy"
-                              className="w-full h-full object-cover"
-                            />
-                            {isTruckPhoto && (
-                              <span className="absolute bottom-0 inset-x-0 bg-[#1E75BB]/90 text-[7px] text-white font-black text-center py-0.5 tracking-tighter uppercase leading-none">
-                                Truck
-                              </span>
-                            )}
-                            {pi === 2 && courierPhotos.length > 3 && (
-                              <div className="absolute inset-0 bg-black/60 text-white font-black text-[10px] flex items-center justify-center">
-                                +{courierPhotos.length - 3}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {(() => {
+                        const signedCourierPhotos = courierPhotos.filter((p) => Boolean(p.url));
+                        return signedCourierPhotos.slice(0, 3).map((ph, pi) => {
+                          const isTruckPhoto = pi < (c.photos || []).length;
+                          const isOverflowTile = pi === 2 && courierPhotos.length > 3;
+                          return (
+                            <div
+                              key={pi}
+                              onClick={() =>
+                                isOverflowTile
+                                  ? handleOpenCourier(c)
+                                  : handleOpenLightbox(signedCourierPhotos, pi)
+                              }
+                              className={`relative w-11 h-11 rounded-lg border overflow-hidden bg-slate-50 dark:bg-slate-800 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs ${isTruckPhoto ? 'border-[#1E75BB] ring-1 ring-[#1E75BB]/30' : 'border-slate-200 dark:border-slate-700'
+                                }`}
+                              title={isTruckPhoto ? 'Truck Photo' : 'Cargo Photo'}
+                            >
+                              <img
+                                src={ph.thumbnailUrl || ph.url}
+                                alt={ph.title || `Courier photo ${pi + 1}`}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                              {isTruckPhoto && (
+                                <span className="absolute bottom-0 inset-x-0 bg-[#1E75BB]/90 text-[7px] text-white font-black text-center py-0.5 tracking-tighter uppercase leading-none">
+                                  Truck
+                                </span>
+                              )}
+                              {isOverflowTile && (
+                                <div className="absolute inset-0 bg-black/60 text-white font-black text-[10px] flex items-center justify-center">
+                                  +{courierPhotos.length - 3}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                   )}
                 </div>

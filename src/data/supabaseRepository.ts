@@ -50,7 +50,7 @@ import {
   getSupabaseClient,
   setSessionPersistence,
 } from './supabaseClient';
-import { formatLocalDate, getTodayIsoDate } from '../utils/date';
+import { getTodayIsoDate } from '../utils/date';
 import { generateThumbnail } from '../utils/imageCompression';
 import {
   CacheResourcePrefix,
@@ -68,6 +68,9 @@ const STORAGE_BUCKET = 'parcel-photos';
 const SIGNED_URL_EXPIRY_SEC = 3600; // 1 hour expiry (reused in memory for 50 min)
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB hard guard (client compresses to <= 250 KB)
 const MAX_PHOTOS_PER_PARCEL = 12;
+const MAX_PHOTOS_PER_BOX = 10;
+const MAX_PHOTOS_PER_COURIER = 10;
+const EXPORT_RANGE_BATCH_SIZE = 1000;
 
 // Explicit column projections — NEVER use select('*')
 const COLS = {
@@ -117,6 +120,12 @@ const SELECT_BOX_ITEM_WITH_PHOTOS = [
   COLS.BOX_ITEM,
   `parcel:parcels!box_items_parcel_id_fkey(${COLS.PARCEL},customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER}))`,
   `item:parcel_items!box_items_parcel_item_id_fkey(${COLS.PARCEL_ITEM},sub_name:customer_sub_names!parcel_items_sub_name_id_fkey(${COLS.SUB_NAME}),parcel_photos:parcel_photos!parcel_photos_parcel_item_id_fkey(${COLS.PARCEL_PHOTO}))`,
+].join(',');
+
+const SELECT_BOX_BASE = [
+  COLS.BOX,
+  `courier:couriers!boxes_courier_id_fkey(${COLS.COURIER})`,
+  `box_items:box_items!box_items_box_id_fkey(${SELECT_BOX_ITEM_BASE})`,
 ].join(',');
 
 const SELECT_BOX_WITH_PHOTOS = [
@@ -361,8 +370,13 @@ export class SupabaseRepository implements IRepository {
     const clean = Array.from(new Set(paths.filter((p): p is string => Boolean(p && p.trim()))));
     if (clean.length === 0) return;
     const { error } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
-    if (error && import.meta.env.DEV) {
-      console.error('Failed to remove storage objects:', error.message);
+    if (error) {
+      // Retry once after brief backoff for transient storage network failures
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const { error: retryErr } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
+      if (retryErr && import.meta.env.DEV) {
+        console.error('Failed to remove storage objects after retry:', retryErr.message);
+      }
     }
   }
 
@@ -537,63 +551,23 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-      // Lightweight query: select only customer columns + (customer_id, total_weight_kg) from parcels
-      const [{ data: custRows, error: cErr }, { data: parcelStats, error: pErr }] = await Promise.all([
-        this.sb.from('customers').select(COLS.CUSTOMER),
-        this.sb.from('parcels').select('customer_id, total_weight_kg'),
-      ]);
-
-      if (cErr) throw new Error(cErr.message);
-      if (pErr) throw new Error(pErr.message);
-
-      const statsMap = new Map<string, { count: number; weight: number }>();
-      for (const row of parcelStats || []) {
-        const cid = row.customer_id as string;
-        const w = toNum(row.total_weight_kg);
-        const prev = statsMap.get(cid);
-        if (prev) {
-          prev.count += 1;
-          prev.weight += w;
-        } else {
-          statsMap.set(cid, { count: 1, weight: w });
-        }
-      }
-
-      let list: CustomerWithStats[] = ((custRows || []) as Customer[]).map((c) => {
-        const st = statsMap.get(c.id);
-        return {
-          ...c,
-          shipment_count: st?.count || 0,
-          total_weight_kg: Number((st?.weight || 0).toFixed(2)),
-        };
+      // Server-side Postgres aggregation + pagination (SECURITY INVOKER — RLS intact, zero 1,000-row cap)
+      const { data, error } = await this.sb.rpc('rpc_customers_page', {
+        p_search: q || null,
+        p_sort: sort,
+        p_limit: limit,
+        p_offset: offset,
       });
+      if (error) throw new Error(error.message);
 
-      if (q) {
-        list = list.filter(
-          (c) =>
-            c.name.toLowerCase().includes(q) ||
-            c.code.toLowerCase().includes(q) ||
-            (c.phone && c.phone.toLowerCase().includes(q)) ||
-            (c.address && c.address.toLowerCase().includes(q))
-        );
-      }
+      const payload = (data || {}) as { total?: number; items?: CustomerWithStats[] };
+      const total = toNum(payload.total);
+      const items: CustomerWithStats[] = (payload.items || []).map((row) => ({
+        ...row,
+        shipment_count: toNum(row.shipment_count),
+        total_weight_kg: Number(toNum(row.total_weight_kg).toFixed(2)),
+      }));
 
-      list.sort((a, b) => {
-        if (sort === 'shipments') {
-          if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
-          if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
-          return a.name.localeCompare(b.name);
-        }
-        if (sort === 'weight') {
-          if (b.total_weight_kg !== a.total_weight_kg) return b.total_weight_kg - a.total_weight_kg;
-          if (b.shipment_count !== a.shipment_count) return b.shipment_count - a.shipment_count;
-          return a.name.localeCompare(b.name);
-        }
-        return a.name.localeCompare(b.name);
-      });
-
-      const total = list.length;
-      const items = list.slice(offset, offset + limit);
       return {
         items,
         total,
@@ -972,9 +946,21 @@ export class SupabaseRepository implements IRepository {
   ): Promise<ParcelWithDetails[]> {
     if (rows.length === 0) return [];
     const pathsToSign: string[] = [];
-    if (photoMode !== 'none') {
+    if (photoMode === 'thumbnail') {
+      // List & picker views only display 1 thumbnail per item — never sign unseen photos #2..#12
       for (const row of rows) {
-        collectPhotoPaths(asArray(row.parcel_photos), photoMode, pathsToSign);
+        const seenItems = new Set<string>();
+        for (const ph of asArray(row.parcel_photos)) {
+          const itemKey = ph.parcel_item_id || '__parcel__';
+          if (seenItems.has(itemKey)) continue;
+          seenItems.add(itemKey);
+          const thumbKey = ph.thumbnail_path || ph.storage_path;
+          if (thumbKey) pathsToSign.push(thumbKey);
+        }
+      }
+    } else if (photoMode === 'full') {
+      for (const row of rows) {
+        collectPhotoPaths(asArray(row.parcel_photos), 'full', pathsToSign);
       }
     }
     const signedMap =
@@ -986,12 +972,39 @@ export class SupabaseRepository implements IRepository {
   // Parcels
   // --------------------------------------------------------------------------
   async getParcels(filters?: ParcelFilters): Promise<ParcelWithDetails[]> {
-    const res = await this.getParcelsPaginated({
-      ...filters,
-      limit: filters?.limit ?? 1000,
-      offset: filters?.offset ?? 0,
-    });
-    return res.items;
+    if (filters?.status || filters?.query || filters?.date || filters?.limit) {
+      const res = await this.getParcelsPaginated({
+        ...filters,
+        limit: filters?.limit ?? 500,
+        offset: filters?.offset ?? 0,
+      });
+      return res.items;
+    }
+
+    // Complete range-paginated fetch (no 1,000-row truncation, zero photo signing) for CSV export & merge checks
+    const allRaw: RawNestedParcel[] = [];
+    let from = 0;
+    while (true) {
+      let query = this.sb
+        .from('parcels')
+        .select(SELECT_PARCEL_BASE)
+        .order(filters?.customerId ? 'received_at' : 'created_at', { ascending: false })
+        .range(from, from + EXPORT_RANGE_BATCH_SIZE - 1);
+
+      if (filters?.customerId) {
+        query = query.eq('customer_id', filters.customerId);
+      }
+
+      const { data, error } = await query;
+      if (error) throw new Error(error.message);
+      const batch = (data || []) as unknown as RawNestedParcel[];
+      allRaw.push(...batch);
+      if (batch.length < EXPORT_RANGE_BATCH_SIZE) break;
+      from += EXPORT_RANGE_BATCH_SIZE;
+    }
+
+    const emptySigned = new Map<string, string>();
+    return allRaw.map((r) => this.mapNestedParcelSync(r, 'none', emptySigned));
   }
 
   async getParcelsPaginated(filters?: ParcelFilters): Promise<PaginatedParcelsResult> {
@@ -1007,131 +1020,63 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-      // 1 SINGLE PostgREST nested query fetches parcels + customers + items + photos + box/courier links!
-      let query = this.sb
-        .from('parcels')
-        .select(SELECT_PARCEL_WITH_PHOTOS)
-        .order(customerId ? 'received_at' : 'created_at', { ascending: false });
+      // Step 1: Server-side Postgres filter, search, split-parcel breakdown, counts & page IDs (zero 1,000-row cap!)
+      const { data: rpcData, error: rpcErr } = await this.sb.rpc('rpc_parcels_page', {
+        p_date: date,
+        p_status: status || null,
+        p_search: q || null,
+        p_customer_id: customerId || null,
+        p_limit: limit,
+        p_offset: offset,
+        p_tz_offset_minutes: new Date().getTimezoneOffset(),
+      });
+      if (rpcErr) throw new Error(rpcErr.message);
 
-      if (customerId) {
-        query = query.eq('customer_id', customerId);
-      }
-
-      // Apply Postgres date window filter when searching is empty and a specific date is selected
-      if (!q && date !== 'all') {
-        const start = new Date(`${date}T00:00:00`);
-        const end = new Date(`${date}T23:59:59.999`);
-        if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
-          query = query.gte('received_at', start.toISOString()).lte('received_at', end.toISOString());
-        }
-      }
-
-      const { data: rawRows, error } = await query;
-      if (error) throw new Error(error.message);
-
-      const nestedRows = (rawRows || []) as unknown as RawNestedParcel[];
-      const rawById = new Map<string, RawNestedParcel>(nestedRows.map((r) => [r.id, r]));
-      const emptySigned = new Map<string, string>();
-
-      // Compute metadata, breakdowns, search & exact tab counts synchronously in memory (0 extra DB calls!)
-      let candidates = nestedRows.map((r) => this.mapNestedParcelSync(r, 'none', emptySigned));
-
-      if (q) {
-        candidates = candidates.filter((p) => {
-          const codeMatch = p.parcel_code.toLowerCase().includes(q);
-          const custMatch = p.customer?.name.toLowerCase().includes(q);
-          const custCodeMatch = p.customer?.code.toLowerCase().includes(q);
-          const phoneMatch = p.customer?.phone?.toLowerCase().includes(q);
-          const itemMatch = p.items?.some(
-            (it) =>
-              it.item_name?.toLowerCase().includes(q) ||
-              it.name_on_parcel.toLowerCase().includes(q)
-          );
-
-          let statusMatch = false;
-          if (q === 'stored' && ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored')) {
-            statusMatch = true;
-          } else if (q === 'packed' && ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed')) {
-            statusMatch = true;
-          } else if (
-            (q === 'transit' || q === 'in transit') &&
-            ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit')
-          ) {
-            statusMatch = true;
-          } else if (
-            q === 'delivered' &&
-            (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0)
-          ) {
-            statusMatch = true;
-          } else if (
-            (q === 'return' || q === 'returned' || q === 'to return' || q === 'to be returned') &&
-            (p.status === 'to_be_returned' || p.status === 'returned')
-          ) {
-            statusMatch = true;
-          } else if (p.status.toLowerCase().includes(q)) {
-            statusMatch = true;
-          }
-
-          return codeMatch || custMatch || custCodeMatch || phoneMatch || itemMatch || statusMatch;
-        });
-      }
-
-      const counts: ParcelTabCounts = {
-        all: candidates.length,
-        stored: 0,
-        packed: 0,
-        in_transit: 0,
-        delivered: 0,
-        to_be_returned: 0,
-        returned: 0,
+      const payload = (rpcData || {}) as {
+        ids?: string[];
+        total?: number;
+        totalPieces?: number;
+        totalWeightKg?: number;
+        counts?: ParcelTabCounts;
       };
 
-      for (const p of candidates) {
-        if (
-          ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
-          p.status !== 'to_be_returned' &&
-          p.status !== 'returned'
-        ) {
-          counts.stored += 1;
-        }
-        if ((p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed') counts.packed += 1;
-        if ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit') counts.in_transit += 1;
-        if (p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0) counts.delivered += 1;
-        if (p.status === 'to_be_returned') counts.to_be_returned += 1;
-        if (p.status === 'returned') counts.returned += 1;
+      const ids = Array.isArray(payload.ids) ? payload.ids : [];
+      const total = toNum(payload.total);
+      const totalPieces = toNum(payload.totalPieces);
+      const totalWeightKg = Number(toNum(payload.totalWeightKg).toFixed(2));
+      const counts: ParcelTabCounts = {
+        all: toNum(payload.counts?.all),
+        stored: toNum(payload.counts?.stored),
+        packed: toNum(payload.counts?.packed),
+        in_transit: toNum(payload.counts?.in_transit),
+        delivered: toNum(payload.counts?.delivered),
+        to_be_returned: toNum(payload.counts?.to_be_returned),
+        returned: toNum(payload.counts?.returned),
+      };
+
+      if (ids.length === 0) {
+        return {
+          items: [],
+          total,
+          hasMore: false,
+          counts,
+          totalPieces,
+          totalWeightKg,
+        };
       }
 
-      let matched = candidates;
-      if (status) {
-        matched = candidates.filter((p) => {
-          if (status === 'to_be_returned') return p.status === 'to_be_returned';
-          if (status === 'returned') return p.status === 'returned';
-          if (status === 'stored') {
-            return (
-              ((p.breakdown?.stored_qty ?? 0) > 0 || p.status === 'stored') &&
-              p.status !== 'to_be_returned' &&
-              p.status !== 'returned'
-            );
-          }
-          if (status === 'packed') return (p.breakdown?.packed_qty ?? 0) > 0 || p.status === 'packed';
-          if (status === 'in_transit') return (p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit';
-          if (status === 'delivered') return p.status === 'delivered' || (p.breakdown?.delivered_qty ?? 0) > 0;
-          return p.status === status;
-        });
-      }
+      // Step 2: Hydrate ONLY the <= limit parcel rows for this page + 1 batch call for visible thumbnails
+      const { data: rawRows, error } = await this.sb
+        .from('parcels')
+        .select(SELECT_PARCEL_WITH_PHOTOS)
+        .in('id', ids);
+      if (error) throw new Error(error.message);
 
-      const total = matched.length;
-      const totalPieces = matched.reduce((sum, p) => sum + (p.total_qty || 0), 0);
-      const totalWeightKg = Number(
-        matched.reduce((sum, p) => sum + (p.total_weight_kg || 0), 0).toFixed(2)
+      const rawById = new Map<string, RawNestedParcel>(
+        ((rawRows || []) as unknown as RawNestedParcel[]).map((r) => [r.id, r])
       );
-
-      // Sign ONLY thumbnail URLs for the <= 15 parcels on this page in ONE batch call (0 calls if cached!)
-      const pageRaw = matched
-        .slice(offset, offset + limit)
-        .map((p) => rawById.get(p.id)!)
-        .filter(Boolean);
-      const items = await this.hydrateNestedParcels(pageRaw, 'thumbnail');
+      const orderedRaw = ids.map((id) => rawById.get(id)).filter((r): r is RawNestedParcel => Boolean(r));
+      const items = await this.hydrateNestedParcels(orderedRaw, 'thumbnail');
 
       return {
         items,
@@ -1245,22 +1190,29 @@ export class SupabaseRepository implements IRepository {
       throw new Error(itErr.message);
     }
 
-    // Upload photos + thumbnails to private storage & batch insert photo path rows
+    // Upload photos + thumbnails to private storage & batch insert photo path rows (with orphan cleanup on failure)
     if (itemPhotoJobs.length > 0) {
       const uploadedRows: Array<Record<string, unknown>> = [];
-      for (const job of itemPhotoJobs) {
-        const uploaded = await this.uploadPhotoWithThumbnail(`parcels/${parcelId}`, job.blob);
-        uploadedRows.push({
-          id: crypto.randomUUID(),
-          parcel_id: parcelId,
-          parcel_item_id: job.itemId,
-          storage_path: uploaded.storage_path,
-          thumbnail_path: uploaded.thumbnail_path,
-          created_at: now,
-        });
+      const uploadedPaths: Array<string | null> = [];
+      try {
+        for (const job of itemPhotoJobs) {
+          const uploaded = await this.uploadPhotoWithThumbnail(`parcels/${parcelId}`, job.blob);
+          uploadedPaths.push(uploaded.storage_path, uploaded.thumbnail_path);
+          uploadedRows.push({
+            id: crypto.randomUUID(),
+            parcel_id: parcelId,
+            parcel_item_id: job.itemId,
+            storage_path: uploaded.storage_path,
+            thumbnail_path: uploaded.thumbnail_path,
+            created_at: now,
+          });
+        }
+        const { error: phErr } = await this.sb.from('parcel_photos').insert(uploadedRows);
+        if (phErr) throw new Error(phErr.message);
+      } catch (err) {
+        await this.removeStoragePaths(uploadedPaths);
+        throw err;
       }
-      const { error: phErr } = await this.sb.from('parcel_photos').insert(uploadedRows);
-      if (phErr) throw new Error(phErr.message);
     }
 
     await this.logStatusChange({
@@ -1613,11 +1565,13 @@ export class SupabaseRepository implements IRepository {
       .eq('id', photoId)
       .maybeSingle();
 
+    // Delete DB row FIRST so rejected deletes never leave broken photo links
+    const { error } = await this.sb.from('parcel_photos').delete().eq('id', photoId);
+    if (error) throw new Error(error.message);
+
     if (row) {
       await this.removeStoragePaths([row.storage_path, row.thumbnail_path]);
     }
-    const { error } = await this.sb.from('parcel_photos').delete().eq('id', photoId);
-    if (error) throw new Error(error.message);
     this.markResourcesStale(['parcels', 'boxes', 'couriers']);
   }
 
@@ -1708,8 +1662,39 @@ export class SupabaseRepository implements IRepository {
     };
   }
 
-  private collectBoxPhotoPaths(row: RawNestedBox, photoMode: PhotoSignMode, out: string[]): void {
+  private collectBoxPhotoPaths(
+    row: RawNestedBox,
+    photoMode: PhotoSignMode,
+    out: string[],
+    maxCount?: number
+  ): void {
     if (photoMode === 'none') return;
+    if (photoMode === 'thumbnail' && maxCount !== undefined) {
+      let remaining = maxCount;
+      for (const ph of asArray(row.box_photos)) {
+        if (remaining <= 0) return;
+        const key = ph.thumbnail_path || ph.storage_path;
+        if (key) {
+          out.push(key);
+          remaining -= 1;
+        }
+      }
+      for (const bi of asArray(row.box_items)) {
+        if (remaining <= 0) return;
+        const it = unwrapOne(bi.item);
+        if (!it) continue;
+        for (const ph of asArray(it.parcel_photos)) {
+          if (remaining <= 0) return;
+          const key = ph.thumbnail_path || ph.storage_path;
+          if (key) {
+            out.push(key);
+            remaining -= 1;
+          }
+        }
+      }
+      return;
+    }
+
     collectPhotoPaths(asArray(row.box_photos), photoMode, out);
     for (const bi of asArray(row.box_items)) {
       const it = unwrapOne(bi.item);
@@ -1795,8 +1780,11 @@ export class SupabaseRepository implements IRepository {
   ): Promise<BoxWithDetails[]> {
     if (rows.length === 0) return [];
     const pathsToSign: string[] = [];
-    if (photoMode !== 'none') {
-      for (const row of rows) this.collectBoxPhotoPaths(row, photoMode, pathsToSign);
+    if (photoMode === 'thumbnail') {
+      // Box cards render at most 3 thumbnails — sign only those 3 per box on list load
+      for (const row of rows) this.collectBoxPhotoPaths(row, 'thumbnail', pathsToSign, 3);
+    } else if (photoMode === 'full') {
+      for (const row of rows) this.collectBoxPhotoPaths(row, 'full', pathsToSign);
     }
     const signedMap =
       pathsToSign.length > 0 ? await this.signPathsBatch(pathsToSign) : new Map<string, string>();
@@ -1804,8 +1792,23 @@ export class SupabaseRepository implements IRepository {
   }
 
   async getBoxes(): Promise<BoxWithDetails[]> {
-    const res = await this.getBoxesPaginated({ date: 'all', limit: 1000, offset: 0 });
-    return res.items;
+    // Complete range-paginated fetch (no 1,000-row truncation, zero photo signing) for CSV export
+    const allRaw: RawNestedBox[] = [];
+    let from = 0;
+    while (true) {
+      const { data, error } = await this.sb
+        .from('boxes')
+        .select(SELECT_BOX_BASE)
+        .order('created_at', { ascending: false })
+        .range(from, from + EXPORT_RANGE_BATCH_SIZE - 1);
+      if (error) throw new Error(error.message);
+      const batch = (data || []) as unknown as RawNestedBox[];
+      allRaw.push(...batch);
+      if (batch.length < EXPORT_RANGE_BATCH_SIZE) break;
+      from += EXPORT_RANGE_BATCH_SIZE;
+    }
+    const emptySigned = new Map<string, string>();
+    return allRaw.map((r) => this.mapNestedBoxSync(r, 'none', emptySigned));
   }
 
   async getBoxesPaginated(filters?: BoxFilters): Promise<PaginatedResult<BoxWithDetails>> {
@@ -1813,69 +1816,45 @@ export class SupabaseRepository implements IRepository {
     const offset = filters?.offset && filters.offset > 0 ? filters.offset : 0;
     const q = filters?.query?.trim().toLowerCase() || '';
     const date = filters?.date || 'all';
+    const unassignedOnly = Boolean(filters?.unassignedOnly);
 
-    const cacheKey = getBoxesPageCacheKey({ date, query: q, limit, offset });
+    const cacheKey = getBoxesPageCacheKey({ date, query: q, unassignedOnly, limit, offset });
     const cached = dataQueryCache.get<PaginatedResult<BoxWithDetails>>(cacheKey);
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-      // 1 SINGLE PostgREST nested query fetches boxes + courier + box_photos + box_items + parcels + customers + items + item photos!
-      let query = this.sb
+      // Step 1: Server-side Postgres search, date & unassigned filter + page IDs (zero 1,000-row cap!)
+      const { data: rpcData, error: rpcErr } = await this.sb.rpc('rpc_boxes_page', {
+        p_date: date,
+        p_search: q || null,
+        p_unassigned_only: unassignedOnly,
+        p_limit: limit,
+        p_offset: offset,
+        p_tz_offset_minutes: new Date().getTimezoneOffset(),
+      });
+      if (rpcErr) throw new Error(rpcErr.message);
+
+      const payload = (rpcData || {}) as { ids?: string[]; total?: number };
+      const ids = Array.isArray(payload.ids) ? payload.ids : [];
+      const total = toNum(payload.total);
+
+      if (ids.length === 0) {
+        return { items: [], total, hasMore: false };
+      }
+
+      // Step 2: Hydrate ONLY the <= limit box rows for this page + visible thumbnails
+      const { data: rawRows, error } = await this.sb
         .from('boxes')
         .select(SELECT_BOX_WITH_PHOTOS)
-        .order('created_at', { ascending: false });
-
-      if (!q && date !== 'all') {
-        const start = new Date(`${date}T00:00:00`);
-        const end = new Date(`${date}T23:59:59.999`);
-        if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
-          query = query.gte('created_at', start.toISOString()).lte('created_at', end.toISOString());
-        }
-      }
-
-      const { data: rawRows, error } = await query;
+        .in('id', ids);
       if (error) throw new Error(error.message);
-      const nestedRows = (rawRows || []) as unknown as RawNestedBox[];
 
-      if (!q) {
-        const total = nestedRows.length;
-        const pageRaw = nestedRows.slice(offset, offset + limit);
-        const items = await this.hydrateNestedBoxes(pageRaw, 'thumbnail');
-        return { items, total, hasMore: offset + items.length < total };
-      }
+      const rawById = new Map<string, RawNestedBox>(
+        ((rawRows || []) as unknown as RawNestedBox[]).map((r) => [r.id, r])
+      );
+      const orderedRaw = ids.map((id) => rawById.get(id)).filter((r): r is RawNestedBox => Boolean(r));
+      const items = await this.hydrateNestedBoxes(orderedRaw, 'thumbnail');
 
-      const rawById = new Map<string, RawNestedBox>(nestedRows.map((b) => [b.id, b]));
-      const emptySigned = new Map<string, string>();
-      const allMeta = nestedRows.map((b) => this.mapNestedBoxSync(b, 'none', emptySigned));
-
-      const matched = allMeta.filter((b) => {
-        const matchesCode = b.box_code.toLowerCase().includes(q);
-        const matchesCourier =
-          b.courier?.truck_no?.toLowerCase().includes(q) ||
-          b.courier?.courier_code?.toLowerCase().includes(q);
-        const matchesItem = (b.items || []).some((it) => {
-          const pCode = it.parcel?.parcel_code?.toLowerCase() || '';
-          const cName = it.parcel?.customer?.name?.toLowerCase() || '';
-          const cCode = it.parcel?.customer?.code?.toLowerCase() || '';
-          const itName = it.item?.item_name?.toLowerCase() || '';
-          const rName = it.item?.name_on_parcel?.toLowerCase() || '';
-          return (
-            pCode.includes(q) ||
-            cName.includes(q) ||
-            cCode.includes(q) ||
-            itName.includes(q) ||
-            rName.includes(q)
-          );
-        });
-        return matchesCode || matchesCourier || matchesItem;
-      });
-
-      const total = matched.length;
-      const pageRaw = matched
-        .slice(offset, offset + limit)
-        .map((b) => rawById.get(b.id)!)
-        .filter(Boolean);
-      const items = await this.hydrateNestedBoxes(pageRaw, 'thumbnail');
       return { items, total, hasMore: offset + items.length < total };
     });
   }
@@ -2022,19 +2001,37 @@ export class SupabaseRepository implements IRepository {
   }
 
   async addBoxPhotos(boxId: string, photos: Blob[]): Promise<BoxWithDetails> {
-    const rows: Array<Record<string, unknown>> = [];
-    for (const blob of photos) {
-      const uploaded = await this.uploadPhotoWithThumbnail(`boxes/${boxId}`, blob);
-      rows.push({
-        id: crypto.randomUUID(),
-        box_id: boxId,
-        storage_path: uploaded.storage_path,
-        thumbnail_path: uploaded.thumbnail_path,
-      });
+    if (photos.length === 0) {
+      return (await this.getBoxById(boxId))!;
     }
-    if (rows.length > 0) {
-      const { error } = await this.sb.from('box_photos').insert(rows);
-      if (error) throw new Error(error.message);
+    const { count } = await this.sb
+      .from('box_photos')
+      .select('id', { count: 'exact', head: true })
+      .eq('box_id', boxId);
+    if ((count ?? 0) + photos.length > MAX_PHOTOS_PER_BOX) {
+      throw new Error(`Maximum ${MAX_PHOTOS_PER_BOX} photos allowed per Big Box.`);
+    }
+
+    const rows: Array<Record<string, unknown>> = [];
+    const uploadedPaths: Array<string | null> = [];
+    try {
+      for (const blob of photos) {
+        const uploaded = await this.uploadPhotoWithThumbnail(`boxes/${boxId}`, blob);
+        uploadedPaths.push(uploaded.storage_path, uploaded.thumbnail_path);
+        rows.push({
+          id: crypto.randomUUID(),
+          box_id: boxId,
+          storage_path: uploaded.storage_path,
+          thumbnail_path: uploaded.thumbnail_path,
+        });
+      }
+      if (rows.length > 0) {
+        const { error } = await this.sb.from('box_photos').insert(rows);
+        if (error) throw new Error(error.message);
+      }
+    } catch (err) {
+      await this.removeStoragePaths(uploadedPaths);
+      throw err;
     }
     this.markResourcesStale(['boxes', 'couriers']);
     return (await this.getBoxById(boxId))!;
@@ -2046,11 +2043,14 @@ export class SupabaseRepository implements IRepository {
       .select('storage_path, thumbnail_path')
       .eq('id', photoId)
       .maybeSingle();
+
+    // Delete DB row FIRST so rejected deletes (e.g. locked box) never leave broken photo links
+    const { error } = await this.sb.from('box_photos').delete().eq('id', photoId);
+    if (error) throw new Error(error.message);
+
     if (row) {
       await this.removeStoragePaths([row.storage_path, row.thumbnail_path]);
     }
-    const { error } = await this.sb.from('box_photos').delete().eq('id', photoId);
-    if (error) throw new Error(error.message);
     this.markResourcesStale(['boxes', 'couriers']);
   }
 
@@ -2145,15 +2145,51 @@ export class SupabaseRepository implements IRepository {
   ): Promise<CourierWithDetails[]> {
     if (rows.length === 0) return [];
     const pathsToSign: string[] = [];
-    if (photoMode !== 'none') {
+    if (photoMode === 'thumbnail') {
+      // Courier cards render at most 3 thumbnails — sign only those 3 per courier on list load
       for (const row of rows) {
-        collectPhotoPaths(asArray(row.courier_photos), photoMode, pathsToSign);
+        let remaining = 3;
+        for (const ph of asArray(row.courier_photos)) {
+          if (remaining <= 0) break;
+          const key = ph.thumbnail_path || ph.storage_path;
+          if (key) {
+            pathsToSign.push(key);
+            remaining -= 1;
+          }
+        }
+        if (remaining > 0) {
+          for (const b of asArray(row.boxes)) {
+            if (remaining <= 0) break;
+            const before = pathsToSign.length;
+            this.collectBoxPhotoPaths(b, 'thumbnail', pathsToSign, remaining);
+            remaining -= pathsToSign.length - before;
+          }
+        }
+        if (remaining > 0) {
+          for (const li of asArray(row.courier_loose_items)) {
+            if (remaining <= 0) break;
+            const it = unwrapOne(li.item);
+            if (!it) continue;
+            for (const ph of asArray(it.parcel_photos)) {
+              if (remaining <= 0) break;
+              const key = ph.thumbnail_path || ph.storage_path;
+              if (key) {
+                pathsToSign.push(key);
+                remaining -= 1;
+              }
+            }
+          }
+        }
+      }
+    } else if (photoMode === 'full') {
+      for (const row of rows) {
+        collectPhotoPaths(asArray(row.courier_photos), 'full', pathsToSign);
         for (const b of asArray(row.boxes)) {
-          this.collectBoxPhotoPaths(b, photoMode, pathsToSign);
+          this.collectBoxPhotoPaths(b, 'full', pathsToSign);
         }
         for (const li of asArray(row.courier_loose_items)) {
           const it = unwrapOne(li.item);
-          if (it) collectPhotoPaths(asArray(it.parcel_photos), photoMode, pathsToSign);
+          if (it) collectPhotoPaths(asArray(it.parcel_photos), 'full', pathsToSign);
         }
       }
     }
@@ -2163,8 +2199,23 @@ export class SupabaseRepository implements IRepository {
   }
 
   async getCouriers(): Promise<CourierWithDetails[]> {
-    const res = await this.getCouriersPaginated({ date: 'all', limit: 1000, offset: 0 });
-    return res.items;
+    // Complete range-paginated fetch (no 1,000-row truncation, zero photo signing) for CSV export
+    const allRaw: RawNestedCourier[] = [];
+    let from = 0;
+    while (true) {
+      const { data, error } = await this.sb
+        .from('couriers')
+        .select(SELECT_COURIER_BASE)
+        .order('created_at', { ascending: false })
+        .range(from, from + EXPORT_RANGE_BATCH_SIZE - 1);
+      if (error) throw new Error(error.message);
+      const batch = (data || []) as unknown as RawNestedCourier[];
+      allRaw.push(...batch);
+      if (batch.length < EXPORT_RANGE_BATCH_SIZE) break;
+      from += EXPORT_RANGE_BATCH_SIZE;
+    }
+    const emptySigned = new Map<string, string>();
+    return allRaw.map((r) => this.mapNestedCourierSync(r, 'none', emptySigned));
   }
 
   async getCouriersPaginated(filters?: CourierFilters): Promise<PaginatedCouriersResult> {
@@ -2179,109 +2230,47 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-      // 1 SINGLE PostgREST nested query fetches couriers + photos + boxes + box contents + loose cargo!
+      // Step 1: Server-side Postgres filter, search, exact counts & page IDs (zero 1,000-row cap!)
+      const { data: rpcData, error: rpcErr } = await this.sb.rpc('rpc_couriers_page', {
+        p_date: date,
+        p_status: status || null,
+        p_search: q || null,
+        p_limit: limit,
+        p_offset: offset,
+        p_tz_offset_minutes: new Date().getTimezoneOffset(),
+      });
+      if (rpcErr) throw new Error(rpcErr.message);
+
+      const payload = (rpcData || {}) as {
+        ids?: string[];
+        total?: number;
+        counts?: CourierTabCounts;
+      };
+      const ids = Array.isArray(payload.ids) ? payload.ids : [];
+      const total = toNum(payload.total);
+      const counts: CourierTabCounts = {
+        all: toNum(payload.counts?.all),
+        draft: toNum(payload.counts?.draft),
+        in_transit: toNum(payload.counts?.in_transit),
+        delivered: toNum(payload.counts?.delivered),
+      };
+
+      if (ids.length === 0) {
+        return { items: [], total, hasMore: false, counts };
+      }
+
+      // Step 2: Hydrate ONLY the <= limit courier rows for this page + visible thumbnails
       const { data: rawRows, error } = await this.sb
         .from('couriers')
         .select(SELECT_COURIER_WITH_PHOTOS)
-        .order('created_at', { ascending: false });
-
+        .in('id', ids);
       if (error) throw new Error(error.message);
-      let nestedRows = (rawRows || []) as unknown as RawNestedCourier[];
 
-      if (!q) {
-        if (date !== 'all') {
-          nestedRows = nestedRows.filter(
-            (c) => formatLocalDate(c.dispatch_date || c.created_at) === date
-          );
-        }
-
-        const counts: CourierTabCounts = {
-          all: nestedRows.length,
-          draft: nestedRows.filter((c) => c.status === 'draft').length,
-          in_transit: nestedRows.filter((c) => c.status === 'in_transit').length,
-          delivered: nestedRows.filter((c) => c.status === 'delivered').length,
-        };
-
-        const filteredRaw = status ? nestedRows.filter((c) => c.status === status) : nestedRows;
-        const total = filteredRaw.length;
-        const pageRaw = filteredRaw.slice(offset, offset + limit);
-        const items = await this.hydrateNestedCouriers(pageRaw, 'thumbnail');
-
-        return {
-          items,
-          total,
-          hasMore: offset + items.length < total,
-          counts,
-        };
-      }
-
-      const rawById = new Map<string, RawNestedCourier>(nestedRows.map((c) => [c.id, c]));
-      const emptySigned = new Map<string, string>();
-      const allMeta = nestedRows.map((c) => this.mapNestedCourierSync(c, 'none', emptySigned));
-
-      const searchMatched = allMeta.filter((c) => {
-        const matchesCode = c.courier_code?.toLowerCase().includes(q);
-        const matchesTruck = c.truck_no?.toLowerCase().includes(q);
-        const isDraft = c.status === 'draft';
-        const isTransit = c.status === 'in_transit';
-        const isDelivered = c.status === 'delivered';
-
-        const matchesStatus =
-          c.status.toLowerCase().includes(q) ||
-          (isDraft && (q === 'loading' || q === 'load' || q === 'draft')) ||
-          (isTransit && (q === 'transit' || q === 'in transit' || q === 'in_transit' || q === 'on the road')) ||
-          (isDelivered && (q === 'delivered' || q === 'deliver'));
-
-        const matchesBox = (c.boxes || []).some((b) => {
-          if (b.box_code?.toLowerCase().includes(q)) return true;
-          return (b.items || []).some((bi) => {
-            const pCode = bi.parcel?.parcel_code?.toLowerCase() || '';
-            const cName = bi.parcel?.customer?.name?.toLowerCase() || '';
-            const cCode = bi.parcel?.customer?.code?.toLowerCase() || '';
-            const itName = bi.item?.item_name?.toLowerCase() || '';
-            const rName = bi.item?.name_on_parcel?.toLowerCase() || '';
-            return (
-              pCode.includes(q) ||
-              cName.includes(q) ||
-              cCode.includes(q) ||
-              itName.includes(q) ||
-              rName.includes(q)
-            );
-          });
-        });
-
-        const matchesLoose = (c.loose_items || []).some((li) => {
-          const pCode = li.parcel?.parcel_code?.toLowerCase() || '';
-          const cName = li.parcel?.customer?.name?.toLowerCase() || '';
-          const cCode = li.parcel?.customer?.code?.toLowerCase() || '';
-          const itName = li.item?.item_name?.toLowerCase() || '';
-          const rName = li.item?.name_on_parcel?.toLowerCase() || '';
-          return (
-            pCode.includes(q) ||
-            cName.includes(q) ||
-            cCode.includes(q) ||
-            itName.includes(q) ||
-            rName.includes(q)
-          );
-        });
-
-        return matchesCode || matchesTruck || matchesStatus || matchesBox || matchesLoose;
-      });
-
-      const counts: CourierTabCounts = {
-        all: searchMatched.length,
-        draft: searchMatched.filter((c) => c.status === 'draft').length,
-        in_transit: searchMatched.filter((c) => c.status === 'in_transit').length,
-        delivered: searchMatched.filter((c) => c.status === 'delivered').length,
-      };
-
-      const statusMatched = status ? searchMatched.filter((c) => c.status === status) : searchMatched;
-      const total = statusMatched.length;
-      const pageRaw = statusMatched
-        .slice(offset, offset + limit)
-        .map((c) => rawById.get(c.id)!)
-        .filter(Boolean);
-      const items = await this.hydrateNestedCouriers(pageRaw, 'thumbnail');
+      const rawById = new Map<string, RawNestedCourier>(
+        ((rawRows || []) as unknown as RawNestedCourier[]).map((r) => [r.id, r])
+      );
+      const orderedRaw = ids.map((id) => rawById.get(id)).filter((r): r is RawNestedCourier => Boolean(r));
+      const items = await this.hydrateNestedCouriers(orderedRaw, 'thumbnail');
 
       return {
         items,
@@ -2566,19 +2555,37 @@ export class SupabaseRepository implements IRepository {
   }
 
   async addCourierPhotos(courierId: string, photos: Blob[]): Promise<CourierWithDetails> {
-    const rows: Array<Record<string, unknown>> = [];
-    for (const blob of photos) {
-      const uploaded = await this.uploadPhotoWithThumbnail(`couriers/${courierId}`, blob);
-      rows.push({
-        id: crypto.randomUUID(),
-        courier_id: courierId,
-        storage_path: uploaded.storage_path,
-        thumbnail_path: uploaded.thumbnail_path,
-      });
+    if (photos.length === 0) {
+      return (await this.getCourierById(courierId))!;
     }
-    if (rows.length > 0) {
-      const { error } = await this.sb.from('courier_photos').insert(rows);
-      if (error) throw new Error(error.message);
+    const { count } = await this.sb
+      .from('courier_photos')
+      .select('id', { count: 'exact', head: true })
+      .eq('courier_id', courierId);
+    if ((count ?? 0) + photos.length > MAX_PHOTOS_PER_COURIER) {
+      throw new Error(`Maximum ${MAX_PHOTOS_PER_COURIER} photos allowed per courier truck.`);
+    }
+
+    const rows: Array<Record<string, unknown>> = [];
+    const uploadedPaths: Array<string | null> = [];
+    try {
+      for (const blob of photos) {
+        const uploaded = await this.uploadPhotoWithThumbnail(`couriers/${courierId}`, blob);
+        uploadedPaths.push(uploaded.storage_path, uploaded.thumbnail_path);
+        rows.push({
+          id: crypto.randomUUID(),
+          courier_id: courierId,
+          storage_path: uploaded.storage_path,
+          thumbnail_path: uploaded.thumbnail_path,
+        });
+      }
+      if (rows.length > 0) {
+        const { error } = await this.sb.from('courier_photos').insert(rows);
+        if (error) throw new Error(error.message);
+      }
+    } catch (err) {
+      await this.removeStoragePaths(uploadedPaths);
+      throw err;
     }
     this.markResourcesStale(['couriers']);
     return (await this.getCourierById(courierId))!;
@@ -2590,11 +2597,14 @@ export class SupabaseRepository implements IRepository {
       .select('storage_path, thumbnail_path')
       .eq('id', photoId)
       .maybeSingle();
+
+    // Delete DB row FIRST so rejected deletes never leave broken photo links
+    const { error } = await this.sb.from('courier_photos').delete().eq('id', photoId);
+    if (error) throw new Error(error.message);
+
     if (row) {
       await this.removeStoragePaths([row.storage_path, row.thumbnail_path]);
     }
-    const { error } = await this.sb.from('courier_photos').delete().eq('id', photoId);
-    if (error) throw new Error(error.message);
     this.markResourcesStale(['couriers']);
   }
 
@@ -2720,73 +2730,82 @@ export class SupabaseRepository implements IRepository {
     dateTo?: string;
     limit?: number;
   }): Promise<EnrichedStatusHistory[]> {
-    const limit = filters?.limit || 100;
+    const requestedLimit = filters?.limit || 100;
+    const rows: StatusHistory[] = [];
+    let from = 0;
 
-    let query = this.sb
-      .from('status_history')
-      .select(COLS.HISTORY)
-      .order('changed_at', { ascending: false })
-      .limit(limit);
+    while (rows.length < requestedLimit) {
+      const remaining = requestedLimit - rows.length;
+      const batchSize = Math.min(EXPORT_RANGE_BATCH_SIZE, remaining);
 
-    if (filters?.entityType && filters.entityType !== 'all') {
-      query = query.eq('entity_type', filters.entityType);
-    }
-    if (filters?.staffId && filters.staffId !== 'all') {
-      query = query.eq('changed_by', filters.staffId);
-    }
-    if (filters?.dateFrom) {
-      const start = new Date(`${filters.dateFrom}T00:00:00`);
-      if (!isNaN(start.getTime())) query = query.gte('changed_at', start.toISOString());
-    }
-    if (filters?.dateTo) {
-      const end = new Date(`${filters.dateTo}T23:59:59.999`);
-      if (!isNaN(end.getTime())) query = query.lte('changed_at', end.toISOString());
+      let query = this.sb
+        .from('status_history')
+        .select(COLS.HISTORY)
+        .order('changed_at', { ascending: false })
+        .range(from, from + batchSize - 1);
+
+      if (filters?.entityType && filters.entityType !== 'all') {
+        query = query.eq('entity_type', filters.entityType);
+      }
+      if (filters?.staffId && filters.staffId !== 'all') {
+        query = query.eq('changed_by', filters.staffId);
+      }
+      if (filters?.dateFrom) {
+        const start = new Date(`${filters.dateFrom}T00:00:00`);
+        if (!isNaN(start.getTime())) query = query.gte('changed_at', start.toISOString());
+      }
+      if (filters?.dateTo) {
+        const end = new Date(`${filters.dateTo}T23:59:59.999`);
+        if (!isNaN(end.getTime())) query = query.lte('changed_at', end.toISOString());
+      }
+
+      const { data: logs, error } = await query;
+      if (error) throw new Error(error.message);
+      const batch = (logs || []) as StatusHistory[];
+      rows.push(...batch);
+      if (batch.length < batchSize) break;
+      from += batchSize;
     }
 
-    const { data: logs, error } = await query;
-    if (error) throw new Error(error.message);
-    const rows = (logs || []) as StatusHistory[];
     if (rows.length === 0) return [];
 
-    // Resolve staff names & entity codes in batch (zero N+1)
+    // Resolve staff names & entity codes in bounded chunks (zero N+1, safe past 1,000 rows)
+    const fetchInChunks = async <T extends Record<string, unknown>>(
+      table: string,
+      cols: string,
+      ids: string[]
+    ): Promise<T[]> => {
+      const out: T[] = [];
+      for (let i = 0; i < ids.length; i += 200) {
+        const slice = ids.slice(i, i + 200);
+        const { data } = await this.sb.from(table).select(cols).in('id', slice);
+        if (data) out.push(...(data as unknown as T[]));
+      }
+      return out;
+    };
+
     const staffIds = Array.from(new Set(rows.map((r) => r.changed_by).filter(Boolean)));
     const parcelIds = Array.from(new Set(rows.filter((r) => r.entity_type === 'parcel').map((r) => r.entity_id)));
     const boxIds = Array.from(new Set(rows.filter((r) => r.entity_type === 'box').map((r) => r.entity_id)));
     const courierIds = Array.from(new Set(rows.filter((r) => r.entity_type === 'courier').map((r) => r.entity_id)));
     const custIds = Array.from(new Set(rows.filter((r) => r.entity_type === 'customer').map((r) => r.entity_id)));
 
-    const [
-      { data: staffData },
-      { data: parcelData },
-      { data: boxData },
-      { data: courierData },
-      { data: custData },
-    ] = await Promise.all([
-      staffIds.length > 0
-        ? this.sb.from('staff_users').select('id, name').in('id', staffIds)
-        : Promise.resolve({ data: [] }),
-      parcelIds.length > 0
-        ? this.sb.from('parcels').select('id, parcel_code').in('id', parcelIds)
-        : Promise.resolve({ data: [] }),
-      boxIds.length > 0
-        ? this.sb.from('boxes').select('id, box_code').in('id', boxIds)
-        : Promise.resolve({ data: [] }),
-      courierIds.length > 0
-        ? this.sb.from('couriers').select('id, courier_code, truck_no').in('id', courierIds)
-        : Promise.resolve({ data: [] }),
-      custIds.length > 0
-        ? this.sb.from('customers').select('id, name, code').in('id', custIds)
-        : Promise.resolve({ data: [] }),
+    const [staffData, parcelData, boxData, courierData, custData] = await Promise.all([
+      staffIds.length > 0 ? fetchInChunks<{ id: string; name: string }>('staff_users', 'id, name', staffIds) : Promise.resolve([]),
+      parcelIds.length > 0 ? fetchInChunks<{ id: string; parcel_code: string }>('parcels', 'id, parcel_code', parcelIds) : Promise.resolve([]),
+      boxIds.length > 0 ? fetchInChunks<{ id: string; box_code: string }>('boxes', 'id, box_code', boxIds) : Promise.resolve([]),
+      courierIds.length > 0 ? fetchInChunks<{ id: string; courier_code: string; truck_no: string }>('couriers', 'id, courier_code, truck_no', courierIds) : Promise.resolve([]),
+      custIds.length > 0 ? fetchInChunks<{ id: string; name: string; code: string }>('customers', 'id, name, code', custIds) : Promise.resolve([]),
     ]);
 
-    const staffMap = new Map<string, string>((staffData || []).map((s) => [s.id as string, s.name as string]));
-    const parcelMap = new Map<string, string>((parcelData || []).map((p) => [p.id as string, p.parcel_code as string]));
-    const boxMap = new Map<string, string>((boxData || []).map((b) => [b.id as string, b.box_code as string]));
+    const staffMap = new Map<string, string>(staffData.map((s) => [s.id, s.name]));
+    const parcelMap = new Map<string, string>(parcelData.map((p) => [p.id, p.parcel_code]));
+    const boxMap = new Map<string, string>(boxData.map((b) => [b.id, b.box_code]));
     const courierMap = new Map<string, string>(
-      (courierData || []).map((c) => [c.id as string, `Truck ${c.truck_no} (${c.courier_code})`])
+      courierData.map((c) => [c.id, `Truck ${c.truck_no} (${c.courier_code})`])
     );
     const custMap = new Map<string, string>(
-      (custData || []).map((c) => [c.id as string, `${c.name} (${c.code})`])
+      custData.map((c) => [c.id, `${c.name} (${c.code})`])
     );
 
     return rows.map((r) => {
@@ -2828,215 +2847,56 @@ export class SupabaseRepository implements IRepository {
     if (cached) return cached;
 
     return dataQueryCache.dedupe(cacheKey, async () => {
-      // 1 SINGLE parallel roundtrip using nested selects (zero photos signed, zero waterfalls!)
-      const [{ data: rawParcels, error: pErr }, { data: rawActiveCouriers, error: cErr }, { data: rawInTransitBoxes }] =
+      // Server-side Postgres KPI aggregation across ALL rows (zero 1,000-row cap, zero photo signing!)
+      // paired in parallel with compact activeCouriers list (draft/in_transit trucks only).
+      const [{ data: kpiData, error: kpiErr }, { data: rawActiveCouriers, error: cErr }] =
         await Promise.all([
-          this.sb.from('parcels').select(SELECT_PARCEL_BASE),
+          this.sb.rpc('rpc_admin_kpis', {
+            p_from_date: dateRange?.from || null,
+            p_to_date: dateRange?.to || null,
+            p_tz_offset_minutes: new Date().getTimezoneOffset(),
+          }),
           this.sb
             .from('couriers')
             .select(SELECT_COURIER_BASE)
             .in('status', ['draft', 'in_transit'])
             .order('created_at', { ascending: false }),
-          this.sb.from('boxes').select('id').eq('status', 'in_transit'),
         ]);
 
-      if (pErr) throw new Error(pErr.message);
+      if (kpiErr) throw new Error(kpiErr.message);
       if (cErr) throw new Error(cErr.message);
 
       const emptySigned = new Map<string, string>();
-      const parcels = ((rawParcels || []) as unknown as RawNestedParcel[]).map((r) =>
-        this.mapNestedParcelSync(r, 'none', emptySigned)
-      );
       const activeCouriers = ((rawActiveCouriers || []) as unknown as RawNestedCourier[]).map((r) =>
         this.mapNestedCourierSync(r, 'none', emptySigned)
       );
-      const boxes = ((rawInTransitBoxes || []) as Array<{ id: string }>).map((b) => ({
-        ...b,
-        status: 'in_transit' as const,
-      }));
-      const customerMap = new Map<string, { id: string; name: string; code: string }>();
-      for (const p of parcels) {
-        if (p.customer) {
-          customerMap.set(p.customer.id, {
-            id: p.customer.id,
-            name: p.customer.name,
-            code: p.customer.code,
-          });
-        }
-      }
 
-    const from = dateRange?.from;
-    const to = dateRange?.to;
+      const k = (kpiData || {}) as Partial<AdminKPIData>;
 
-    const inRangeParcels = parcels.filter((p) => {
-      const d = formatLocalDate(p.received_at);
-      if (from && d < from) return false;
-      if (to && d > to) return false;
-      return true;
-    });
-
-    let intakePieces = 0;
-    let intakeWeightKg = 0;
-    let storedParcelsCount = 0;
-    let storedPieces = 0;
-    let storedWeightKg = 0;
-    let inTransitParcelsCount = 0;
-    let inTransitWeightKg = 0;
-    let deliveredParcelsCount = 0;
-    let deliveredPieces = 0;
-    let deliveredWeightKg = 0;
-    let toBeReturnedCount = 0;
-    let toBeReturnedPieces = 0;
-    let toBeReturnedWeightKg = 0;
-    let returnedCount = 0;
-    let returnedPieces = 0;
-    let returnedWeightKg = 0;
-
-    const trendMap = new Map<string, DailyVolumeTrend>();
-    const custAgg = new Map<string, { parcelsCount: number; piecesCount: number; totalWeightKg: number }>();
-
-    // 1. LIVE "Right now" KPIs (Warehouse Stock & In Transit) — NEVER affected by date filter!
-    for (const p of parcels) {
-      if (p.status === 'to_be_returned' || p.status === 'returned') continue;
-      const qty = p.total_qty || 0;
-      const totalWeight = p.total_weight_kg || 0;
-
-      if ((p.breakdown?.stored_qty ?? 0) > 0) {
-        storedParcelsCount += 1;
-        storedPieces += p.breakdown.stored_qty;
-        let w = 0;
-        if (p.items && p.items.length > 0) {
-          for (const it of p.items) {
-            const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
-            w += (it.stored_qty || 0) * unitW;
-          }
-        }
-        if (w === 0 && qty > 0) {
-          w = totalWeight * (p.breakdown.stored_qty / qty);
-        }
-        storedWeightKg += w;
-      }
-      if ((p.breakdown?.in_transit_qty ?? 0) > 0 || p.status === 'in_transit') {
-        inTransitParcelsCount += 1;
-        let w = 0;
-        if (p.items && p.items.length > 0) {
-          for (const it of p.items) {
-            const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
-            w += (it.in_transit_qty || 0) * unitW;
-          }
-        }
-        if (w === 0 && qty > 0) {
-          const transitQty = p.breakdown?.in_transit_qty || qty;
-          w = totalWeight * (transitQty / qty);
-        }
-        inTransitWeightKg += w;
-      }
-    }
-
-    // 2. Date-filtered Period KPIs (Intake, Delivered, Returned, Trends, Top Customers)
-    for (const p of inRangeParcels) {
-      const qty = p.total_qty || 0;
-      const weight = p.total_weight_kg || 0;
-      intakePieces += qty;
-      intakeWeightKg += weight;
-
-      const d = formatLocalDate(p.received_at);
-      if (d) {
-        const dt = new Date(`${d}T12:00:00`);
-        const displayDate = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        const cur = trendMap.get(d) || {
-          date: d,
-          displayDate,
-          pieces: 0,
-          weightKg: 0,
-          lotsCount: 0,
-          deliveredPieces: 0,
-          deliveredWeightKg: 0,
-          deliveredLotsCount: 0,
-          returnedPieces: 0,
-          returnedWeightKg: 0,
-          returnedCount: 0,
-        };
-        cur.pieces += qty;
-        cur.weightKg = Number((cur.weightKg + weight).toFixed(2));
-        cur.lotsCount += 1;
-        if (p.status === 'delivered') {
-          cur.deliveredPieces = (cur.deliveredPieces || 0) + qty;
-          cur.deliveredWeightKg = Number(((cur.deliveredWeightKg || 0) + weight).toFixed(2));
-          cur.deliveredLotsCount = (cur.deliveredLotsCount || 0) + 1;
-        }
-        if (p.status === 'to_be_returned' || p.status === 'returned') {
-          cur.returnedPieces = (cur.returnedPieces || 0) + qty;
-          cur.returnedWeightKg = Number(((cur.returnedWeightKg || 0) + weight).toFixed(2));
-          cur.returnedCount = (cur.returnedCount || 0) + 1;
-        }
-        trendMap.set(d, cur);
-      }
-
-      const ca = custAgg.get(p.customer_id) || { parcelsCount: 0, piecesCount: 0, totalWeightKg: 0 };
-      ca.parcelsCount += 1;
-      ca.piecesCount += qty;
-      ca.totalWeightKg = Number((ca.totalWeightKg + weight).toFixed(2));
-      custAgg.set(p.customer_id, ca);
-
-      if (p.status === 'to_be_returned') {
-        toBeReturnedCount += 1;
-        toBeReturnedPieces += qty;
-        toBeReturnedWeightKg += weight;
-      } else if (p.status === 'returned') {
-        returnedCount += 1;
-        returnedPieces += qty;
-        returnedWeightKg += weight;
-      } else {
-        if ((p.breakdown?.delivered_qty ?? 0) > 0 || p.status === 'delivered') {
-          deliveredParcelsCount += 1;
-          deliveredPieces += p.breakdown?.delivered_qty || qty;
-          const ratio = qty > 0 ? (p.breakdown?.delivered_qty || qty) / qty : 1;
-          deliveredWeightKg += weight * ratio;
-        }
-      }
-    }
-
-    const dailyTrends = Array.from(trendMap.values()).sort((a, b) => a.date.localeCompare(b.date));
-    const topCustomers = Array.from(custAgg.entries())
-      .map(([cid, agg]) => {
-        const c = customerMap.get(cid);
-        return {
-          id: cid,
-          name: c?.name || 'Customer',
-          code: c?.code || '',
-          ...agg,
-        };
-      })
-      .sort((a, b) => b.totalWeightKg - a.totalWeightKg)
-      .slice(0, 5);
-
-    const inTransitBoxesCount = boxes.filter((b) => b.status === 'in_transit').length;
-
-    return {
-      intakeCount: inRangeParcels.length,
-      intakePieces,
-      intakeWeightKg: Number(intakeWeightKg.toFixed(2)),
-      storedParcelsCount,
-      storedPieces,
-      storedWeightKg: Number(storedWeightKg.toFixed(2)),
-      inTransitParcelsCount,
-      inTransitBoxesCount,
-      inTransitWeightKg: Number(inTransitWeightKg.toFixed(2)),
-      activeTrucksCount: activeCouriers.filter((c) => c.status === 'in_transit').length,
-      deliveredParcelsCount,
-      deliveredPieces,
-      deliveredWeightKg: Number(deliveredWeightKg.toFixed(2)),
-      toBeReturnedCount,
-      toBeReturnedPieces,
-      toBeReturnedWeightKg: Number(toBeReturnedWeightKg.toFixed(2)),
-      returnedCount,
-      returnedPieces,
-      returnedWeightKg: Number(returnedWeightKg.toFixed(2)),
-      dailyTrends,
-      topCustomers,
-      activeCouriers,
-    };
+      return {
+        intakeCount: toNum(k.intakeCount),
+        intakePieces: toNum(k.intakePieces),
+        intakeWeightKg: Number(toNum(k.intakeWeightKg).toFixed(2)),
+        storedParcelsCount: toNum(k.storedParcelsCount),
+        storedPieces: toNum(k.storedPieces),
+        storedWeightKg: Number(toNum(k.storedWeightKg).toFixed(2)),
+        inTransitParcelsCount: toNum(k.inTransitParcelsCount),
+        inTransitBoxesCount: toNum(k.inTransitBoxesCount),
+        inTransitWeightKg: Number(toNum(k.inTransitWeightKg).toFixed(2)),
+        activeTrucksCount: toNum(k.activeTrucksCount),
+        deliveredParcelsCount: toNum(k.deliveredParcelsCount),
+        deliveredPieces: toNum(k.deliveredPieces),
+        deliveredWeightKg: Number(toNum(k.deliveredWeightKg).toFixed(2)),
+        toBeReturnedCount: toNum(k.toBeReturnedCount),
+        toBeReturnedPieces: toNum(k.toBeReturnedPieces),
+        toBeReturnedWeightKg: Number(toNum(k.toBeReturnedWeightKg).toFixed(2)),
+        returnedCount: toNum(k.returnedCount),
+        returnedPieces: toNum(k.returnedPieces),
+        returnedWeightKg: Number(toNum(k.returnedWeightKg).toFixed(2)),
+        dailyTrends: Array.isArray(k.dailyTrends) ? (k.dailyTrends as DailyVolumeTrend[]) : [],
+        topCustomers: Array.isArray(k.topCustomers) ? k.topCustomers : [],
+        activeCouriers,
+      };
     });
   }
 
