@@ -641,11 +641,43 @@ async function runTests() {
   }
   console.assert(caughtOwnerModifyError, 'Secondary admin cannot modify System Owner account');
 
+  // Secondary admin CANNOT create another Admin account
+  let caughtCreateAdminError = false;
+  try {
+    await repo.createStaffUser({
+      email: 'rogue_admin@skcargo.com',
+      name: 'Rogue Admin',
+      role: 'admin',
+      password: 'password123',
+    });
+  } catch (err: unknown) {
+    caughtCreateAdminError = true;
+  }
+  console.assert(caughtCreateAdminError, 'Secondary admin must NOT be able to create Admin accounts');
+
+  // Owner creates a second peer admin; Tommy (non-owner admin) CANNOT change peer admin password/profile
+  await repo.login('yethiha@skcargo.com', 'admin123');
+  const peerAdmin = await repo.createStaffUser({
+    email: 'peer_admin@skcargo.com',
+    name: 'Peer Admin',
+    role: 'admin',
+    password: 'password123',
+  });
+  await repo.login('intern@skcargo.com', 'secret_password');
+  let caughtPeerCredError = false;
+  try {
+    await repo.updateStaffUser(peerAdmin.id, { password: 'hijacked_password' });
+  } catch (err: unknown) {
+    caughtPeerCredError = true;
+  }
+  console.assert(caughtPeerCredError, 'Secondary admin must NOT be able to change peer Admin credentials');
+
   // Owner logs back in and cleans up
   await repo.login('yethiha@skcargo.com', 'admin123');
   const ownersStaffList = await repo.getStaffUsers();
   console.assert(ownersStaffList.some((u) => u.is_owner), 'System Owner must see owner account in staff list');
 
+  await repo.deleteStaffUser(peerAdmin.id);
   await repo.deleteStaffUser(newStaff.id);
   const staffUsers = await repo.getStaffUsers();
   console.assert(!staffUsers.some((u) => u.id === newStaff.id), 'Deleted staff should not exist');

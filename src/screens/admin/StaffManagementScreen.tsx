@@ -55,7 +55,7 @@ export const StaffManagementScreen: React.FC = () => {
     setEmail('');
     setName('');
     setRole('staff');
-    setPassword('staff123');
+    setPassword('');
     setIsActive(true);
     setFormError(null);
     setIsCreateModalOpen(true);
@@ -75,8 +75,13 @@ export const StaffManagementScreen: React.FC = () => {
     e.preventDefault();
     const trimmedEmail = email.trim().toLowerCase();
     const trimmedName = name.trim();
+    const trimmedPassword = password.trim();
     if (!trimmedEmail || !trimmedName) {
       setFormError('Email Address and Display Name are required.');
+      return;
+    }
+    if (trimmedPassword.length < 8) {
+      setFormError('Password must be at least 8 characters.');
       return;
     }
     setIsSubmitting(true);
@@ -85,8 +90,8 @@ export const StaffManagementScreen: React.FC = () => {
       await repository.createStaffUser({
         email: trimmedEmail,
         name: trimmedName,
-        role,
-        password: password.trim() || 'staff123',
+        role: currentUserIsOwner ? role : 'staff',
+        password: trimmedPassword,
       });
       setIsCreateModalOpen(false);
       await loadStaff();
@@ -105,14 +110,19 @@ export const StaffManagementScreen: React.FC = () => {
       setFormError('Display Name cannot be empty.');
       return;
     }
+    const trimmedPassword = password.trim();
+    if (trimmedPassword.length > 0 && trimmedPassword.length < 8) {
+      setFormError('New password must be at least 8 characters.');
+      return;
+    }
     setIsSubmitting(true);
     setFormError(null);
     try {
       await repository.updateStaffUser(editingStaff.id, {
         email: email.trim().toLowerCase() || undefined,
         name: name.trim(),
-        role,
-        password: password.trim() ? password.trim() : undefined,
+        role: currentUserIsOwner ? role : editingStaff.role,
+        password: trimmedPassword || undefined,
         is_active: isActive,
       });
       setEditingStaff(null);
@@ -125,13 +135,11 @@ export const StaffManagementScreen: React.FC = () => {
     }
   };
 
-  const currentUserIsOwner = Boolean(
-    currentUser?.is_owner || currentUser?.email?.toLowerCase() === 'yethiha@skcargo.com'
-  );
+  const currentUserIsOwner = Boolean(currentUser?.is_owner);
 
   // Other admins CANNOT see the owner account in the staff page
   const visibleStaffList = staffList.filter((staff) => {
-    const isStaffOwner = Boolean(staff.is_owner || staff.email?.toLowerCase() === 'yethiha@skcargo.com');
+    const isStaffOwner = Boolean(staff.is_owner);
     if (!currentUserIsOwner && isStaffOwner) {
       return false;
     }
@@ -197,8 +205,9 @@ export const StaffManagementScreen: React.FC = () => {
           {visibleStaffList.map((staff) => {
             const isSelf = staff.id === currentUser?.id;
             const isAdmin = staff.role === 'admin';
-            const isOwner = Boolean(staff.is_owner || staff.email?.toLowerCase() === 'yethiha@skcargo.com');
+            const isOwner = Boolean(staff.is_owner);
             const isActiveAccount = staff.is_active !== false;
+            const canEditThisStaff = currentUserIsOwner || isSelf || !isAdmin;
 
             return (
               <div
@@ -268,13 +277,19 @@ export const StaffManagementScreen: React.FC = () => {
                 </div>
 
                 <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <button
-                    onClick={() => handleOpenEdit(staff)}
-                    className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold transition-colors flex items-center gap-1 min-h-[34px]"
-                  >
-                    <Edit2 className="w-3.5 h-3.5" />
-                    <span>Edit</span>
-                  </button>
+                  {canEditThisStaff ? (
+                    <button
+                      onClick={() => handleOpenEdit(staff)}
+                      className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold transition-colors flex items-center gap-1 min-h-[34px]"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                      <span>Edit</span>
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-slate-400 dark:text-slate-500 py-1.5">
+                      Owner managed
+                    </span>
+                  )}
                 </div>
               </div>
             );
@@ -340,24 +355,34 @@ export const StaffManagementScreen: React.FC = () => {
                 </label>
                 <div className="relative">
                   <select
-                    value={role}
+                    value={currentUserIsOwner ? role : 'staff'}
                     onChange={(e) => setRole(e.target.value as 'staff' | 'admin')}
-                    className="w-full appearance-none pl-3 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] cursor-pointer"
+                    disabled={!currentUserIsOwner}
+                    className="w-full appearance-none pl-3 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-slate-100 disabled:opacity-60 focus:outline-none focus:border-[#1E75BB] cursor-pointer"
                   >
                     <option value="staff">{strings.auth.roleStaff}</option>
-                    <option value="admin">{strings.auth.roleAdmin}</option>
+                    {currentUserIsOwner && (
+                      <option value="admin">{strings.auth.roleAdmin}</option>
+                    )}
                   </select>
                   <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 </div>
+                {!currentUserIsOwner && (
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    Only the System Owner can create Administrator accounts.
+                  </p>
+                )}
               </div>
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  {strings.admin.passwordLabel}
+                  {strings.admin.passwordLabel} *
                 </label>
                 <input
                   type="password"
-                  placeholder="Temporary password (default: staff123)"
+                  required
+                  minLength={8}
+                  placeholder="Minimum 8 characters"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-slate-100"
@@ -446,10 +471,9 @@ export const StaffManagementScreen: React.FC = () => {
                   {strings.admin.roleLabel}
                 </label>
                 {(() => {
-                  const isEditingOwner = Boolean(editingStaff.is_owner || editingStaff.email?.toLowerCase() === 'yethiha@skcargo.com');
-                  const currentUserIsOwner = Boolean(currentUser?.is_owner || currentUser?.email?.toLowerCase() === 'yethiha@skcargo.com');
+                  const isEditingOwner = Boolean(editingStaff.is_owner);
                   const isSelf = editingStaff.id === currentUser?.id;
-                  const canEditRole = !isSelf && !isEditingOwner && (currentUserIsOwner || editingStaff.role !== 'admin');
+                  const canEditRole = currentUserIsOwner && !isSelf && !isEditingOwner;
 
                   return (
                     <>
@@ -461,7 +485,9 @@ export const StaffManagementScreen: React.FC = () => {
                           className="w-full appearance-none pl-3 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-slate-100 disabled:opacity-50 focus:outline-none focus:border-[#1E75BB] cursor-pointer"
                         >
                           <option value="staff">{strings.auth.roleStaff}</option>
-                          <option value="admin">{strings.auth.roleAdmin}</option>
+                          {(currentUserIsOwner || editingStaff.role === 'admin') && (
+                            <option value="admin">{strings.auth.roleAdmin}</option>
+                          )}
                         </select>
                         <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                       </div>
@@ -475,8 +501,8 @@ export const StaffManagementScreen: React.FC = () => {
                           You cannot change your own admin role.
                         </p>
                       )}
-                      {!isEditingOwner && !isSelf && !currentUserIsOwner && editingStaff.role === 'admin' && (
-                        <p className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold mt-1">
+                      {!isEditingOwner && !isSelf && !currentUserIsOwner && (
+                        <p className="text-[10px] text-slate-400 mt-1">
                           Only the System Owner can change administrator roles.
                         </p>
                       )}
@@ -491,7 +517,8 @@ export const StaffManagementScreen: React.FC = () => {
                 </label>
                 <input
                   type="password"
-                  placeholder="Enter new password"
+                  minLength={8}
+                  placeholder="Enter new password (min 8 characters)"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-slate-100"
@@ -499,7 +526,7 @@ export const StaffManagementScreen: React.FC = () => {
               </div>
 
               {(() => {
-                const isEditingOwner = Boolean(editingStaff.is_owner || editingStaff.email?.toLowerCase() === 'yethiha@skcargo.com');
+                const isEditingOwner = Boolean(editingStaff.is_owner);
                 const isSelf = editingStaff.id === currentUser?.id;
                 const canToggleActive = !isSelf && !isEditingOwner && (currentUserIsOwner || editingStaff.role !== 'admin');
 
@@ -523,7 +550,7 @@ export const StaffManagementScreen: React.FC = () => {
               })()}
 
               {(() => {
-                const isEditingOwner = Boolean(editingStaff.is_owner || editingStaff.email?.toLowerCase() === 'yethiha@skcargo.com');
+                const isEditingOwner = Boolean(editingStaff.is_owner);
                 const isSelf = editingStaff.id === currentUser?.id;
                 const canDelete = !isSelf && !isEditingOwner && (currentUserIsOwner || editingStaff.role !== 'admin');
 

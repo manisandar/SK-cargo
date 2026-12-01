@@ -165,6 +165,12 @@ export class LocalRepository implements IRepository {
       throw new Error(`Account "${email || username}" already exists.`);
     }
 
+    const rawActor = this.currentUserId ? await db.staff_users.get(this.currentUserId) : null;
+    const actor = rawActor ? this.enrichUser(rawActor) : null;
+    if (input.role === 'admin' && actor && !actor.is_owner) {
+      throw new Error('Permission denied: Only the System Owner can create Administrator accounts.');
+    }
+
     const newUser: StaffUser = {
       id: crypto.randomUUID(),
       email: email || username,
@@ -201,13 +207,17 @@ export class LocalRepository implements IRepository {
       }
     }
 
-    // 2. Peer Admin Protection: Only the Owner can demote or deactivate other Admins
-    if (user.role === 'admin') {
-      if (input.role === 'staff' && actor && !actor.is_owner) {
-        throw new Error('Permission denied: Only the System Owner can demote an Administrator.');
+    // 2. Non-owner Admin Protection: Only System Owner can edit peer Admins or promote to Admin
+    if (actor && !actor.is_owner) {
+      const isSelf = user.id === actor.id;
+      if (user.role === 'admin' && !isSelf) {
+        throw new Error('Permission denied: Only the System Owner can modify Administrator accounts.');
       }
-      if (input.is_active === false && actor && !actor.is_owner) {
-        throw new Error('Permission denied: Only the System Owner can deactivate an Administrator.');
+      if (input.role && input.role !== user.role) {
+        throw new Error('Permission denied: Only the System Owner can change Administrator roles.');
+      }
+      if (isSelf && typeof input.is_active === 'boolean' && input.is_active !== user.is_active) {
+        throw new Error('Permission denied: You cannot deactivate your own Administrator account.');
       }
     }
 

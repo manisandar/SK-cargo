@@ -61,7 +61,6 @@ import {
 } from '../utils/inMemoryCache';
 
 const STORAGE_BUCKET = 'parcel-photos';
-const OWNER_EMAIL = 'yethiha@skcargo.com';
 const SIGNED_URL_EXPIRY_SEC = 3600; // 1 hour expiry (reused in memory for 50 min)
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB hard guard (client compresses to <= 250 KB)
 const MAX_PHOTOS_PER_PARCEL = 12;
@@ -251,10 +250,9 @@ export class SupabaseRepository implements IRepository {
   }
 
   private enrichUser(user: StaffUser): StaffUser {
-    const isOwner = Boolean(user.is_owner || user.email?.toLowerCase() === OWNER_EMAIL);
     return {
       ...user,
-      is_owner: isOwner,
+      is_owner: Boolean(user.is_owner),
     };
   }
 
@@ -471,26 +469,6 @@ export class SupabaseRepository implements IRepository {
     });
 
     if (error || data?.error) {
-      // Fallback for non-password/non-email profile updates if Edge Function isn't deployed yet
-      const needsAuthChange = Boolean(input.password && input.password.trim());
-      if (!needsAuthChange) {
-        const updates: Record<string, unknown> = {};
-        if (input.name) updates.name = input.name.trim();
-        if (input.role) updates.role = input.role;
-        if (typeof input.is_active === 'boolean') updates.is_active = input.is_active;
-
-        const { data: fallbackData, error: fallbackErr } = await this.sb
-          .from('staff_users')
-          .update(updates)
-          .eq('id', id)
-          .select(COLS.STAFF)
-          .single();
-
-        if (!fallbackErr && fallbackData) {
-          this.markResourcesStale(['staff']);
-          return this.enrichUser(fallbackData as StaffUser);
-        }
-      }
       throw new Error(data?.error || error?.message || 'Failed to update staff account.');
     }
 
@@ -709,48 +687,27 @@ export class SupabaseRepository implements IRepository {
   async mergeCustomers(
     sourceCustomerId: string,
     targetCustomerId: string,
-    userId: string
+    _userId: string
   ): Promise<CustomerMergeResult> {
     if (sourceCustomerId === targetCustomerId) {
       throw new Error('Source and target customers must be different.');
     }
 
-    const [source, target] = await Promise.all([
-      this.getCustomerById(sourceCustomerId),
-      this.getCustomerById(targetCustomerId),
-    ]);
-    if (!source || !target) throw new Error('Customer not found.');
-
-    const { data: movedParcels, error: mpErr } = await this.sb
-      .from('parcels')
-      .update({ customer_id: targetCustomerId })
-      .eq('customer_id', sourceCustomerId)
-      .select('id');
-    if (mpErr) throw new Error(mpErr.message);
-
-    const { data: movedSubs, error: msErr } = await this.sb
-      .from('customer_sub_names')
-      .update({ customer_id: targetCustomerId })
-      .eq('customer_id', sourceCustomerId)
-      .select('id');
-    if (msErr) throw new Error(msErr.message);
-
-    await this.sb.from('customers').delete().eq('id', sourceCustomerId);
-
-    await this.logStatusChange({
-      entity_type: 'customer',
-      entity_id: targetCustomerId,
-      from_status: null,
-      to_status: 'merged',
-      note: `Merged customer ${source.name} (${source.code}) into ${target.name} (${target.code})`,
-      changed_by: userId,
+    const { data, error } = await this.sb.rpc('rpc_merge_customers', {
+      p_source_customer_id: sourceCustomerId,
+      p_target_customer_id: targetCustomerId,
     });
+    if (error) throw new Error(error.message);
 
+    const target = await this.getCustomerById(targetCustomerId);
+    if (!target) throw new Error('Target customer not found.');
+
+    const res = (data || {}) as { parcels_moved_count?: number; sub_names_moved_count?: number };
     this.markResourcesStale(['customers', 'parcels', 'boxes', 'couriers', 'kpi']);
     return {
       targetCustomer: target,
-      parcelsMovedCount: (movedParcels || []).length,
-      subNamesMovedCount: (movedSubs || []).length,
+      parcelsMovedCount: toNum(res.parcels_moved_count),
+      subNamesMovedCount: toNum(res.sub_names_moved_count),
     };
   }
 
@@ -1373,38 +1330,15 @@ export class SupabaseRepository implements IRepository {
   async updateParcelStatus(
     parcelId: string,
     toStatus: ParcelStatus,
-    userId: string,
+    _userId: string,
     note?: string
   ): Promise<ParcelWithDetails> {
-    const existing = await this.getParcelById(parcelId);
-    if (!existing) throw new Error('Parcel not found');
-
-    if (toStatus === 'to_be_returned' || toStatus === 'returned') {
-      if (
-        existing.status !== 'stored' &&
-        existing.status !== 'to_be_returned' &&
-        existing.status !== 'returned'
-      ) {
-        throw new Error('Only parcels in stored warehouse status can be marked as returned.');
-      }
-      if (existing.breakdown.packed_qty > 0 || existing.breakdown.in_transit_qty > 0) {
-        throw new Error(
-          'Cannot return parcel while items are packed in a Big Box or on a truck. Unpack them first.'
-        );
-      }
-    }
-
-    const { error } = await this.sb.from('parcels').update({ status: toStatus }).eq('id', parcelId);
-    if (error) throw new Error(error.message);
-
-    await this.logStatusChange({
-      entity_type: 'parcel',
-      entity_id: parcelId,
-      from_status: existing.status,
-      to_status: toStatus,
-      note: note || null,
-      changed_by: userId,
+    const { error } = await this.sb.rpc('rpc_admin_set_parcel_return_status', {
+      p_parcel_id: parcelId,
+      p_to_status: toStatus,
+      p_note: note || null,
     });
+    if (error) throw new Error(error.message);
 
     this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
@@ -1998,79 +1932,25 @@ export class SupabaseRepository implements IRepository {
     parcelId: string,
     parcelItemId: string,
     qty: number,
-    userId: string
+    _userId: string
   ): Promise<void> {
-    // 1-RTT lightweight availability check (zero customers, photos, or full parcel hydration!)
-    const [
-      { data: box, error: bErr },
-      { data: parcelRow, error: pErr },
-      { data: itemRow, error: itErr },
-      { data: itemBoxRows },
-      { data: itemLooseRows },
-    ] = await Promise.all([
-      this.sb.from('boxes').select('id, box_code, status, courier_id').eq('id', boxId).maybeSingle(),
-      this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
-      this.sb.from('parcel_items').select('id, qty').eq('id', parcelItemId).maybeSingle(),
-      this.sb.from('box_items').select('id, box_id, qty').eq('parcel_item_id', parcelItemId),
-      this.sb.from('courier_loose_items').select('qty').eq('parcel_item_id', parcelItemId),
-    ]);
-
-    if (bErr) throw new Error(bErr.message);
-    if (!box) throw new Error('Big box not found');
-    if (box.courier_id || box.status !== 'active') {
-      throw new Error('Cannot modify a big box while loaded on a courier truck. Unload it from the courier first.');
-    }
-
-    if (pErr) throw new Error(pErr.message);
-    if (!parcelRow) throw new Error('Parcel not found');
-    if (itErr) throw new Error(itErr.message);
-    if (!itemRow) throw new Error('Package item not found');
-
-    const isReturned = parcelRow.status === 'to_be_returned' || parcelRow.status === 'returned';
-    const allocatedInBoxes = (itemBoxRows || []).reduce((s, r) => s + toNum(r.qty), 0);
-    const allocatedLoose = (itemLooseRows || []).reduce((s, r) => s + toNum(r.qty), 0);
-    const storedQty = isReturned ? 0 : Math.max(0, toNum(itemRow.qty) - (allocatedInBoxes + allocatedLoose));
-
-    if (qty <= 0 || qty > storedQty) {
-      throw new Error(`Invalid quantity. Available in storage: ${storedQty} pcs`);
-    }
-
-    const existing = (itemBoxRows || []).find((r) => r.box_id === boxId);
-    if (existing) {
-      const { error } = await this.sb
-        .from('box_items')
-        .update({ qty: toNum(existing.qty) + qty })
-        .eq('id', existing.id);
-      if (error) throw new Error(error.message);
-    } else {
-      const { error } = await this.sb.from('box_items').insert({
-        box_id: boxId,
-        parcel_id: parcelId,
-        parcel_item_id: parcelItemId,
-        qty,
-      });
-      if (error) throw new Error(error.message);
-    }
-
-    await this.syncParcelStatusesBatch([parcelId], userId, `Packed ${qty} pcs into ${box.box_code}`);
+    // 1 SINGLE atomic, row-locked Postgres RPC (validates box lock, prevents over-allocation, updates parcel status & audit log!)
+    const { error } = await this.sb.rpc('rpc_pack_item_to_box', {
+      p_box_id: boxId,
+      p_parcel_id: parcelId,
+      p_parcel_item_id: parcelItemId,
+      p_qty: qty,
+    });
+    if (error) throw new Error(error.message);
     this.markResourcesStale(['boxes', 'parcels', 'kpi']);
   }
 
-  async removeParcelItemPiecesFromBox(boxId: string, boxItemId: string, userId: string): Promise<void> {
-    const [{ data: box, error: bErr }, { data: row }] = await Promise.all([
-      this.sb.from('boxes').select('id, box_code, status, courier_id').eq('id', boxId).maybeSingle(),
-      this.sb.from('box_items').select('id, parcel_id, qty').eq('id', boxItemId).maybeSingle(),
-    ]);
-    if (bErr) throw new Error(bErr.message);
-    if (!box) throw new Error('Big box not found');
-    if (box.courier_id || box.status !== 'active') {
-      throw new Error('Cannot modify a big box while loaded on a courier truck. Unload it from the courier first.');
-    }
-
-    if (!row) return;
-    const { error } = await this.sb.from('box_items').delete().eq('id', boxItemId);
+  async removeParcelItemPiecesFromBox(boxId: string, boxItemId: string, _userId: string): Promise<void> {
+    const { error } = await this.sb.rpc('rpc_unpack_item_from_box', {
+      p_box_id: boxId,
+      p_box_item_id: boxItemId,
+    });
     if (error) throw new Error(error.message);
-    await this.syncParcelStatusesBatch([row.parcel_id as string], userId, `Unpacked ${row.qty} pcs from ${box.box_code}`);
     this.markResourcesStale(['boxes', 'parcels', 'kpi']);
   }
 
@@ -2585,167 +2465,47 @@ export class SupabaseRepository implements IRepository {
     parcelId: string,
     parcelItemId: string,
     qty: number,
-    userId: string
+    _userId: string
   ): Promise<void> {
-    // 1-RTT lightweight availability check (zero customers, photos, or full parcel hydration!)
-    const [
-      { data: courier, error: cErr },
-      { data: parcelRow, error: pErr },
-      { data: itemRow, error: itErr },
-      { data: itemBoxRows },
-      { data: itemLooseRows },
-    ] = await Promise.all([
-      this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
-      this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
-      this.sb.from('parcel_items').select('id, qty').eq('id', parcelItemId).maybeSingle(),
-      this.sb.from('box_items').select('qty').eq('parcel_item_id', parcelItemId),
-      this.sb.from('courier_loose_items').select('id, courier_id, qty').eq('parcel_item_id', parcelItemId),
-    ]);
-
-    if (cErr) throw new Error(cErr.message);
-    if (!courier) throw new Error('Courier not found');
-    if (courier.status !== 'draft') {
-      throw new Error('Can only load cargo while courier is in Loading (draft) status.');
-    }
-    if (pErr) throw new Error(pErr.message);
-    if (!parcelRow) throw new Error('Parcel not found');
-    if (itErr) throw new Error(itErr.message);
-    if (!itemRow) throw new Error('Package item not found');
-
-    const isReturned = parcelRow.status === 'to_be_returned' || parcelRow.status === 'returned';
-    const allocatedInBoxes = (itemBoxRows || []).reduce((s, r) => s + toNum(r.qty), 0);
-    const allocatedLoose = (itemLooseRows || []).reduce((s, r) => s + toNum(r.qty), 0);
-    const storedQty = isReturned ? 0 : Math.max(0, toNum(itemRow.qty) - (allocatedInBoxes + allocatedLoose));
-
-    if (qty <= 0 || qty > storedQty) {
-      throw new Error(`Invalid quantity. Available in storage: ${storedQty} pcs`);
-    }
-
-    const existing = (itemLooseRows || []).find((r) => r.courier_id === courierId);
-    if (existing) {
-      const { error } = await this.sb
-        .from('courier_loose_items')
-        .update({ qty: toNum(existing.qty) + qty })
-        .eq('id', existing.id);
-      if (error) throw new Error(error.message);
-    } else {
-      const { error } = await this.sb.from('courier_loose_items').insert({
-        courier_id: courierId,
-        parcel_id: parcelId,
-        parcel_item_id: parcelItemId,
-        qty,
-      });
-      if (error) throw new Error(error.message);
-    }
-
-    await this.syncParcelStatusesBatch([parcelId], userId, `Loaded ${qty} loose pcs onto ${courier.truck_no}`);
+    // 1 SINGLE atomic, row-locked Postgres RPC (validates draft status, prevents over-allocation, updates parcel status & audit log!)
+    const { error } = await this.sb.rpc('rpc_load_loose_item_to_courier', {
+      p_courier_id: courierId,
+      p_parcel_id: parcelId,
+      p_parcel_item_id: parcelItemId,
+      p_qty: qty,
+    });
+    if (error) throw new Error(error.message);
     this.markResourcesStale(['couriers', 'parcels', 'kpi']);
   }
 
   async removeLooseParcelItemPiecesFromCourier(
     courierId: string,
     itemId: string,
-    userId: string
+    _userId: string
   ): Promise<void> {
-    const [{ data: courier }, { data: row }] = await Promise.all([
-      this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
-      this.sb.from('courier_loose_items').select('id, parcel_id, qty').eq('id', itemId).maybeSingle(),
-    ]);
-    if (!courier) throw new Error('Courier not found');
-    if (courier.status !== 'draft') {
-      throw new Error('Can only unload cargo while courier is in Loading (draft) status.');
-    }
-    if (!row) return;
-
-    const { error } = await this.sb.from('courier_loose_items').delete().eq('id', itemId);
+    const { error } = await this.sb.rpc('rpc_unload_loose_item_from_courier', {
+      p_courier_id: courierId,
+      p_loose_item_id: itemId,
+    });
     if (error) throw new Error(error.message);
-    await this.syncParcelStatusesBatch(
-      [row.parcel_id as string],
-      userId,
-      `Unloaded ${row.qty} loose pcs from ${courier.truck_no}`
-    );
     this.markResourcesStale(['couriers', 'parcels', 'kpi']);
   }
 
   async updateCourierStatus(
     courierId: string,
     toStatus: CourierStatus,
-    userId: string,
+    _userId: string,
     note?: string,
     dispatchDate?: string
   ): Promise<CourierWithDetails> {
-    // 1. Lightweight single-RTT parallel fetch (zero photo signing!)
-    const [{ data: courier, error: cErr }, { data: loadedBoxes }, { data: looseRows }] =
-      await Promise.all([
-        this.sb.from('couriers').select(COLS.COURIER).eq('id', courierId).maybeSingle(),
-        this.sb.from('boxes').select('id').eq('courier_id', courierId),
-        this.sb.from('courier_loose_items').select('parcel_id').eq('courier_id', courierId),
-      ]);
-
-    if (cErr) throw new Error(cErr.message);
-    if (!courier) throw new Error('Courier not found');
-
-    if (toStatus === 'delivered' || courier.status === 'delivered') {
-      const current = await this.getCurrentUser();
-      if (current && current.role !== 'admin') {
-        throw new Error('Permission denied: Only administrators can update courier delivery status.');
-      }
-    }
-
-    const updates: Record<string, unknown> = { status: toStatus };
-    if (toStatus === 'in_transit') {
-      if (dispatchDate && dispatchDate.trim()) {
-        updates.dispatch_date = dispatchDate.trim();
-      } else if (!courier.dispatch_date) {
-        updates.dispatch_date = getTodayIsoDate();
-      }
-    }
-
-    const boxStatus =
-      toStatus === 'delivered' ? 'delivered' : toStatus === 'in_transit' ? 'in_transit' : 'active';
-    const historyNote =
-      note ||
-      (toStatus === 'in_transit' && updates.dispatch_date
-        ? `Dispatched on ${updates.dispatch_date}`
-        : null);
-
-    const boxIds = (loadedBoxes || []).map((b) => b.id as string);
-
-    // 2. Parallel write (courier + boxes + audit log) AND fetch box parcel IDs in ONE RTT!
-    const [{ error: uErr }, , , boxItemsRes] = await Promise.all([
-      this.sb.from('couriers').update(updates).eq('id', courierId),
-      boxIds.length > 0
-        ? this.sb.from('boxes').update({ status: boxStatus }).eq('courier_id', courierId)
-        : Promise.resolve({ error: null }),
-      this.logStatusChange({
-        entity_type: 'courier',
-        entity_id: courierId,
-        from_status: courier.status as string,
-        to_status: toStatus,
-        note: historyNote,
-        changed_by: userId,
-      }),
-      boxIds.length > 0
-        ? this.sb.from('box_items').select('parcel_id').in('box_id', boxIds)
-        : Promise.resolve({ data: [] }),
-    ]);
-    if (uErr) throw new Error(uErr.message);
-
-    // 3. Batch-sync ALL affected parcels in 2 parallel RTTs (instead of N*5 sequential calls!)
-    const affectedParcelIds = Array.from(
-      new Set([
-        ...((boxItemsRes?.data || []) as Array<{ parcel_id: string }>).map((bi) => bi.parcel_id),
-        ...(looseRows || []).map((li) => li.parcel_id as string),
-      ])
-    );
-
-    if (affectedParcelIds.length > 0) {
-      await this.syncParcelStatusesBatch(
-        affectedParcelIds,
-        userId,
-        `Truck ${courier.truck_no} (${courier.courier_code}) -> ${toStatus}`
-      );
-    }
+    // 1 SINGLE atomic Postgres RPC enforces Admin-only Delivered/Revert, updates courier + boxes + all affected parcels + audit logs!
+    const { error } = await this.sb.rpc('rpc_transition_courier_status', {
+      p_courier_id: courierId,
+      p_to_status: toStatus,
+      p_note: note || null,
+      p_dispatch_date: dispatchDate || (toStatus === 'in_transit' ? getTodayIsoDate() : null),
+    });
+    if (error) throw new Error(error.message);
 
     this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
     return (await this.getCourierById(courierId))!;

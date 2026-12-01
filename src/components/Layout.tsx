@@ -29,7 +29,7 @@ export const Layout: React.FC = () => {
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
 
   const isAdmin = user?.role === 'admin';
-  const isOwner = Boolean(user?.is_owner || user?.email?.toLowerCase() === 'yethiha@skcargo.com');
+  const isOwner = Boolean(user?.is_owner);
   const roleBadgeText = isOwner ? '👑 Owner' : isAdmin ? 'Admin' : 'Staff';
 
   const handleLogout = async () => {
