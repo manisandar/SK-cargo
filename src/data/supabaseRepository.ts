@@ -104,12 +104,6 @@ const SELECT_PARCEL_WITH_PHOTOS = [
   `parcel_photos:parcel_photos!parcel_photos_parcel_id_fkey(${COLS.PARCEL_PHOTO})`,
 ].join(',');
 
-const SELECT_PARCEL_STATUS_SYNC = [
-  'id,status,total_qty',
-  'box_items:box_items!box_items_parcel_id_fkey(qty,box:boxes!box_items_box_id_fkey(status,courier:couriers!boxes_courier_id_fkey(status)))',
-  'courier_loose_items:courier_loose_items!courier_loose_items_parcel_id_fkey(qty,courier:couriers!courier_loose_items_courier_id_fkey(status))',
-].join(',');
-
 const SELECT_BOX_ITEM_BASE = [
   COLS.BOX_ITEM,
   `parcel:parcels!box_items_parcel_id_fkey(${COLS.PARCEL},customer:customers!parcels_customer_id_fkey(${COLS.CUSTOMER}))`,
@@ -369,14 +363,29 @@ export class SupabaseRepository implements IRepository {
   private async removeStoragePaths(paths: Array<string | null | undefined>): Promise<void> {
     const clean = Array.from(new Set(paths.filter((p): p is string => Boolean(p && p.trim()))));
     if (clean.length === 0) return;
+
     const { error } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
-    if (error) {
-      // Retry once after brief backoff for transient storage network failures
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      const { error: retryErr } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
-      if (retryErr && import.meta.env.DEV) {
-        console.error('Failed to remove storage objects after retry:', retryErr.message);
-      }
+    if (!error) {
+      // Acknowledge cleanup in storage_cleanup_queue (best-effort)
+      void this.sb.rpc('rpc_ack_storage_cleanup', { p_paths: clean });
+      return;
+    }
+
+    // Retry once after brief backoff for transient storage network failures
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const { error: retryErr } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
+    if (!retryErr) {
+      void this.sb.rpc('rpc_ack_storage_cleanup', { p_paths: clean });
+      return;
+    }
+
+    // Record failure in durable storage_cleanup_queue so orphans are never silently lost
+    void this.sb.rpc('rpc_record_storage_cleanup_failure', {
+      p_paths: clean,
+      p_error: retryErr.message || 'Storage remove failed',
+    });
+    if (import.meta.env.DEV) {
+      console.error('Failed to remove storage objects after retry:', retryErr.message);
     }
   }
 
@@ -1215,15 +1224,7 @@ export class SupabaseRepository implements IRepository {
       }
     }
 
-    await this.logStatusChange({
-      entity_type: 'parcel',
-      entity_id: parcelId,
-      from_status: null,
-      to_status: initialStatus,
-      note: `Received ${input.items.length} pkg (${totalQty} pcs)`,
-      changed_by: userId,
-    });
-
+    // Audit entry is written authoritatively by Postgres trigger `trg_audit_parcels`
     this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
   }
@@ -1239,7 +1240,7 @@ export class SupabaseRepository implements IRepository {
   async addPackageItemToParcel(
     parcelId: string,
     itemIn: CreatePackageItemInput,
-    userId: string
+    _userId: string
   ): Promise<ParcelWithDetails> {
     const { data: existingItems, error: iErr } = await this.sb
       .from('parcel_items')
@@ -1286,15 +1287,6 @@ export class SupabaseRepository implements IRepository {
       .update({ total_qty: totalQty, total_weight_kg: Number(totalWeight.toFixed(2)) })
       .eq('id', parcelId);
 
-    await this.logStatusChange({
-      entity_type: 'parcel',
-      entity_id: parcelId,
-      from_status: null,
-      to_status: 'updated',
-      note: `Added package #${nextIdx}`,
-      changed_by: userId,
-    });
-
     this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
   }
@@ -1338,17 +1330,20 @@ export class SupabaseRepository implements IRepository {
     if (pErr) throw new Error(pErr.message);
     if (!parcel) return { parcelDeleted: false, customerDeleted: false };
 
-    // Remove photo objects from Storage first (zero orphans!)
+    // Capture photo paths before DB delete, then delete DB row FIRST so rejected deletes
+    // (e.g. packed/delivered parcel) never remove live Storage objects.
+    // On DB delete success, `trg_parcel_photos_enqueue_cleanup` authorizes & queues cleanup.
     const { data: photoRows } = await this.sb
       .from('parcel_photos')
       .select('storage_path, thumbnail_path')
       .eq('parcel_id', parcelId);
 
     const paths = (photoRows || []).flatMap((r) => [r.storage_path, r.thumbnail_path]);
-    await this.removeStoragePaths(paths);
 
     const { error: delErr } = await this.sb.from('parcels').delete().eq('id', parcelId);
     if (delErr) throw new Error(delErr.message);
+
+    await this.removeStoragePaths(paths);
 
     let customerDeleted = false;
     if (deleteCustomerIfUnused && parcel.customer_id) {
@@ -1369,7 +1364,7 @@ export class SupabaseRepository implements IRepository {
   async updateParcelDetails(
     parcelId: string,
     data: { customer_id?: string; received_at?: string; status?: ParcelStatus },
-    userId: string
+    _userId: string
   ): Promise<ParcelWithDetails> {
     const existing = await this.getParcelById(parcelId);
     if (!existing) throw new Error('Parcel not found');
@@ -1382,15 +1377,6 @@ export class SupabaseRepository implements IRepository {
     if (Object.keys(updates).length > 0) {
       const { error } = await this.sb.from('parcels').update(updates).eq('id', parcelId);
       if (error) throw new Error(error.message);
-
-      await this.logStatusChange({
-        entity_type: 'parcel',
-        entity_id: parcelId,
-        from_status: existing.status,
-        to_status: data.status || existing.status,
-        note: 'Parcel details updated',
-        changed_by: userId,
-      });
     }
 
     this.markResourcesStale(['parcels', 'customers', 'boxes', 'couriers', 'kpi']);
@@ -1411,7 +1397,7 @@ export class SupabaseRepository implements IRepository {
       height_cm?: number;
       new_photos?: Blob[];
     },
-    userId: string
+    _userId: string
   ): Promise<ParcelWithDetails> {
     const { data: item, error: fErr } = await this.sb
       .from('parcel_items')
@@ -1461,15 +1447,6 @@ export class SupabaseRepository implements IRepository {
       .from('parcels')
       .update({ total_qty: totalQty, total_weight_kg: Number(totalWeight.toFixed(2)) })
       .eq('id', item.parcel_id);
-
-    await this.logStatusChange({
-      entity_type: 'parcel',
-      entity_id: item.parcel_id as string,
-      from_status: null,
-      to_status: 'updated',
-      note: `Updated package #${item.item_index}`,
-      changed_by: userId,
-    });
 
     this.markResourcesStale(['parcels', 'customers', 'boxes', 'couriers', 'kpi']);
     return (await this.getParcelById(item.parcel_id as string))!;
@@ -1898,15 +1875,7 @@ export class SupabaseRepository implements IRepository {
     });
     if (error) throw new Error(error.message);
 
-    await this.logStatusChange({
-      entity_type: 'box',
-      entity_id: id,
-      from_status: null,
-      to_status: 'active',
-      note: `Created big box ${code}`,
-      changed_by: userId,
-    });
-
+    // Audit entry is written authoritatively by Postgres trigger `trg_audit_boxes`
     this.markResourcesStale(['boxes']);
     return {
       id,
@@ -1953,29 +1922,15 @@ export class SupabaseRepository implements IRepository {
     this.markResourcesStale(['boxes', 'parcels', 'kpi']);
   }
 
-  async deleteBox(boxId: string, userId: string): Promise<void> {
-    const [{ data: box }, { data: itemRows }, { data: photoRows }] = await Promise.all([
-      this.sb.from('boxes').select('id, box_code, courier_id').eq('id', boxId).maybeSingle(),
-      this.sb.from('box_items').select('parcel_id').eq('box_id', boxId),
-      this.sb.from('box_photos').select('storage_path, thumbnail_path').eq('box_id', boxId),
-    ]);
-
-    if (!box) throw new Error('Big box not found');
-    if (box.courier_id) {
-      throw new Error('Cannot delete big box while loaded on a courier truck. Unload it first.');
-    }
-
-    const affectedParcelIds = Array.from(new Set((itemRows || []).map((it) => it.parcel_id as string)));
-
-    await this.removeStoragePaths(
-      (photoRows || []).flatMap((r) => [r.storage_path, r.thumbnail_path])
-    );
-
-    const { error } = await this.sb.from('boxes').delete().eq('id', boxId);
+  async deleteBox(boxId: string, _userId: string): Promise<void> {
+    // Atomic server-side RPC deletes box_items + box, resyncs parcels, writes audit log,
+    // and returns deleted box photo paths so Storage removal runs ONLY AFTER DB commit.
+    const { data, error } = await this.sb.rpc('rpc_delete_box', { p_box_id: boxId });
     if (error) throw new Error(error.message);
 
-    if (affectedParcelIds.length > 0) {
-      await this.syncParcelStatusesBatch(affectedParcelIds, userId, `Box ${box.box_code} deleted`);
+    const photoPaths = Array.isArray(data) ? (data as string[]) : [];
+    if (photoPaths.length > 0) {
+      await this.removeStoragePaths(photoPaths);
     }
 
     this.markResourcesStale(['boxes', 'parcels', 'kpi']);
@@ -2314,15 +2269,7 @@ export class SupabaseRepository implements IRepository {
     });
     if (error) throw new Error(error.message);
 
-    await this.logStatusChange({
-      entity_type: 'courier',
-      entity_id: id,
-      from_status: null,
-      to_status: 'draft',
-      note: `Created truck run ${truckNo} (${code})`,
-      changed_by: userId,
-    });
-
+    // Audit entry is written authoritatively by Postgres trigger `trg_audit_couriers`
     this.markResourcesStale(['couriers', 'kpi']);
     return {
       id,
@@ -2346,7 +2293,7 @@ export class SupabaseRepository implements IRepository {
   async updateCourierTruckNo(
     courierId: string,
     truckNo: string,
-    userId: string
+    _userId: string
   ): Promise<CourierWithDetails> {
     const trimmed = truckNo.trim();
     if (!trimmed) throw new Error('Truck number cannot be empty.');
@@ -2357,113 +2304,40 @@ export class SupabaseRepository implements IRepository {
       .eq('id', courierId);
     if (error) throw new Error(error.message);
 
-    await this.logStatusChange({
-      entity_type: 'courier',
-      entity_id: courierId,
-      from_status: null,
-      to_status: 'updated',
-      note: `Truck number changed to ${trimmed}`,
-      changed_by: userId,
-    });
-
+    // Audit entry is written authoritatively by Postgres trigger `trg_audit_couriers`
     this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
     return (await this.getCourierById(courierId))!;
   }
 
-  async deleteCourier(courierId: string, userId: string): Promise<void> {
-    const [{ data: courier }, { data: boxesData }, { data: looseData }, { data: photoRows }] =
-      await Promise.all([
-        this.sb.from('couriers').select('id, status, truck_no').eq('id', courierId).maybeSingle(),
-        this.sb.from('boxes').select('id').eq('courier_id', courierId),
-        this.sb.from('courier_loose_items').select('parcel_id').eq('courier_id', courierId),
-        this.sb.from('courier_photos').select('storage_path, thumbnail_path').eq('courier_id', courierId),
-      ]);
-
-    if (!courier) throw new Error('Courier not found');
-    if (courier.status === 'in_transit') {
-      throw new Error('Cannot delete courier truck while in transit. Revert to Loading first.');
-    }
-    if (courier.status === 'delivered') {
-      throw new Error('Cannot delete a delivered courier truck run.');
-    }
-
-    const boxIds = (boxesData || []).map((b) => b.id as string);
-    const { data: boxItemsData } =
-      boxIds.length > 0
-        ? await this.sb.from('box_items').select('parcel_id').in('box_id', boxIds)
-        : { data: [] };
-
-    const affectedParcelIds = Array.from(
-      new Set([
-        ...(boxItemsData || []).map((bi) => bi.parcel_id as string),
-        ...(looseData || []).map((li) => li.parcel_id as string),
-      ])
-    );
-
-    await Promise.all([
-      this.sb.from('boxes').update({ courier_id: null, status: 'active' }).eq('courier_id', courierId),
-      this.removeStoragePaths((photoRows || []).flatMap((r) => [r.storage_path, r.thumbnail_path])),
-    ]);
-
-    const { error } = await this.sb.from('couriers').delete().eq('id', courierId);
+  async deleteCourier(courierId: string, _userId: string): Promise<void> {
+    // Atomic server-side RPC detaches boxes, deletes loose items + courier, resyncs parcels,
+    // writes audit log, and returns photo paths so Storage removal runs ONLY AFTER DB commit.
+    const { data, error } = await this.sb.rpc('rpc_delete_courier', { p_courier_id: courierId });
     if (error) throw new Error(error.message);
 
-    if (affectedParcelIds.length > 0) {
-      await this.syncParcelStatusesBatch(affectedParcelIds, userId, `Deleted truck ${courier.truck_no}`);
+    const photoPaths = Array.isArray(data) ? (data as string[]) : [];
+    if (photoPaths.length > 0) {
+      await this.removeStoragePaths(photoPaths);
     }
 
     this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
   }
 
-  async addBoxToCourier(courierId: string, boxId: string, userId: string): Promise<void> {
-    const { data: courier } = await this.sb
-      .from('couriers')
-      .select('id, status, truck_no')
-      .eq('id', courierId)
-      .maybeSingle();
-    if (!courier) throw new Error('Courier not found');
-    if (courier.status !== 'draft') {
-      throw new Error('Can only load cargo while courier is in Loading (draft) status.');
-    }
-
-    const [{ error }] = await Promise.all([
-      this.sb.from('boxes').update({ courier_id: courierId }).eq('id', boxId),
-      this.logStatusChange({
-        entity_type: 'courier',
-        entity_id: courierId,
-        from_status: null,
-        to_status: 'loaded_box',
-        note: `Loaded box onto ${courier.truck_no}`,
-        changed_by: userId,
-      }),
-    ]);
+  async addBoxToCourier(courierId: string, boxId: string, _userId: string): Promise<void> {
+    const { error } = await this.sb.rpc('rpc_load_box_to_courier', {
+      p_courier_id: courierId,
+      p_box_id: boxId,
+    });
     if (error) throw new Error(error.message);
 
     this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
   }
 
-  async removeBoxFromCourier(courierId: string, boxId: string, userId: string): Promise<void> {
-    const { data: courier } = await this.sb
-      .from('couriers')
-      .select('id, status, truck_no')
-      .eq('id', courierId)
-      .maybeSingle();
-    if (!courier) throw new Error('Courier not found');
-    if (courier.status !== 'draft') {
-      throw new Error('Can only unload cargo while courier is in Loading (draft) status.');
-    }
-
-    const [{ error }] = await Promise.all([
-      this.sb.from('boxes').update({ courier_id: null, status: 'active' }).eq('id', boxId),
-      this.logStatusChange({
-        entity_type: 'courier',
-        entity_id: courierId,
-        from_status: null,
-        to_status: 'unloaded_box',
-        note: `Unloaded box from ${courier.truck_no}`,
-        changed_by: userId,
-      }),
-    ]);
+  async removeBoxFromCourier(courierId: string, boxId: string, _userId: string): Promise<void> {
+    const { error } = await this.sb.rpc('rpc_unload_box_from_courier', {
+      p_courier_id: courierId,
+      p_box_id: boxId,
+    });
     if (error) throw new Error(error.message);
 
     this.markResourcesStale(['couriers', 'boxes', 'parcels', 'kpi']);
@@ -2608,104 +2482,8 @@ export class SupabaseRepository implements IRepository {
     this.markResourcesStale(['couriers']);
   }
 
-  private async syncParcelStatusesBatch(
-    parcelIds: string[],
-    userId: string,
-    note: string
-  ): Promise<void> {
-    const uniqueIds = Array.from(new Set(parcelIds.filter(Boolean)));
-    if (uniqueIds.length === 0) return;
-
-    // 1 SINGLE lightweight nested select — zero customers, items, sub_names, or photos!
-    const { data: rawRows, error } = await this.sb
-      .from('parcels')
-      .select(SELECT_PARCEL_STATUS_SYNC)
-      .in('id', uniqueIds);
-
-    if (error) throw new Error(error.message);
-
-    interface SyncBox {
-      status: string;
-      courier?: { status: string } | Array<{ status: string }> | null;
-    }
-    interface SyncParcelRow {
-      id: string;
-      status: ParcelStatus;
-      total_qty: number;
-      box_items?: Array<{ qty: number; box?: SyncBox | SyncBox[] | null }> | null;
-      courier_loose_items?: Array<{ qty: number; courier?: { status: string } | Array<{ status: string }> | null }> | null;
-    }
-
-    const rows = (rawRows || []) as unknown as SyncParcelRow[];
-    const now = new Date().toISOString();
-    const updatePromises: PromiseLike<unknown>[] = [];
-    const historyRows: StatusHistory[] = [];
-
-    for (const row of rows) {
-      if (row.status === 'to_be_returned' || row.status === 'returned') continue;
-      const totalQty = toNum(row.total_qty);
-
-      let packedQty = 0;
-      let inTransitQty = 0;
-      let deliveredQty = 0;
-
-      for (const bi of asArray(row.box_items)) {
-        const box = unwrapOne(bi.box);
-        if (!box) continue;
-        const qty = toNum(bi.qty);
-        const courier = unwrapOne(box.courier);
-        let st: 'packed' | 'in_transit' | 'delivered' = 'packed';
-        if (courier?.status === 'delivered' || box.status === 'delivered') st = 'delivered';
-        else if (courier?.status === 'in_transit' || box.status === 'in_transit') st = 'in_transit';
-
-        if (st === 'delivered') deliveredQty += qty;
-        else if (st === 'in_transit') inTransitQty += qty;
-        else packedQty += qty;
-      }
-
-      for (const li of asArray(row.courier_loose_items)) {
-        const courier = unwrapOne(li.courier);
-        if (!courier) continue;
-        const qty = toNum(li.qty);
-        if (courier.status === 'delivered') deliveredQty += qty;
-        else if (courier.status === 'in_transit') inTransitQty += qty;
-        else packedQty += qty;
-      }
-
-      let nextStatus: ParcelStatus = 'stored';
-      if (deliveredQty >= totalQty && totalQty > 0) nextStatus = 'delivered';
-      else if (inTransitQty > 0) nextStatus = 'in_transit';
-      else if (packedQty > 0) nextStatus = 'packed';
-
-      if (nextStatus !== row.status) {
-        updatePromises.push(
-          this.sb.from('parcels').update({ status: nextStatus }).eq('id', row.id)
-        );
-        historyRows.push({
-          id: crypto.randomUUID(),
-          entity_type: 'parcel',
-          entity_id: row.id,
-          from_status: row.status,
-          to_status: nextStatus,
-          note,
-          changed_by: userId,
-          changed_at: now,
-        });
-      }
-    }
-
-    if (updatePromises.length > 0) {
-      await Promise.all([
-        ...updatePromises,
-        historyRows.length > 0
-          ? this.sb.from('status_history').insert(historyRows)
-          : Promise.resolve(),
-      ]);
-    }
-  }
-
   // --------------------------------------------------------------------------
-  // Status History & Audit Logs (Filtered directly in Postgres query!)
+  // Status History & Audit Logs (Server-authored via Postgres triggers/RPCs)
   // --------------------------------------------------------------------------
   async getStatusHistory(
     entityType: 'parcel' | 'box' | 'courier' | 'customer',
@@ -2824,18 +2602,13 @@ export class SupabaseRepository implements IRepository {
   }
 
   async logStatusChange(entry: Omit<StatusHistory, 'id' | 'changed_at'>): Promise<StatusHistory> {
-    const id = crypto.randomUUID();
-    const changed_at = new Date().toISOString();
-    const row: StatusHistory = {
-      id,
+    // Audit history is strictly server-authored by Postgres triggers & SECURITY DEFINER RPCs
+    // (direct client INSERT on status_history is revoked).
+    return {
+      id: crypto.randomUUID(),
       ...entry,
-      changed_at,
+      changed_at: new Date().toISOString(),
     };
-    const { error } = await this.sb.from('status_history').insert(row);
-    if (error && import.meta.env.DEV) {
-      console.error('Failed to write status_history:', error.message);
-    }
-    return row;
   }
 
   // --------------------------------------------------------------------------

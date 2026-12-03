@@ -1,16 +1,21 @@
 -- ============================================================================
--- SK CARGO — STAGE 4 MIGRATION: SERVER-SIDE POSTGRES PAGINATION, ADMIN KPIs,
---            AND PHOTO INTEGRITY & COUNT LIMIT TRIGGERS
+-- SK CARGO — CONSOLIDATED STAGE 4 + HARDENING MIGRATION (002 + 003)
+--   1. Server-side SECURITY INVOKER pagination & Admin KPI RPCs (no 1,000-row cap)
+--   2. Server-only audit history (revokes client INSERT; trigger/RPC-authored)
+--   3. Strict cargo allocation lockdown (revokes direct box_items/loose writes;
+--      atomic box load/unload & parent delete RPCs)
+--   4. Race-safe, parent-bound photo validation, immutable photo rows,
+--      durable storage_cleanup_queue, and parent-aware storage.objects RLS
 --
--- LABEL: CHANGE (Adds/replaces SECURITY INVOKER read RPCs and photo validation
---               triggers. Does NOT drop tables or delete operational data.)
+-- LABEL: CHANGE (Idempotent — safe to run even if an earlier version of 002
+--               was already applied. Does NOT drop tables or delete operational data.)
 --
 -- BEFORE RUNNING IN PRODUCTION:
 --   1. Verify a recent database backup (Supabase Dashboard -> Database -> Backups
 --      or Export CSV from Admin Dashboard).
 --   2. Paste and run this script ONCE in Supabase Dashboard -> SQL Editor.
---   3. Run the READ-ONLY verification query at the bottom to confirm all 5 RPCs
---      and 3 photo triggers are installed.
+--   3. Redeploy the updated `manage-staff` Edge Function.
+--   4. Run the READ-ONLY verification queries at the bottom.
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -835,35 +840,677 @@ GRANT EXECUTE ON FUNCTION public.rpc_customers_page(text, text, integer, integer
 GRANT EXECUTE ON FUNCTION public.rpc_admin_kpis(text, text, integer) TO authenticated;
 
 -- ----------------------------------------------------------------------------
--- 6. SERVER-SIDE PHOTO STORAGE LIMITS & RECORD-LEVEL INTEGRITY TRIGGERS (D1/D2)
+-- 6. SERVER-ONLY AUDIT HISTORY (REVOKE DIRECT CLIENT INSERTS)
+-- ----------------------------------------------------------------------------
+REVOKE INSERT, UPDATE, DELETE ON public.status_history FROM authenticated, anon;
+GRANT SELECT ON public.status_history TO authenticated;
+DROP POLICY IF EXISTS "status_history_insert_staff" ON public.status_history;
+
+-- Authoritative server-generated audit triggers for direct table operations
+-- (Trusted SECURITY DEFINER RPCs set `sk_cargo.trusted_rpc = '1'` and write their
+-- own domain-specific audit entries, so there are zero duplicate audit rows.)
+CREATE OR REPLACE FUNCTION public.trg_audit_parcel_events()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := COALESCE(auth.uid(), NEW.created_by);
+  v_note text;
+BEGIN
+  IF current_setting('sk_cargo.trusted_rpc', true) = '1' THEN
+    RETURN NEW;
+  END IF;
+  IF v_actor IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+    VALUES (
+      gen_random_uuid(),
+      'parcel',
+      NEW.id,
+      NULL,
+      NEW.status,
+      format('Received parcel %s (%s pcs)', COALESCE(NEW.parcel_code, ''), COALESCE(NEW.total_qty, 0)),
+      v_actor,
+      now()
+    );
+  ELSIF TG_OP = 'UPDATE' THEN
+    IF NEW.status IS DISTINCT FROM OLD.status
+       OR NEW.customer_id IS DISTINCT FROM OLD.customer_id
+       OR NEW.received_at IS DISTINCT FROM OLD.received_at
+       OR NEW.total_qty IS DISTINCT FROM OLD.total_qty
+       OR NEW.total_weight_kg IS DISTINCT FROM OLD.total_weight_kg THEN
+      v_note := CASE
+        WHEN NEW.status IS DISTINCT FROM OLD.status THEN format('Status changed %s -> %s', OLD.status, NEW.status)
+        ELSE 'Parcel details updated'
+      END;
+      INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+      VALUES (
+        gen_random_uuid(),
+        'parcel',
+        NEW.id,
+        OLD.status,
+        NEW.status,
+        v_note,
+        v_actor,
+        now()
+      );
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_audit_parcels ON public.parcels;
+CREATE TRIGGER trg_audit_parcels
+AFTER INSERT OR UPDATE ON public.parcels
+FOR EACH ROW EXECUTE FUNCTION public.trg_audit_parcel_events();
+
+CREATE OR REPLACE FUNCTION public.trg_audit_box_events()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := COALESCE(auth.uid(), NEW.created_by);
+BEGIN
+  IF current_setting('sk_cargo.trusted_rpc', true) = '1' THEN
+    RETURN NEW;
+  END IF;
+  IF v_actor IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+    VALUES (
+      gen_random_uuid(),
+      'box',
+      NEW.id,
+      NULL,
+      NEW.status,
+      format('Created Big Box %s', COALESCE(NEW.box_code, '')),
+      v_actor,
+      now()
+    );
+  ELSIF TG_OP = 'UPDATE' AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.courier_id IS DISTINCT FROM OLD.courier_id) THEN
+    INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+    VALUES (
+      gen_random_uuid(),
+      'box',
+      NEW.id,
+      OLD.status,
+      NEW.status,
+      format('Updated Big Box %s', COALESCE(NEW.box_code, '')),
+      v_actor,
+      now()
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_audit_boxes ON public.boxes;
+CREATE TRIGGER trg_audit_boxes
+AFTER INSERT OR UPDATE ON public.boxes
+FOR EACH ROW EXECUTE FUNCTION public.trg_audit_box_events();
+
+CREATE OR REPLACE FUNCTION public.trg_audit_courier_events()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := COALESCE(auth.uid(), NEW.created_by);
+BEGIN
+  IF current_setting('sk_cargo.trusted_rpc', true) = '1' THEN
+    RETURN NEW;
+  END IF;
+  IF v_actor IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+    VALUES (
+      gen_random_uuid(),
+      'courier',
+      NEW.id,
+      NULL,
+      NEW.status,
+      format('Created truck run %s (%s)', COALESCE(NEW.truck_no, ''), COALESCE(NEW.courier_code, '')),
+      v_actor,
+      now()
+    );
+  ELSIF TG_OP = 'UPDATE' AND NEW.truck_no IS DISTINCT FROM OLD.truck_no THEN
+    INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+    VALUES (
+      gen_random_uuid(),
+      'courier',
+      NEW.id,
+      OLD.status,
+      NEW.status,
+      format('Truck number changed from %s to %s', COALESCE(OLD.truck_no, ''), COALESCE(NEW.truck_no, '')),
+      v_actor,
+      now()
+    );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_audit_couriers ON public.couriers;
+CREATE TRIGGER trg_audit_couriers
+AFTER INSERT OR UPDATE ON public.couriers
+FOR EACH ROW EXECUTE FUNCTION public.trg_audit_courier_events();
+
+-- ----------------------------------------------------------------------------
+-- 7. STRICT CARGO ALLOCATION LOCKDOWN + ATOMIC BOX LOAD/UNLOAD & DELETE RPCs
 -- ----------------------------------------------------------------------------
 
--- 6a. Parcel photos: max 12 per parcel, valid storage path prefix, no path traversal
+-- Revoke direct client writes on allocation tables — ALL cargo allocation MUST
+-- go through the locked SECURITY DEFINER RPCs (preventing quantity/lock bypasses)
+REVOKE INSERT, UPDATE, DELETE ON public.box_items FROM authenticated, anon;
+REVOKE INSERT, UPDATE, DELETE ON public.courier_loose_items FROM authenticated, anon;
+GRANT SELECT ON public.box_items TO authenticated;
+GRANT SELECT ON public.courier_loose_items TO authenticated;
+
+DROP POLICY IF EXISTS "box_items_insert_staff" ON public.box_items;
+DROP POLICY IF EXISTS "box_items_update_staff" ON public.box_items;
+DROP POLICY IF EXISTS "box_items_delete_staff" ON public.box_items;
+DROP POLICY IF EXISTS "courier_loose_items_insert_staff" ON public.courier_loose_items;
+DROP POLICY IF EXISTS "courier_loose_items_update_staff" ON public.courier_loose_items;
+DROP POLICY IF EXISTS "courier_loose_items_delete_staff" ON public.courier_loose_items;
+
+-- Tighten boxes UPDATE guard: courier assignment & lifecycle status changes
+-- MUST happen exclusively via trusted atomic RPCs
+CREATE OR REPLACE FUNCTION public.trg_guard_box_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+BEGIN
+  IF current_setting('sk_cargo.trusted_rpc', true) = '1' THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'Big box status can only be changed through courier transitions.';
+  END IF;
+
+  IF NEW.courier_id IS DISTINCT FROM OLD.courier_id THEN
+    RAISE EXCEPTION 'Big box truck assignment must go through rpc_load_box_to_courier or rpc_unload_box_from_courier.';
+  END IF;
+
+  IF OLD.courier_id IS NOT NULL OR OLD.status <> 'active' THEN
+    RAISE EXCEPTION 'Cannot modify a Big Box while loaded on a courier truck.';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+-- 7a. Atomic RPC: Load an unassigned active Big Box onto a draft Courier
+CREATE OR REPLACE FUNCTION public.rpc_load_box_to_courier(
+  p_courier_id uuid,
+  p_box_id uuid
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := auth.uid();
+  v_courier record;
+  v_box record;
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'Permission denied: active staff account required.';
+  END IF;
+
+  SELECT id, status, truck_no, courier_code INTO v_courier
+  FROM public.couriers
+  WHERE id = p_courier_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Courier not found.';
+  END IF;
+  IF v_courier.status <> 'draft' THEN
+    RAISE EXCEPTION 'Can only load cargo while courier is in Loading (draft) status.';
+  END IF;
+
+  SELECT id, box_code, status, courier_id INTO v_box
+  FROM public.boxes
+  WHERE id = p_box_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Big Box not found.';
+  END IF;
+  IF v_box.status <> 'active' OR v_box.courier_id IS NOT NULL THEN
+    RAISE EXCEPTION 'Big Box % is already assigned to another courier truck.', v_box.box_code;
+  END IF;
+
+  PERFORM set_config('sk_cargo.trusted_rpc', '1', true);
+
+  UPDATE public.boxes
+  SET courier_id = p_courier_id
+  WHERE id = p_box_id;
+
+  INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+  VALUES (
+    gen_random_uuid(),
+    'courier',
+    p_courier_id,
+    v_courier.status,
+    'loaded_box',
+    format('Loaded box %s onto %s', v_box.box_code, v_courier.truck_no),
+    v_actor,
+    now()
+  );
+END;
+$$;
+
+-- 7b. Atomic RPC: Unload a Big Box from a draft Courier
+CREATE OR REPLACE FUNCTION public.rpc_unload_box_from_courier(
+  p_courier_id uuid,
+  p_box_id uuid
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := auth.uid();
+  v_courier record;
+  v_box record;
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'Permission denied: active staff account required.';
+  END IF;
+
+  SELECT id, status, truck_no, courier_code INTO v_courier
+  FROM public.couriers
+  WHERE id = p_courier_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Courier not found.';
+  END IF;
+  IF v_courier.status <> 'draft' THEN
+    RAISE EXCEPTION 'Can only unload cargo while courier is in Loading (draft) status.';
+  END IF;
+
+  SELECT id, box_code, status, courier_id INTO v_box
+  FROM public.boxes
+  WHERE id = p_box_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Big Box not found.';
+  END IF;
+  IF v_box.courier_id IS DISTINCT FROM p_courier_id THEN
+    RAISE EXCEPTION 'Big Box % is not loaded on this courier.', v_box.box_code;
+  END IF;
+
+  PERFORM set_config('sk_cargo.trusted_rpc', '1', true);
+
+  UPDATE public.boxes
+  SET courier_id = NULL, status = 'active'
+  WHERE id = p_box_id;
+
+  INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+  VALUES (
+    gen_random_uuid(),
+    'courier',
+    p_courier_id,
+    v_courier.status,
+    'unloaded_box',
+    format('Unloaded box %s from %s', v_box.box_code, v_courier.truck_no),
+    v_actor,
+    now()
+  );
+END;
+$$;
+
+-- 7c. Atomic RPC: Delete an unassigned active Big Box & resync affected parcels
+-- Returns storage paths of deleted box photos so the client removes them AFTER DB commit.
+CREATE OR REPLACE FUNCTION public.rpc_delete_box(p_box_id uuid)
+RETURNS text[]
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := auth.uid();
+  v_box record;
+  v_affected_parcels uuid[];
+  v_photo_paths text[];
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'Permission denied: active staff account required.';
+  END IF;
+
+  SELECT id, box_code, status, courier_id INTO v_box
+  FROM public.boxes
+  WHERE id = p_box_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Big box not found.';
+  END IF;
+  IF v_box.courier_id IS NOT NULL OR v_box.status <> 'active' THEN
+    RAISE EXCEPTION 'Cannot delete big box while loaded on a courier truck. Unload it first.';
+  END IF;
+
+  SELECT ARRAY(SELECT DISTINCT parcel_id FROM public.box_items WHERE box_id = p_box_id)
+  INTO v_affected_parcels;
+
+  SELECT ARRAY(
+    SELECT p FROM (
+      SELECT storage_path AS p FROM public.box_photos WHERE box_id = p_box_id
+      UNION
+      SELECT thumbnail_path AS p FROM public.box_photos WHERE box_id = p_box_id AND thumbnail_path IS NOT NULL
+    ) t WHERE p IS NOT NULL AND btrim(p) <> ''
+  ) INTO v_photo_paths;
+
+  PERFORM set_config('sk_cargo.trusted_rpc', '1', true);
+
+  DELETE FROM public.box_items WHERE box_id = p_box_id;
+  DELETE FROM public.boxes WHERE id = p_box_id;
+
+  IF v_affected_parcels IS NOT NULL AND array_length(v_affected_parcels, 1) > 0 THEN
+    PERFORM public._recompute_parcel_statuses(v_affected_parcels, format('Box %s deleted', v_box.box_code));
+  END IF;
+
+  INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+  VALUES (
+    gen_random_uuid(),
+    'box',
+    p_box_id,
+    v_box.status,
+    'deleted',
+    format('Deleted Big Box %s', v_box.box_code),
+    v_actor,
+    now()
+  );
+
+  RETURN COALESCE(v_photo_paths, ARRAY[]::text[]);
+END;
+$$;
+
+-- 7d. Atomic RPC: Delete a draft Courier, detach boxes/loose cargo & resync parcels
+-- Returns storage paths of deleted courier photos so the client removes them AFTER DB commit.
+CREATE OR REPLACE FUNCTION public.rpc_delete_courier(p_courier_id uuid)
+RETURNS text[]
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_actor uuid := auth.uid();
+  v_courier record;
+  v_affected_parcels uuid[];
+  v_photo_paths text[];
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'Permission denied: active staff account required.';
+  END IF;
+
+  SELECT id, courier_code, truck_no, status INTO v_courier
+  FROM public.couriers
+  WHERE id = p_courier_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Courier not found.';
+  END IF;
+  IF v_courier.status = 'in_transit' THEN
+    RAISE EXCEPTION 'Cannot delete courier truck while in transit. Revert to Loading first.';
+  END IF;
+  IF v_courier.status = 'delivered' THEN
+    RAISE EXCEPTION 'Cannot delete a delivered courier truck run.';
+  END IF;
+
+  SELECT ARRAY(
+    SELECT DISTINCT pid FROM (
+      SELECT bi.parcel_id AS pid
+      FROM public.box_items bi
+      INNER JOIN public.boxes b ON b.id = bi.box_id
+      WHERE b.courier_id = p_courier_id
+      UNION
+      SELECT li.parcel_id AS pid
+      FROM public.courier_loose_items li
+      WHERE li.courier_id = p_courier_id
+    ) s
+  ) INTO v_affected_parcels;
+
+  SELECT ARRAY(
+    SELECT p FROM (
+      SELECT storage_path AS p FROM public.courier_photos WHERE courier_id = p_courier_id
+      UNION
+      SELECT thumbnail_path AS p FROM public.courier_photos WHERE courier_id = p_courier_id AND thumbnail_path IS NOT NULL
+    ) t WHERE p IS NOT NULL AND btrim(p) <> ''
+  ) INTO v_photo_paths;
+
+  PERFORM set_config('sk_cargo.trusted_rpc', '1', true);
+
+  UPDATE public.boxes SET courier_id = NULL, status = 'active' WHERE courier_id = p_courier_id;
+  DELETE FROM public.courier_loose_items WHERE courier_id = p_courier_id;
+  DELETE FROM public.couriers WHERE id = p_courier_id;
+
+  IF v_affected_parcels IS NOT NULL AND array_length(v_affected_parcels, 1) > 0 THEN
+    PERFORM public._recompute_parcel_statuses(v_affected_parcels, format('Deleted truck %s', v_courier.truck_no));
+  END IF;
+
+  INSERT INTO public.status_history (id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at)
+  VALUES (
+    gen_random_uuid(),
+    'courier',
+    p_courier_id,
+    v_courier.status,
+    'deleted',
+    format('Deleted truck run %s (%s)', v_courier.truck_no, v_courier.courier_code),
+    v_actor,
+    now()
+  );
+
+  RETURN COALESCE(v_photo_paths, ARRAY[]::text[]);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.rpc_load_box_to_courier(uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rpc_unload_box_from_courier(uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rpc_delete_box(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rpc_delete_courier(uuid) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION public.rpc_load_box_to_courier(uuid, uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.rpc_unload_box_from_courier(uuid, uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.rpc_delete_box(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.rpc_delete_courier(uuid) TO authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 8. RACE-SAFE, PARENT-BOUND PHOTO INTEGRITY, DURABLE CLEANUP QUEUE & STORAGE RLS
+-- ----------------------------------------------------------------------------
+
+-- 8a. Photos are immutable UUID records — never allow UPDATE on photo tables
+REVOKE UPDATE ON public.parcel_photos, public.box_photos, public.courier_photos FROM authenticated, anon;
+DROP POLICY IF EXISTS "parcel_photos_update_staff" ON public.parcel_photos;
+DROP POLICY IF EXISTS "box_photos_update_staff" ON public.box_photos;
+DROP POLICY IF EXISTS "courier_photos_update_staff" ON public.courier_photos;
+
+-- 8b. Durable storage cleanup queue for reliable orphan retry (zero silent drops)
+CREATE TABLE IF NOT EXISTS public.storage_cleanup_queue (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  storage_path text NOT NULL UNIQUE,
+  reason text,
+  attempts integer NOT NULL DEFAULT 0,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.storage_cleanup_queue ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.storage_cleanup_queue FROM authenticated, anon;
+GRANT SELECT ON public.storage_cleanup_queue TO authenticated;
+
+DROP POLICY IF EXISTS "storage_cleanup_queue_select_admin" ON public.storage_cleanup_queue;
+CREATE POLICY "storage_cleanup_queue_select_admin"
+ON public.storage_cleanup_queue FOR SELECT
+TO authenticated
+USING (public.is_active_admin());
+
+-- AFTER DELETE trigger helper: automatically enqueues deleted photo paths (including ON DELETE CASCADE)
+CREATE OR REPLACE FUNCTION public.trg_enqueue_deleted_photo_paths()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF OLD.storage_path IS NOT NULL AND btrim(OLD.storage_path) <> '' THEN
+    INSERT INTO public.storage_cleanup_queue (storage_path, reason)
+    VALUES (OLD.storage_path, TG_TABLE_NAME || '_deleted')
+    ON CONFLICT (storage_path) DO NOTHING;
+  END IF;
+
+  IF OLD.thumbnail_path IS NOT NULL AND btrim(OLD.thumbnail_path) <> '' THEN
+    INSERT INTO public.storage_cleanup_queue (storage_path, reason)
+    VALUES (OLD.thumbnail_path, TG_TABLE_NAME || '_deleted')
+    ON CONFLICT (storage_path) DO NOTHING;
+  END IF;
+
+  RETURN OLD;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_parcel_photos_enqueue_cleanup ON public.parcel_photos;
+CREATE TRIGGER trg_parcel_photos_enqueue_cleanup
+AFTER DELETE ON public.parcel_photos
+FOR EACH ROW EXECUTE FUNCTION public.trg_enqueue_deleted_photo_paths();
+
+DROP TRIGGER IF EXISTS trg_box_photos_enqueue_cleanup ON public.box_photos;
+CREATE TRIGGER trg_box_photos_enqueue_cleanup
+AFTER DELETE ON public.box_photos
+FOR EACH ROW EXECUTE FUNCTION public.trg_enqueue_deleted_photo_paths();
+
+DROP TRIGGER IF EXISTS trg_courier_photos_enqueue_cleanup ON public.courier_photos;
+CREATE TRIGGER trg_courier_photos_enqueue_cleanup
+AFTER DELETE ON public.courier_photos
+FOR EACH ROW EXECUTE FUNCTION public.trg_enqueue_deleted_photo_paths();
+
+-- RPCs to acknowledge completed Storage removal or record a failed removal attempt for retry
+CREATE OR REPLACE FUNCTION public.rpc_ack_storage_cleanup(p_paths text[])
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'Permission denied.';
+  END IF;
+  IF p_paths IS NULL OR array_length(p_paths, 1) IS NULL THEN
+    RETURN;
+  END IF;
+  DELETE FROM public.storage_cleanup_queue
+  WHERE storage_path = ANY(p_paths);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.rpc_record_storage_cleanup_failure(
+  p_paths text[],
+  p_error text DEFAULT NULL
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_path text;
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RAISE EXCEPTION 'Permission denied.';
+  END IF;
+  IF p_paths IS NULL OR array_length(p_paths, 1) IS NULL THEN
+    RETURN;
+  END IF;
+
+  FOREACH v_path IN ARRAY p_paths LOOP
+    IF v_path IS NULL OR btrim(v_path) = '' OR strpos(v_path, '..') > 0 THEN
+      CONTINUE;
+    END IF;
+    INSERT INTO public.storage_cleanup_queue (storage_path, reason, attempts, last_error)
+    VALUES (v_path, 'client_remove_failed', 1, LEFT(COALESCE(p_error, 'Storage remove failed'), 200))
+    ON CONFLICT (storage_path) DO UPDATE
+    SET attempts = public.storage_cleanup_queue.attempts + 1,
+        last_error = LEFT(COALESCE(p_error, 'Storage remove failed'), 200);
+  END LOOP;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.rpc_ack_storage_cleanup(text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rpc_record_storage_cleanup_failure(text[], text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rpc_ack_storage_cleanup(text[]) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.rpc_record_storage_cleanup_failure(text[], text) TO authenticated;
+
+-- 8c. Parcel photos: lock parent FOR UPDATE, exact parent UUID prefix, max 12, block delivered mutation for non-admin
 CREATE OR REPLACE FUNCTION public.trg_validate_parcel_photo()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = public
 AS $$
 DECLARE
+  v_parcel record;
+  v_parcel_id uuid;
+  v_prefix text;
   v_count integer;
 BEGIN
+  v_parcel_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.parcel_id ELSE NEW.parcel_id END;
+
+  SELECT id, status INTO v_parcel
+  FROM public.parcels
+  WHERE id = v_parcel_id
+  FOR UPDATE;
+
+  IF FOUND AND v_parcel.status = 'delivered' AND NOT public.is_active_admin() THEN
+    RAISE EXCEPTION 'Only Administrators can modify photos on a delivered parcel.';
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Parent parcel not found.';
+  END IF;
+
+  v_prefix := 'parcels/' || NEW.parcel_id::text || '/';
+
   IF NEW.storage_path IS NULL OR btrim(NEW.storage_path) = '' THEN
     RAISE EXCEPTION 'Photo storage_path cannot be empty.';
   END IF;
 
-  IF strpos(NEW.storage_path, '..') > 0 OR left(NEW.storage_path, 8) <> 'parcels/' THEN
-    RAISE EXCEPTION 'Invalid parcel photo storage path.';
+  IF strpos(NEW.storage_path, '..') > 0 OR left(NEW.storage_path, length(v_prefix)) <> v_prefix THEN
+    RAISE EXCEPTION 'Invalid parcel photo storage path (must match parent parcel folder).';
   END IF;
 
   IF NEW.thumbnail_path IS NOT NULL AND btrim(NEW.thumbnail_path) <> '' THEN
-    IF strpos(NEW.thumbnail_path, '..') > 0 OR left(NEW.thumbnail_path, 8) <> 'parcels/' THEN
-      RAISE EXCEPTION 'Invalid parcel photo thumbnail path.';
+    IF strpos(NEW.thumbnail_path, '..') > 0 OR left(NEW.thumbnail_path, length(v_prefix)) <> v_prefix THEN
+      RAISE EXCEPTION 'Invalid parcel photo thumbnail path (must match parent parcel folder).';
     END IF;
   END IF;
 
   SELECT COUNT(*) INTO v_count
   FROM public.parcel_photos
-  WHERE parcel_id = NEW.parcel_id;
+  WHERE parcel_id = NEW.parcel_id
+    AND (TG_OP = 'INSERT' OR id <> NEW.id);
 
   IF v_count >= 12 THEN
     RAISE EXCEPTION 'Maximum 12 photos allowed per parcel.';
@@ -875,26 +1522,27 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_parcel_photos_validate ON public.parcel_photos;
 CREATE TRIGGER trg_parcel_photos_validate
-BEFORE INSERT ON public.parcel_photos
-FOR EACH ROW
-EXECUTE FUNCTION public.trg_validate_parcel_photo();
+BEFORE INSERT OR UPDATE OR DELETE ON public.parcel_photos
+FOR EACH ROW EXECUTE FUNCTION public.trg_validate_parcel_photo();
 
--- 6b. Box photos: max 10 per box, valid storage path prefix, locked while box is on a courier
+-- 8d. Box photos: lock parent FOR UPDATE, exact parent UUID prefix, max 10, locked while box is on a courier
 CREATE OR REPLACE FUNCTION public.trg_validate_box_photo()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = public
 AS $$
 DECLARE
-  v_box RECORD;
-  v_count integer;
+  v_box record;
   v_box_id uuid;
+  v_prefix text;
+  v_count integer;
 BEGIN
   v_box_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.box_id ELSE NEW.box_id END;
 
   SELECT id, status, courier_id INTO v_box
   FROM public.boxes
-  WHERE id = v_box_id;
+  WHERE id = v_box_id
+  FOR UPDATE;
 
   IF FOUND AND (v_box.courier_id IS NOT NULL OR v_box.status <> 'active') THEN
     RAISE EXCEPTION 'Cannot modify photos of a Big Box while loaded on a courier truck.';
@@ -904,23 +1552,30 @@ BEGIN
     RETURN OLD;
   END IF;
 
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Parent Big Box not found.';
+  END IF;
+
+  v_prefix := 'boxes/' || NEW.box_id::text || '/';
+
   IF NEW.storage_path IS NULL OR btrim(NEW.storage_path) = '' THEN
     RAISE EXCEPTION 'Photo storage_path cannot be empty.';
   END IF;
 
-  IF strpos(NEW.storage_path, '..') > 0 OR left(NEW.storage_path, 6) <> 'boxes/' THEN
-    RAISE EXCEPTION 'Invalid box photo storage path.';
+  IF strpos(NEW.storage_path, '..') > 0 OR left(NEW.storage_path, length(v_prefix)) <> v_prefix THEN
+    RAISE EXCEPTION 'Invalid box photo storage path (must match parent box folder).';
   END IF;
 
   IF NEW.thumbnail_path IS NOT NULL AND btrim(NEW.thumbnail_path) <> '' THEN
-    IF strpos(NEW.thumbnail_path, '..') > 0 OR left(NEW.thumbnail_path, 6) <> 'boxes/' THEN
-      RAISE EXCEPTION 'Invalid box photo thumbnail path.';
+    IF strpos(NEW.thumbnail_path, '..') > 0 OR left(NEW.thumbnail_path, length(v_prefix)) <> v_prefix THEN
+      RAISE EXCEPTION 'Invalid box photo thumbnail path (must match parent box folder).';
     END IF;
   END IF;
 
   SELECT COUNT(*) INTO v_count
   FROM public.box_photos
-  WHERE box_id = NEW.box_id;
+  WHERE box_id = NEW.box_id
+    AND (TG_OP = 'INSERT' OR id <> NEW.id);
 
   IF v_count >= 10 THEN
     RAISE EXCEPTION 'Maximum 10 photos allowed per Big Box.';
@@ -932,26 +1587,27 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_box_photos_validate ON public.box_photos;
 CREATE TRIGGER trg_box_photos_validate
-BEFORE INSERT OR DELETE ON public.box_photos
-FOR EACH ROW
-EXECUTE FUNCTION public.trg_validate_box_photo();
+BEFORE INSERT OR UPDATE OR DELETE ON public.box_photos
+FOR EACH ROW EXECUTE FUNCTION public.trg_validate_box_photo();
 
--- 6c. Courier photos: max 10 per courier, valid path prefix, delivered couriers admin-only
+-- 8e. Courier photos: lock parent FOR UPDATE, exact parent UUID prefix, max 10, delivered couriers admin-only
 CREATE OR REPLACE FUNCTION public.trg_validate_courier_photo()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = public
 AS $$
 DECLARE
-  v_courier RECORD;
-  v_count integer;
+  v_courier record;
   v_courier_id uuid;
+  v_prefix text;
+  v_count integer;
 BEGIN
   v_courier_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.courier_id ELSE NEW.courier_id END;
 
   SELECT id, status INTO v_courier
   FROM public.couriers
-  WHERE id = v_courier_id;
+  WHERE id = v_courier_id
+  FOR UPDATE;
 
   IF FOUND AND v_courier.status = 'delivered' AND NOT public.is_active_admin() THEN
     RAISE EXCEPTION 'Only Administrators can modify photos on a delivered courier run.';
@@ -961,23 +1617,30 @@ BEGIN
     RETURN OLD;
   END IF;
 
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Parent courier not found.';
+  END IF;
+
+  v_prefix := 'couriers/' || NEW.courier_id::text || '/';
+
   IF NEW.storage_path IS NULL OR btrim(NEW.storage_path) = '' THEN
     RAISE EXCEPTION 'Photo storage_path cannot be empty.';
   END IF;
 
-  IF strpos(NEW.storage_path, '..') > 0 OR left(NEW.storage_path, 9) <> 'couriers/' THEN
-    RAISE EXCEPTION 'Invalid courier photo storage path.';
+  IF strpos(NEW.storage_path, '..') > 0 OR left(NEW.storage_path, length(v_prefix)) <> v_prefix THEN
+    RAISE EXCEPTION 'Invalid courier photo storage path (must match parent courier folder).';
   END IF;
 
   IF NEW.thumbnail_path IS NOT NULL AND btrim(NEW.thumbnail_path) <> '' THEN
-    IF strpos(NEW.thumbnail_path, '..') > 0 OR left(NEW.thumbnail_path, 9) <> 'couriers/' THEN
-      RAISE EXCEPTION 'Invalid courier photo thumbnail path.';
+    IF strpos(NEW.thumbnail_path, '..') > 0 OR left(NEW.thumbnail_path, length(v_prefix)) <> v_prefix THEN
+      RAISE EXCEPTION 'Invalid courier photo thumbnail path (must match parent courier folder).';
     END IF;
   END IF;
 
   SELECT COUNT(*) INTO v_count
   FROM public.courier_photos
-  WHERE courier_id = NEW.courier_id;
+  WHERE courier_id = NEW.courier_id
+    AND (TG_OP = 'INSERT' OR id <> NEW.id);
 
   IF v_count >= 10 THEN
     RAISE EXCEPTION 'Maximum 10 photos allowed per courier truck.';
@@ -989,27 +1652,179 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_courier_photos_validate ON public.courier_photos;
 CREATE TRIGGER trg_courier_photos_validate
-BEFORE INSERT OR DELETE ON public.courier_photos
-FOR EACH ROW
-EXECUTE FUNCTION public.trg_validate_courier_photo();
+BEFORE INSERT OR UPDATE OR DELETE ON public.courier_photos
+FOR EACH ROW EXECUTE FUNCTION public.trg_validate_courier_photo();
+
+-- 8f. Parent-aware Storage authorization helpers + tightened storage.objects RLS
+CREATE OR REPLACE FUNCTION public.can_write_storage_object(p_name text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_folder text;
+  v_parent_str text;
+  v_rest text;
+  v_parent_id uuid;
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RETURN false;
+  END IF;
+  IF p_name IS NULL OR btrim(p_name) = '' OR strpos(p_name, '..') > 0 THEN
+    RETURN false;
+  END IF;
+
+  v_folder := split_part(p_name, '/', 1);
+  v_parent_str := split_part(p_name, '/', 2);
+  v_rest := split_part(p_name, '/', 3);
+
+  IF v_rest = '' OR v_parent_str !~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN
+    RETURN false;
+  END IF;
+
+  v_parent_id := v_parent_str::uuid;
+
+  IF v_folder = 'parcels' THEN
+    RETURN EXISTS (
+      SELECT 1 FROM public.parcels
+      WHERE id = v_parent_id
+        AND (status <> 'delivered' OR public.is_active_admin())
+    );
+  ELSIF v_folder = 'boxes' THEN
+    RETURN EXISTS (
+      SELECT 1 FROM public.boxes
+      WHERE id = v_parent_id
+        AND courier_id IS NULL
+        AND status = 'active'
+    );
+  ELSIF v_folder = 'couriers' THEN
+    RETURN EXISTS (
+      SELECT 1 FROM public.couriers
+      WHERE id = v_parent_id
+        AND (status <> 'delivered' OR public.is_active_admin())
+    );
+  END IF;
+
+  RETURN false;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.can_delete_storage_object(p_name text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NOT public.is_active_staff() THEN
+    RETURN false;
+  END IF;
+  IF p_name IS NULL OR btrim(p_name) = '' OR strpos(p_name, '..') > 0 THEN
+    RETURN false;
+  END IF;
+
+  -- Path was legitimately deleted from DB (single photo delete or parent cascade delete)
+  IF EXISTS (SELECT 1 FROM public.storage_cleanup_queue WHERE storage_path = p_name) THEN
+    RETURN true;
+  END IF;
+
+  -- Rollback path: uploaded for an editable parent, but NOT referenced by any live photo row
+  IF public.can_write_storage_object(p_name) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.parcel_photos WHERE storage_path = p_name OR thumbnail_path = p_name)
+       AND NOT EXISTS (SELECT 1 FROM public.box_photos WHERE storage_path = p_name OR thumbnail_path = p_name)
+       AND NOT EXISTS (SELECT 1 FROM public.courier_photos WHERE storage_path = p_name OR thumbnail_path = p_name) THEN
+      RETURN true;
+    END IF;
+  END IF;
+
+  RETURN false;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.can_write_storage_object(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.can_delete_storage_object(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.can_write_storage_object(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.can_delete_storage_object(text) TO authenticated;
+
+-- Apply tightened storage.objects RLS policies when Supabase Storage schema is present
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.tables
+    WHERE table_schema = 'storage' AND table_name = 'objects'
+  ) THEN
+    EXECUTE 'DROP POLICY IF EXISTS "sk_cargo_storage_select" ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS "sk_cargo_storage_insert" ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS "sk_cargo_storage_update" ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS "sk_cargo_storage_delete" ON storage.objects';
+
+    -- Active staff can view/sign valid warehouse photos (bucket remains private)
+    EXECUTE $pol$
+      CREATE POLICY "sk_cargo_storage_select"
+      ON storage.objects FOR SELECT
+      TO authenticated
+      USING (
+        bucket_id = 'parcel-photos'
+        AND public.is_active_staff()
+        AND split_part(name, '/', 1) IN ('parcels', 'boxes', 'couriers')
+        AND strpos(name, '..') = 0
+      )
+    $pol$;
+
+    -- Uploads must target an existing, editable parent parcel/box/courier folder
+    EXECUTE $pol$
+      CREATE POLICY "sk_cargo_storage_insert"
+      ON storage.objects FOR INSERT
+      TO authenticated
+      WITH CHECK (
+        bucket_id = 'parcel-photos'
+        AND public.can_write_storage_object(name)
+      )
+    $pol$;
+
+    -- Deletes require either a DB-deleted cleanup queue entry or an unreferenced rollback upload
+    EXECUTE $pol$
+      CREATE POLICY "sk_cargo_storage_delete"
+      ON storage.objects FOR DELETE
+      TO authenticated
+      USING (
+        bucket_id = 'parcel-photos'
+        AND public.can_delete_storage_object(name)
+      )
+    $pol$;
+  END IF;
+END $$;
 
 -- ============================================================================
--- READ-ONLY VERIFICATION QUERY (Run after applying above to confirm install):
+-- READ-ONLY VERIFICATION QUERIES (Run after applying above to confirm install):
 --
+-- 1. Confirm all 9 RPCs exist with expected security types:
 -- SELECT routine_name, security_type
 -- FROM information_schema.routines
 -- WHERE routine_schema = 'public'
 --   AND routine_name IN (
 --     'rpc_parcels_page', 'rpc_boxes_page', 'rpc_couriers_page',
---     'rpc_customers_page', 'rpc_admin_kpis'
+--     'rpc_customers_page', 'rpc_admin_kpis',
+--     'rpc_load_box_to_courier', 'rpc_unload_box_from_courier',
+--     'rpc_delete_box', 'rpc_delete_courier'
 --   )
 -- ORDER BY routine_name;
 --
--- SELECT trigger_name, event_object_table
--- FROM information_schema.triggers
--- WHERE trigger_schema = 'public'
---   AND trigger_name IN (
---     'trg_parcel_photos_validate', 'trg_box_photos_validate', 'trg_courier_photos_validate'
---   )
--- ORDER BY trigger_name;
+-- 2. Confirm authenticated no longer has INSERT on status_history or writes on box_items/courier_loose_items:
+-- SELECT table_name, privilege_type
+-- FROM information_schema.role_table_grants
+-- WHERE grantee = 'authenticated'
+--   AND table_schema = 'public'
+--   AND table_name IN ('status_history', 'box_items', 'courier_loose_items', 'parcel_photos', 'box_photos', 'courier_photos')
+-- ORDER BY table_name, privilege_type;
+--
+-- 3. Confirm tightened storage.objects policies (SELECT, INSERT, DELETE — no UPDATE):
+-- SELECT policyname, cmd
+-- FROM pg_policies
+-- WHERE schemaname = 'storage' AND tablename = 'objects'
+--   AND policyname LIKE 'sk_cargo_storage_%'
+-- ORDER BY policyname;
 -- ============================================================================

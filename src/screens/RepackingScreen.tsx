@@ -91,9 +91,16 @@ export const RepackingScreen: React.FC = () => {
   // Modal View: 'details' or 'add_parcels'
   const [modalView, setModalView] = useState<'details' | 'add_parcels'>('details');
 
-  // Stored parcels available to pack
+  // Stored parcels available to pack (server-side searchable + paginated)
+  const PICKER_PAGE_SIZE = 50;
   const [storedParcels, setStoredParcels] = useState<ParcelWithDetails[]>([]);
   const [loadingStoredParcels, setLoadingStoredParcels] = useState(false);
+  const [pickerLoadingMore, setPickerLoadingMore] = useState(false);
+  const [pickerHasMore, setPickerHasMore] = useState(false);
+  const [pickerTotal, setPickerTotal] = useState(0);
+  const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerOffset, setPickerOffset] = useState(0);
+  const pickerReqIdRef = useRef(0);
   const [packQtyMap, setPackQtyMap] = useState<Record<string, string>>({});
   const [packingItemId, setPackingItemId] = useState<string | null>(null);
   const [removingBoxItemId, setRemovingBoxItemId] = useState<string | null>(null);
@@ -321,39 +328,74 @@ export const RepackingScreen: React.FC = () => {
     }
   }, [selectedBoxId, loadBoxDetails]);
 
-  // Load available stored parcels to pack (lightweight query: stored parcels only)
-  const loadAvailableStoredParcels = useCallback(async () => {
-    try {
-      setLoadingStoredParcels(true);
-      const res = await repository.getParcelsPaginated({ status: 'stored', limit: 200, offset: 0 });
-      // Only parcels that have pieces remaining in warehouse storage
-      const available = res.items.filter((p) => p.breakdown.stored_qty > 0);
-      setStoredParcels(available);
+  // Load available stored parcels to pack (server-side search + pagination, never capped at 200)
+  const loadAvailableStoredParcels = useCallback(
+    async (opts: { offset?: number; append?: boolean; query?: string } = {}) => {
+      const { offset = 0, append = false, query = pickerSearch } = opts;
+      const reqId = ++pickerReqIdRef.current;
+      try {
+        if (append) setPickerLoadingMore(true);
+        else setLoadingStoredParcels(true);
 
-      // Initialize default quantities to pack per item
-      const qMap: Record<string, string> = {};
-      available.forEach((p) => {
-        p.items.forEach((it) => {
-          if (it.stored_qty > 0) {
-            qMap[it.id] = String(it.stored_qty);
-          }
+        const res = await repository.getParcelsPaginated({
+          status: 'stored',
+          query: query.trim() || undefined,
+          limit: PICKER_PAGE_SIZE,
+          offset,
         });
-      });
-      setPackQtyMap(qMap);
-    } catch (err) {
-      logDevError('Failed to load stored parcels:', err);
-    } finally {
-      setLoadingStoredParcels(false);
-    }
-  }, [repository]);
+        if (reqId !== pickerReqIdRef.current) return;
+
+        // Only parcels that have pieces remaining in warehouse storage
+        const available = res.items.filter((p) => p.breakdown.stored_qty > 0);
+        setStoredParcels((prev) =>
+          append
+            ? [...prev, ...available.filter((p) => !prev.some((existing) => existing.id === p.id))]
+            : available
+        );
+        setPickerHasMore(res.hasMore);
+        setPickerTotal(res.total);
+        setPickerOffset(offset + res.items.length);
+
+        // Initialize default quantities to pack per item (preserving any user edits)
+        setPackQtyMap((prev) => {
+          const next = append ? { ...prev } : {};
+          available.forEach((p) => {
+            p.items.forEach((it) => {
+              if (it.stored_qty > 0 && next[it.id] === undefined) {
+                next[it.id] = String(it.stored_qty);
+              }
+            });
+          });
+          return next;
+        });
+      } catch (err) {
+        logDevError('Failed to load stored parcels:', err);
+      } finally {
+        if (reqId === pickerReqIdRef.current) {
+          setLoadingStoredParcels(false);
+          setPickerLoadingMore(false);
+        }
+      }
+    },
+    [repository, pickerSearch]
+  );
+
+  // Debounced picker search while in 'add_parcels' view
+  useEffect(() => {
+    if (modalView !== 'add_parcels') return;
+    const timer = setTimeout(() => {
+      void loadAvailableStoredParcels({ offset: 0, append: false, query: pickerSearch });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [modalView, pickerSearch, loadAvailableStoredParcels]);
 
   const handleOpenAddParcelsView = () => {
     if (isBoxLocked) {
       alert(`⚠️ Big Box is ${boxLockReason}. Modifying is not permitted.`);
       return;
     }
+    setPickerSearch('');
     setModalView('add_parcels');
-    loadAvailableStoredParcels();
   };
 
   // Create new box
@@ -1088,6 +1130,26 @@ export const RepackingScreen: React.FC = () => {
                   Select available stored packages to pack into {activeBox.box_code}:
                 </p>
 
+                <div className="relative shrink-0">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={pickerSearch}
+                    onChange={(e) => setPickerSearch(e.target.value)}
+                    placeholder="Search parcel code, customer, or item..."
+                    className="w-full pl-8 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/30"
+                  />
+                  {pickerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setPickerSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
                 <div className="flex-1 overflow-y-auto space-y-3 pr-1">
                   {loadingStoredParcels ? (
                     <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2">
@@ -1193,6 +1255,25 @@ export const RepackingScreen: React.FC = () => {
                         </div>
                       );
                     })
+                  )}
+                  {!loadingStoredParcels && pickerHasMore && (
+                    <button
+                      type="button"
+                      disabled={pickerLoadingMore}
+                      onClick={() =>
+                        void loadAvailableStoredParcels({
+                          offset: pickerOffset,
+                          append: true,
+                          query: pickerSearch,
+                        })
+                      }
+                      className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      {pickerLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>
+                        Load more stored parcels ({storedParcels.length} of {pickerTotal})
+                      </span>
+                    </button>
                   )}
                 </div>
               </>

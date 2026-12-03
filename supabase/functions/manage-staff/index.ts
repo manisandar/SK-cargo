@@ -328,57 +328,70 @@ Deno.serve(async (req) => {
         }
       }
 
-      // 5. Build Auth & DB updates + rollback info
+      // 5. Build DB & Auth updates — apply DB FIRST so any Auth failure rolls back DB cleanly
+      //    (prevents irreversible password changes when a DB profile update fails).
       const authUpdates: Record<string, unknown> = {};
-      const authRollback: Record<string, unknown> = {};
       if (nextEmail && nextEmail !== target.email) {
         authUpdates.email = nextEmail;
         authUpdates.email_confirm = true;
-        authRollback.email = target.email;
-        authRollback.email_confirm = true;
       }
       if (nextPassword && nextPassword.length > 0) {
         authUpdates.password = nextPassword;
       }
       if (nextIsActive !== undefined && nextIsActive !== target.is_active) {
         authUpdates.ban_duration = nextIsActive ? 'none' : '876000h';
-        authRollback.ban_duration = target.is_active ? 'none' : '876000h';
       }
 
       const dbUpdates: Record<string, unknown> = {};
-      if (nextEmail) dbUpdates.email = nextEmail;
-      if (nextUsername) dbUpdates.username = nextUsername;
-      if (nextName) dbUpdates.name = nextName;
-      if (nextRole) dbUpdates.role = nextRole;
-      if (nextIsActive !== undefined) dbUpdates.is_active = nextIsActive;
+      const dbRollback: Record<string, unknown> = {};
+      if (nextEmail && nextEmail !== target.email) {
+        dbUpdates.email = nextEmail;
+        dbRollback.email = target.email;
+      }
+      if (nextUsername && nextUsername !== target.username) {
+        dbUpdates.username = nextUsername;
+        dbRollback.username = target.username;
+      }
+      if (nextName && nextName !== target.name) {
+        dbUpdates.name = nextName;
+        dbRollback.name = target.name;
+      }
+      if (nextRole && nextRole !== target.role) {
+        dbUpdates.role = nextRole;
+        dbRollback.role = target.role;
+      }
+      if (nextIsActive !== undefined && nextIsActive !== target.is_active) {
+        dbUpdates.is_active = nextIsActive;
+        dbRollback.is_active = target.is_active;
+      }
+
+      let updatedUser = target;
+      if (Object.keys(dbUpdates).length > 0) {
+        const { data: updated, error: updErr } = await adminClient
+          .from('staff_users')
+          .update(dbUpdates)
+          .eq('id', targetId)
+          .select('id, email, username, name, role, is_owner, is_active, created_at')
+          .single();
+
+        if (updErr || !updated) {
+          return jsonResponse(req, { error: 'Failed to update staff profile.' }, 400);
+        }
+        updatedUser = updated;
+      }
 
       if (Object.keys(authUpdates).length > 0) {
         const { error: authUpdErr } = await adminClient.auth.admin.updateUserById(targetId, authUpdates);
         if (authUpdErr) {
+          // Roll back DB profile to exact previous values so Auth & staff_users never diverge
+          if (Object.keys(dbRollback).length > 0) {
+            await adminClient.from('staff_users').update(dbRollback).eq('id', targetId);
+          }
           return jsonResponse(req, { error: authUpdErr.message }, 400);
         }
       }
 
-      if (Object.keys(dbUpdates).length === 0) {
-        return jsonResponse(req, { user: target }, 200);
-      }
-
-      const { data: updated, error: updErr } = await adminClient
-        .from('staff_users')
-        .update(dbUpdates)
-        .eq('id', targetId)
-        .select('id, email, username, name, role, is_owner, is_active, created_at')
-        .single();
-
-      if (updErr) {
-        // Roll back Auth changes so Auth & staff_users never diverge
-        if (Object.keys(authRollback).length > 0) {
-          await adminClient.auth.admin.updateUserById(targetId, authRollback);
-        }
-        return jsonResponse(req, { error: 'Failed to update staff profile.' }, 400);
-      }
-
-      return jsonResponse(req, { user: updated }, 200);
+      return jsonResponse(req, { user: updatedUser }, 200);
     }
 
     // ------------------------------------------------------------------------

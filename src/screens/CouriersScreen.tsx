@@ -108,13 +108,26 @@ export const CouriersScreen: React.FC = () => {
   // Manage Modal View State: 'details' | 'load_box' | 'load_parcel'
   const [modalView, setModalView] = useState<'details' | 'load_box' | 'load_parcel'>('details');
 
-  // Load Boxes list
+  // Load Boxes list (server-side searchable + paginated)
+  const PICKER_PAGE_SIZE = 50;
   const [availableBoxes, setAvailableBoxes] = useState<BoxWithDetails[]>([]);
   const [loadingBoxes, setLoadingBoxes] = useState(false);
+  const [boxPickerLoadingMore, setBoxPickerLoadingMore] = useState(false);
+  const [boxPickerHasMore, setBoxPickerHasMore] = useState(false);
+  const [boxPickerTotal, setBoxPickerTotal] = useState(0);
+  const [boxPickerOffset, setBoxPickerOffset] = useState(0);
+  const [boxPickerSearch, setBoxPickerSearch] = useState('');
+  const boxPickerReqIdRef = useRef(0);
 
-  // Load Loose Parcels list
+  // Load Loose Parcels list (server-side searchable + paginated)
   const [availableParcels, setAvailableParcels] = useState<ParcelWithDetails[]>([]);
   const [loadingParcels, setLoadingParcels] = useState(false);
+  const [parcelPickerLoadingMore, setParcelPickerLoadingMore] = useState(false);
+  const [parcelPickerHasMore, setParcelPickerHasMore] = useState(false);
+  const [parcelPickerTotal, setParcelPickerTotal] = useState(0);
+  const [parcelPickerOffset, setParcelPickerOffset] = useState(0);
+  const [parcelPickerSearch, setParcelPickerSearch] = useState('');
+  const parcelPickerReqIdRef = useRef(0);
   const [looseQtyMap, setLooseQtyMap] = useState<Record<string, string>>({});
   const [loadingCargoId, setLoadingCargoId] = useState<string | null>(null);
   const [unloadingCargoId, setUnloadingCargoId] = useState<string | null>(null);
@@ -397,19 +410,54 @@ export const CouriersScreen: React.FC = () => {
     }
   };
 
-  // Switch to Load Boxes View (lightweight query: active unassigned boxes only)
-  const handleOpenLoadBoxView = async () => {
+  // Fetch unassigned active boxes (server-side search + pagination, never capped at 200)
+  const fetchAvailableBoxes = useCallback(
+    async (opts: { offset?: number; append?: boolean; query?: string } = {}) => {
+      const { offset = 0, append = false, query = boxPickerSearch } = opts;
+      const reqId = ++boxPickerReqIdRef.current;
+      if (append) setBoxPickerLoadingMore(true);
+      else setLoadingBoxes(true);
+      try {
+        const res = await repository.getBoxesPaginated({
+          unassignedOnly: true,
+          query: query.trim() || undefined,
+          limit: PICKER_PAGE_SIZE,
+          offset,
+        });
+        if (reqId !== boxPickerReqIdRef.current) return;
+        const unassigned = res.items.filter((b) => !b.courier_id);
+        setAvailableBoxes((prev) =>
+          append
+            ? [...prev, ...unassigned.filter((b) => !prev.some((existing) => existing.id === b.id))]
+            : unassigned
+        );
+        setBoxPickerHasMore(res.hasMore);
+        setBoxPickerTotal(res.total);
+        setBoxPickerOffset(offset + res.items.length);
+      } catch (err) {
+        logDevError('Failed to load unassigned boxes:', err);
+      } finally {
+        if (reqId === boxPickerReqIdRef.current) {
+          setLoadingBoxes(false);
+          setBoxPickerLoadingMore(false);
+        }
+      }
+    },
+    [repository, boxPickerSearch]
+  );
+
+  useEffect(() => {
+    if (modalView !== 'load_box') return;
+    const timer = setTimeout(() => {
+      void fetchAvailableBoxes({ offset: 0, append: false, query: boxPickerSearch });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [modalView, boxPickerSearch, fetchAvailableBoxes]);
+
+  // Switch to Load Boxes View
+  const handleOpenLoadBoxView = () => {
+    setBoxPickerSearch('');
     setModalView('load_box');
-    setLoadingBoxes(true);
-    try {
-      const res = await repository.getBoxesPaginated({ unassignedOnly: true, limit: 200, offset: 0 });
-      const unassigned = res.items.filter((b) => !b.courier_id);
-      setAvailableBoxes(unassigned);
-    } catch (err) {
-      logDevError('Failed to load unassigned boxes:', err);
-    } finally {
-      setLoadingBoxes(false);
-    }
   };
 
   // Execute loading box
@@ -445,29 +493,66 @@ export const CouriersScreen: React.FC = () => {
     }
   };
 
-  // Switch to Load Loose Parcels View (lightweight query: stored parcels only)
-  const handleOpenLoadParcelView = async () => {
-    setModalView('load_parcel');
-    setLoadingParcels(true);
-    try {
-      const res = await repository.getParcelsPaginated({ status: 'stored', limit: 200, offset: 0 });
-      const available = res.items.filter((p) => p.breakdown.stored_qty > 0);
-      setAvailableParcels(available);
-
-      const qMap: Record<string, string> = {};
-      available.forEach((p) => {
-        p.items.forEach((it) => {
-          if (it.stored_qty > 0) {
-            qMap[it.id] = String(it.stored_qty);
-          }
+  // Fetch stored loose parcels (server-side search + pagination, never capped at 200)
+  const fetchAvailableParcels = useCallback(
+    async (opts: { offset?: number; append?: boolean; query?: string } = {}) => {
+      const { offset = 0, append = false, query = parcelPickerSearch } = opts;
+      const reqId = ++parcelPickerReqIdRef.current;
+      if (append) setParcelPickerLoadingMore(true);
+      else setLoadingParcels(true);
+      try {
+        const res = await repository.getParcelsPaginated({
+          status: 'stored',
+          query: query.trim() || undefined,
+          limit: PICKER_PAGE_SIZE,
+          offset,
         });
-      });
-      setLooseQtyMap(qMap);
-    } catch (err) {
-      logDevError('Failed to load loose parcels:', err);
-    } finally {
-      setLoadingParcels(false);
-    }
+        if (reqId !== parcelPickerReqIdRef.current) return;
+        const available = res.items.filter((p) => p.breakdown.stored_qty > 0);
+        setAvailableParcels((prev) =>
+          append
+            ? [...prev, ...available.filter((p) => !prev.some((existing) => existing.id === p.id))]
+            : available
+        );
+        setParcelPickerHasMore(res.hasMore);
+        setParcelPickerTotal(res.total);
+        setParcelPickerOffset(offset + res.items.length);
+
+        setLooseQtyMap((prev) => {
+          const next = append ? { ...prev } : {};
+          available.forEach((p) => {
+            p.items.forEach((it) => {
+              if (it.stored_qty > 0 && next[it.id] === undefined) {
+                next[it.id] = String(it.stored_qty);
+              }
+            });
+          });
+          return next;
+        });
+      } catch (err) {
+        logDevError('Failed to load loose parcels:', err);
+      } finally {
+        if (reqId === parcelPickerReqIdRef.current) {
+          setLoadingParcels(false);
+          setParcelPickerLoadingMore(false);
+        }
+      }
+    },
+    [repository, parcelPickerSearch]
+  );
+
+  useEffect(() => {
+    if (modalView !== 'load_parcel') return;
+    const timer = setTimeout(() => {
+      void fetchAvailableParcels({ offset: 0, append: false, query: parcelPickerSearch });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [modalView, parcelPickerSearch, fetchAvailableParcels]);
+
+  // Switch to Load Loose Parcels View
+  const handleOpenLoadParcelView = () => {
+    setParcelPickerSearch('');
+    setModalView('load_parcel');
   };
 
   // Execute load loose parcel item
@@ -1547,6 +1632,26 @@ export const CouriersScreen: React.FC = () => {
                   Pick an available big box to load onto truck {activeCourier.truck_no}:
                 </p>
 
+                <div className="relative shrink-0">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={boxPickerSearch}
+                    onChange={(e) => setBoxPickerSearch(e.target.value)}
+                    placeholder="Search box code, customer, or parcel..."
+                    className="w-full pl-8 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/30"
+                  />
+                  {boxPickerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setBoxPickerSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
                 <div className="flex-1 overflow-y-auto space-y-2 pr-1">
                   {loadingBoxes ? (
                     <div className="p-8 text-center text-xs text-slate-400 dark:text-slate-500">Loading available boxes...</div>
@@ -1579,6 +1684,25 @@ export const CouriersScreen: React.FC = () => {
                       </div>
                     ))
                   )}
+                  {!loadingBoxes && boxPickerHasMore && (
+                    <button
+                      type="button"
+                      disabled={boxPickerLoadingMore}
+                      onClick={() =>
+                        void fetchAvailableBoxes({
+                          offset: boxPickerOffset,
+                          append: true,
+                          query: boxPickerSearch,
+                        })
+                      }
+                      className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      {boxPickerLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>
+                        Load more big boxes ({availableBoxes.length} of {boxPickerTotal})
+                      </span>
+                    </button>
+                  )}
                 </div>
               </>
             ) : (
@@ -1608,6 +1732,26 @@ export const CouriersScreen: React.FC = () => {
                 <p className="text-xs text-slate-500 dark:text-slate-400 shrink-0">
                   Select available stored packages to load directly onto truck {activeCourier.truck_no}:
                 </p>
+
+                <div className="relative shrink-0">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={parcelPickerSearch}
+                    onChange={(e) => setParcelPickerSearch(e.target.value)}
+                    placeholder="Search parcel code, customer, or item..."
+                    className="w-full pl-8 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/30"
+                  />
+                  {parcelPickerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setParcelPickerSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
 
                 <div className="flex-1 overflow-y-auto space-y-3 pr-1">
                   {loadingParcels ? (
@@ -1710,6 +1854,25 @@ export const CouriersScreen: React.FC = () => {
                         </div>
                       );
                     })
+                  )}
+                  {!loadingParcels && parcelPickerHasMore && (
+                    <button
+                      type="button"
+                      disabled={parcelPickerLoadingMore}
+                      onClick={() =>
+                        void fetchAvailableParcels({
+                          offset: parcelPickerOffset,
+                          append: true,
+                          query: parcelPickerSearch,
+                        })
+                      }
+                      className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      {parcelPickerLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>
+                        Load more stored parcels ({availableParcels.length} of {parcelPickerTotal})
+                      </span>
+                    </button>
                   )}
                 </div>
               </>

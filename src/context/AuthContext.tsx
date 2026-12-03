@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { StaffUser } from '../types';
 import { useRepository } from '../data';
 import { clearAllClientCaches } from '../utils/inMemoryCache';
@@ -24,13 +24,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const repository = useRepository();
   const [user, setUser] = useState<StaffUser | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  // Monotonic session epoch guards against stale in-flight profile checks
+  // completing after logout, account switch, or cross-tab session change.
+  const sessionEpochRef = useRef<number>(0);
 
   const refreshUser = useCallback(async () => {
+    const epoch = ++sessionEpochRef.current;
     try {
       // Fast parallel startup: if a verified session-scoped staff profile exists for
       // the active auth session, render immediately so the initial page data fetch
       // runs in parallel with live staff_users verification.
       const cachedProfile = await readCachedStaffProfileForSession();
+      if (epoch !== sessionEpochRef.current) return;
       if (cachedProfile) {
         setUser(cachedProfile);
         setLoading(false);
@@ -38,14 +43,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // Production-ready initialization: never auto-inject sample parcels/customers/couriers.
       await repository.seedInitialData();
+      if (epoch !== sessionEpochRef.current) return;
       const currentUser = await repository.getCurrentUser();
+      if (epoch !== sessionEpochRef.current) return;
       writeCachedStaffProfile(currentUser);
       setUser(currentUser);
     } catch {
+      if (epoch !== sessionEpochRef.current) return;
       writeCachedStaffProfile(null);
       setUser(null);
     } finally {
-      setLoading(false);
+      if (epoch === sessionEpochRef.current) {
+        setLoading(false);
+      }
     }
   }, [repository]);
 
@@ -66,19 +76,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (typeof window === 'undefined') return;
     const handleStorage = (e: StorageEvent) => {
       if (e.key === AUTH_SYNC_STORAGE_KEY && e.newValue) {
+        sessionEpochRef.current += 1;
         clearAllClientCaches();
         writeCachedStaffProfile(null);
         if (e.newValue.startsWith('logout:')) {
           clearSupabaseLocalSession();
           setUser(null);
+          setLoading(false);
         } else {
           void refreshUser();
         }
       } else if (e.key && e.key.startsWith('sb-') && e.newValue === null) {
         // Supabase auth token removed in another tab
+        sessionEpochRef.current += 1;
         clearAllClientCaches();
         writeCachedStaffProfile(null);
         setUser(null);
+        setLoading(false);
       }
     };
     window.addEventListener('storage', handleStorage);
@@ -86,19 +100,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [refreshUser]);
 
   const login = async (identifier: string, password?: string, rememberMe: boolean = true): Promise<StaffUser> => {
+    const epoch = ++sessionEpochRef.current;
     clearAllClientCaches(); // Purge cache on user login/switch
     writeCachedStaffProfile(null);
     const loggedUser = await repository.login(identifier, password, rememberMe);
-    writeCachedStaffProfile(loggedUser);
-    setUser(loggedUser);
-    broadcastAuthSessionEvent('login');
+    if (epoch === sessionEpochRef.current) {
+      writeCachedStaffProfile(loggedUser);
+      setUser(loggedUser);
+      setLoading(false);
+      broadcastAuthSessionEvent('login');
+    }
     return loggedUser;
   };
 
   const logout = async (): Promise<void> => {
+    sessionEpochRef.current += 1;
     clearAllClientCaches(); // Purge all in-memory signed URLs and query caches immediately
     writeCachedStaffProfile(null);
     setUser(null);
+    setLoading(false);
     try {
       await repository.logout();
     } catch {
