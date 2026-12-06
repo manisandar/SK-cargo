@@ -14,7 +14,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const DEFAULT_ALLOWED_ORIGINS = [
-  'https://sk-cargo.minkhanttin.workers.dev',
+  'https://sk-cargo.aquilmax.workers.dev',
 ];
 
 const MIN_PASSWORD_LENGTH = 8;
