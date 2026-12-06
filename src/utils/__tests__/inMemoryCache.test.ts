@@ -143,6 +143,7 @@ async function runTests() {
   console.log('Test 9: Storage cleanup lazy-Thenable RPC execution & queue drain...');
   const executedRpcs: Array<{ fn: string; args?: Record<string, unknown> }> = [];
   let removeShouldFail = false;
+  let ackShouldFail = false;
   let pendingQueue = ['parcels/p1/orphan.webp', 'boxes/b1/orphan.webp'];
 
   // Simulates @supabase/supabase-js PostgrestFilterBuilder: HTTP only fires inside .then()!
@@ -172,40 +173,50 @@ async function runTests() {
         if (fn === 'rpc_list_pending_storage_cleanup') {
           return { data: [...pendingQueue], error: null };
         }
+        if (fn === 'rpc_ack_storage_cleanup' && ackShouldFail) {
+          return { data: null, error: { message: 'ack failed' } };
+        }
         return { data: null, error: null };
       });
     },
   };
 
-  // 9a: Successful remove MUST actually execute rpc_ack_storage_cleanup
+  // 9a: Successful remove + ack MUST return true and execute rpc_ack_storage_cleanup
   const ok = await removeStoragePathsWithAck(mockClient, 'parcel-photos', ['parcels/p1/a.webp'], { retryDelayMs: 0 });
-  assert(ok === true, 'Successful storage remove should return true');
+  assert(ok === true, 'Successful storage remove + ack should return true');
   assert(
     executedRpcs.length === 1 && executedRpcs[0].fn === 'rpc_ack_storage_cleanup',
     `Expected rpc_ack_storage_cleanup to execute once, got ${JSON.stringify(executedRpcs)}`
   );
 
-  // 9b: Failed remove after retry MUST actually execute rpc_record_storage_cleanup_failure
+  // 9b: Failed ack MUST report false (never false success)
+  executedRpcs.length = 0;
+  ackShouldFail = true;
+  const ackFailed = await removeStoragePathsWithAck(mockClient, 'parcel-photos', ['parcels/p1/ack-fail.webp'], { retryDelayMs: 0 });
+  assert(ackFailed === false, 'Failed rpc_ack_storage_cleanup must return false');
+  ackShouldFail = false;
+
+  // 9c: Failed remove after retry MUST execute rpc_record_storage_cleanup_failure and report removed=0 on drain
   executedRpcs.length = 0;
   removeShouldFail = true;
-  const failed = await removeStoragePathsWithAck(mockClient, 'parcel-photos', ['parcels/p1/b.webp'], { retryDelayMs: 0 });
-  assert(failed === false, 'Failed storage remove should return false');
+  const drainFail = await drainPendingStorageCleanup(mockClient, 'parcel-photos', 20, { retryDelayMs: 0 });
+  assert(drainFail.ok === false && drainFail.removed === 0, `Failed drain must report ok=false, removed=0; got ${JSON.stringify(drainFail)}`);
   assert(
-    executedRpcs.length === 1 && executedRpcs[0].fn === 'rpc_record_storage_cleanup_failure',
-    `Expected rpc_record_storage_cleanup_failure to execute once, got ${JSON.stringify(executedRpcs)}`
+    executedRpcs.map((r) => r.fn).join(',') === 'rpc_list_pending_storage_cleanup,rpc_record_storage_cleanup_failure',
+    `Expected list + failure-record RPCs, got ${executedRpcs.map((r) => r.fn).join(',')}`
   );
 
-  // 9c: Queue drain MUST list pending paths, remove from storage, and ack them
+  // 9d: Successful queue drain MUST list pending paths, remove from storage, ack them, and report confirmed count
   executedRpcs.length = 0;
   removeShouldFail = false;
-  const drainedCount = await drainPendingStorageCleanup(mockClient, 'parcel-photos', 20, { retryDelayMs: 0 });
-  assert(drainedCount === 2, `Expected 2 drained paths, got ${drainedCount}`);
+  const drainRes = await drainPendingStorageCleanup(mockClient, 'parcel-photos', 20, { retryDelayMs: 0 });
+  assert(drainRes.ok === true && drainRes.removed === 2 && drainRes.hasMore === false, `Unexpected drainRes: ${JSON.stringify(drainRes)}`);
   assert(pendingQueue.length === 0, 'Pending queue should be empty after drain');
   assert(
     executedRpcs.map((r) => r.fn).join(',') === 'rpc_list_pending_storage_cleanup,rpc_ack_storage_cleanup',
     `Expected list + ack RPC sequence, got ${executedRpcs.map((r) => r.fn).join(',')}`
   );
-  console.log('✅ Test 9 Passed: Lazy-Thenable cleanup RPCs execute over network and drain queue.');
+  console.log('✅ Test 9 Passed: Lazy-Thenable cleanup RPCs, error checks, and queue drain verified.');
 
   console.log('🎉 ALL IN-MEMORY SWR CACHE & SECURITY TESTS PASSED!');
 }

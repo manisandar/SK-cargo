@@ -3,8 +3,8 @@
  *
  * IMPORTANT: `@supabase/supabase-js` `.rpc(...)` returns a lazy PostgrestFilterBuilder
  * (Thenable) that does NOT send an HTTP request until awaited or `.then()` is called.
- * Every cleanup RPC call here is explicitly awaited so acknowledgements and failure
- * records are always transmitted over the network.
+ * Every cleanup RPC call here is explicitly awaited and checked for errors so
+ * acknowledgements and failure records are always transmitted and accurately reported.
  */
 
 export interface StorageCleanupClient {
@@ -17,6 +17,32 @@ export interface StorageCleanupClient {
     fn: string,
     args?: Record<string, unknown>
   ): PromiseLike<{ data?: unknown; error: { message?: string } | null }>;
+}
+
+export interface StorageDrainResult {
+  removed: number;
+  hasMore: boolean;
+  ok: boolean;
+}
+
+async function acknowledgeCleanup(
+  client: StorageCleanupClient,
+  paths: string[],
+  onDevError?: (msg: string) => void
+): Promise<boolean> {
+  try {
+    const { error } = await client.rpc('rpc_ack_storage_cleanup', { p_paths: paths });
+    if (error) {
+      if (onDevError) onDevError(error.message || 'Cleanup acknowledgement failed');
+      return false;
+    }
+    return true;
+  } catch (err) {
+    if (onDevError) {
+      onDevError(err instanceof Error ? err.message : 'Cleanup acknowledgement threw');
+    }
+    return false;
+  }
 }
 
 export async function removeStoragePathsWithAck(
@@ -32,12 +58,7 @@ export async function removeStoragePathsWithAck(
 
   const { error } = await client.storage.from(bucket).remove(clean);
   if (!error) {
-    try {
-      await client.rpc('rpc_ack_storage_cleanup', { p_paths: clean });
-    } catch {
-      // Non-fatal: storage objects are already removed
-    }
-    return true;
+    return acknowledgeCleanup(client, clean, options.onDevError);
   }
 
   // Retry once after brief backoff for transient storage network failures
@@ -46,12 +67,7 @@ export async function removeStoragePathsWithAck(
   }
   const { error: retryErr } = await client.storage.from(bucket).remove(clean);
   if (!retryErr) {
-    try {
-      await client.rpc('rpc_ack_storage_cleanup', { p_paths: clean });
-    } catch {
-      // Non-fatal
-    }
-    return true;
+    return acknowledgeCleanup(client, clean, options.onDevError);
   }
 
   // Record failure in durable storage_cleanup_queue so orphans are never silently lost
@@ -73,27 +89,41 @@ export async function removeStoragePathsWithAck(
 /**
  * Admin-only, Free-Tier-friendly queue drainer.
  * Fetches up to `limit` pending unreferenced paths from `storage_cleanup_queue`,
- * removes them from Storage, and acknowledges (or records retry failure) in Postgres.
+ * removes them from Storage, acknowledges in Postgres, and reports ONLY confirmed results.
  */
 export async function drainPendingStorageCleanup(
   client: StorageCleanupClient,
   bucket: string,
   limit: number = 20,
   options: { retryDelayMs?: number; onDevError?: (msg: string) => void } = {}
-): Promise<number> {
+): Promise<StorageDrainResult> {
   try {
     const { data, error } = await client.rpc('rpc_list_pending_storage_cleanup', {
       p_limit: limit,
     });
-    if (error || !Array.isArray(data) || data.length === 0) {
-      return 0;
+    if (error) {
+      if (options.onDevError) options.onDevError(error.message || 'Failed to list pending cleanup');
+      return { removed: 0, hasMore: false, ok: false };
     }
-    const paths = (data as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
-    if (paths.length === 0) return 0;
+    if (!Array.isArray(data) || data.length === 0) {
+      return { removed: 0, hasMore: false, ok: true };
+    }
 
-    await removeStoragePathsWithAck(client, bucket, paths, options);
-    return paths.length;
-  } catch {
-    return 0;
+    const paths = (data as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+    if (paths.length === 0) {
+      return { removed: 0, hasMore: false, ok: true };
+    }
+
+    const ok = await removeStoragePathsWithAck(client, bucket, paths, options);
+    return {
+      removed: ok ? paths.length : 0,
+      hasMore: paths.length >= limit,
+      ok,
+    };
+  } catch (err) {
+    if (options.onDevError) {
+      options.onDevError(err instanceof Error ? err.message : 'Storage cleanup drain threw');
+    }
+    return { removed: 0, hasMore: false, ok: false };
   }
 }

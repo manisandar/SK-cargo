@@ -254,6 +254,7 @@ function getExtensionFromMime(mime: string): string {
 
 export class SupabaseRepository implements IRepository {
   private hasDrainedCleanupQueue = false;
+  private cleanupDrainInFlight = false;
 
   private get sb() {
     return getSupabaseClient();
@@ -403,6 +404,7 @@ export class SupabaseRepository implements IRepository {
     }
 
     this.hasDrainedCleanupQueue = false;
+    this.cleanupDrainInFlight = false;
     clearAllClientCaches();
     setSessionPersistence(rememberMe !== false);
 
@@ -436,6 +438,7 @@ export class SupabaseRepository implements IRepository {
 
   async logout(): Promise<void> {
     this.hasDrainedCleanupQueue = false;
+    this.cleanupDrainInFlight = false;
     clearAllClientCaches();
     try {
       await this.sb.auth.signOut({ scope: 'local' });
@@ -2602,9 +2605,10 @@ export class SupabaseRepository implements IRepository {
   // Admin Dashboard KPIs (Zero photo URL signing!)
   // --------------------------------------------------------------------------
   async getAdminKPIs(dateRange?: { from?: string; to?: string }): Promise<AdminKPIData> {
-    // Free-Tier-friendly background queue drain: runs once per Admin session without blocking UI
-    if (!this.hasDrainedCleanupQueue) {
-      this.hasDrainedCleanupQueue = true;
+    // Free-Tier-friendly background queue drain: runs without blocking UI, and only marks
+    // done when confirmed empty (if a batch fails or >20 items remain, next Dashboard visit retries).
+    if (!this.hasDrainedCleanupQueue && !this.cleanupDrainInFlight) {
+      this.cleanupDrainInFlight = true;
       void drainPendingStorageCleanup(this.sb, STORAGE_BUCKET, 20, {
         retryDelayMs: 300,
         onDevError: (msg) => {
@@ -2612,7 +2616,15 @@ export class SupabaseRepository implements IRepository {
             console.error('Background storage cleanup drain failed:', msg);
           }
         },
-      });
+      })
+        .then((res) => {
+          if (res.ok && !res.hasMore) {
+            this.hasDrainedCleanupQueue = true;
+          }
+        })
+        .finally(() => {
+          this.cleanupDrainInFlight = false;
+        });
     }
 
     const cacheKey = getAdminKpiCacheKey(dateRange);
