@@ -107,7 +107,14 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const isStoredOnly =
+    parcel?.status === 'stored' &&
+    (parcel?.breakdown.packed_qty || 0) === 0 &&
+    (parcel?.breakdown.in_transit_qty || 0) === 0 &&
+    (parcel?.breakdown.delivered_qty || 0) === 0;
+
   // Flatten all photos from this parcel lot for the unified Lightbox
+  // Photo deletion is ONLY permitted when the parcel is strictly in Stored status
   const allParcelPhotos: LightboxPhoto[] = useMemo(() => {
     if (!parcel) return [];
     const list: LightboxPhoto[] = [];
@@ -117,7 +124,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       if (item.photos && item.photos.length > 0) {
         for (const ph of item.photos) {
           list.push({
-            id: ph.id,
+            id: isStoredOnly ? ph.id : undefined,
             url: ph.url,
             thumbnailUrl: ph.thumbnail_url || ph.url,
             title,
@@ -135,7 +142,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       }
     }
     return list;
-  }, [parcel]);
+  }, [parcel, isStoredOnly]);
 
   if (!parcel) return null;
 
@@ -145,6 +152,10 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
   };
 
   const handleDeleteExistingPhoto = async (photoId: string) => {
+    if (!isStoredOnly) {
+      setEditError('Photos can only be deleted while the parcel is in Stored status.');
+      return;
+    }
     if (!window.confirm(strings.parcelsList.deletePhotoConfirm)) return;
     try {
       await repository.deleteParcelPhoto(photoId);
@@ -158,7 +169,8 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
       }
     } catch (err) {
       logDevError('Failed to delete photo:', err);
-      setEditError('Could not delete photo. Please retry.');
+      const msg = err instanceof Error ? err.message : 'Could not delete photo. Please retry.';
+      setEditError(msg);
     }
   };
 
@@ -207,15 +219,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
   const isStaffLocked = isStaff && (isToBeReturned || isReturned);
   const isParcelLocked =
     isStaffLocked ||
-    (parcel?.breakdown.packed_qty || 0) > 0 ||
-    (parcel?.breakdown.in_transit_qty || 0) > 0 ||
-    (parcel?.breakdown.delivered_qty || 0) > 0;
-
-  const isStoredOnly =
-    parcel?.status === 'stored' &&
-    (parcel?.breakdown.packed_qty || 0) === 0 &&
-    (parcel?.breakdown.in_transit_qty || 0) === 0 &&
-    (parcel?.breakdown.delivered_qty || 0) === 0;
+    !isStoredOnly;
 
   const isPackedOrInTransit =
     (parcel?.breakdown.packed_qty || 0) > 0 ||
@@ -914,8 +918,8 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
                 const isEditingThis = selectedItemToEdit?.id === it.id;
                 const itemLocations = it.locations || [];
 
-                // Strict edit lock check: Staff cannot edit when returned/to_be_returned, or when packed/dispatched
-                const isLocked = isStaffLocked || it.packed_qty > 0 || it.in_transit_qty > 0 || it.delivered_qty > 0;
+                // Strict edit & photo lock: only allowed while parcel & item are strictly in Stored status
+                const isLocked = !isStoredOnly || it.packed_qty > 0 || it.in_transit_qty > 0 || it.delivered_qty > 0;
 
                 if (isEditingThis) {
                   {/* When editing: Show ONLY the edit form cleanly */}
@@ -1359,7 +1363,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
           photos={allParcelPhotos}
           initialIndex={lightboxIndex}
           onClose={() => setLightboxIndex(null)}
-          onDeletePhoto={handleDeleteExistingPhoto}
+          onDeletePhoto={isStoredOnly ? handleDeleteExistingPhoto : undefined}
         />
       )}
     </>

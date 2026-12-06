@@ -1487,10 +1487,17 @@ export class SupabaseRepository implements IRepository {
     parcelItemId: string | null,
     blob: Blob
   ): Promise<ParcelPhoto> {
-    const { count } = await this.sb
-      .from('parcel_photos')
-      .select('id', { count: 'exact', head: true })
-      .eq('parcel_id', parcelId);
+    const [{ data: parcelRow }, { count: boxRefCount }, { count: looseRefCount }, { count }] = await Promise.all([
+      this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
+      this.sb.from('box_items').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId),
+      this.sb.from('courier_loose_items').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId),
+      this.sb.from('parcel_photos').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId),
+    ]);
+
+    if (!parcelRow) throw new Error('Parcel not found.');
+    if (parcelRow.status !== 'stored' || (boxRefCount ?? 0) > 0 || (looseRefCount ?? 0) > 0) {
+      throw new Error('Parcel photos can only be added while the parcel is in Stored status.');
+    }
 
     if ((count ?? 0) >= MAX_PHOTOS_PER_PARCEL) {
       throw new Error(`Maximum ${MAX_PHOTOS_PER_PARCEL} photos allowed per parcel.`);
@@ -1949,10 +1956,14 @@ export class SupabaseRepository implements IRepository {
     if (photos.length === 0) {
       return (await this.getBoxById(boxId))!;
     }
-    const { count } = await this.sb
-      .from('box_photos')
-      .select('id', { count: 'exact', head: true })
-      .eq('box_id', boxId);
+    const [{ data: boxRow }, { count }] = await Promise.all([
+      this.sb.from('boxes').select('id, status, courier_id').eq('id', boxId).maybeSingle(),
+      this.sb.from('box_photos').select('id', { count: 'exact', head: true }).eq('box_id', boxId),
+    ]);
+    if (!boxRow) throw new Error('Big Box not found.');
+    if (boxRow.courier_id || boxRow.status !== 'active') {
+      throw new Error('Big Box photos can only be modified while the box is stored in warehouse (not loaded on a truck).');
+    }
     if ((count ?? 0) + photos.length > MAX_PHOTOS_PER_BOX) {
       throw new Error(`Maximum ${MAX_PHOTOS_PER_BOX} photos allowed per Big Box.`);
     }
@@ -2422,10 +2433,14 @@ export class SupabaseRepository implements IRepository {
     if (photos.length === 0) {
       return (await this.getCourierById(courierId))!;
     }
-    const { count } = await this.sb
-      .from('courier_photos')
-      .select('id', { count: 'exact', head: true })
-      .eq('courier_id', courierId);
+    const [{ data: courierRow }, { count }] = await Promise.all([
+      this.sb.from('couriers').select('id, status').eq('id', courierId).maybeSingle(),
+      this.sb.from('courier_photos').select('id', { count: 'exact', head: true }).eq('courier_id', courierId),
+    ]);
+    if (!courierRow) throw new Error('Courier not found.');
+    if (courierRow.status !== 'draft') {
+      throw new Error('Truck photos can only be modified while the courier is in Loading (draft) status.');
+    }
     if ((count ?? 0) + photos.length > MAX_PHOTOS_PER_COURIER) {
       throw new Error(`Maximum ${MAX_PHOTOS_PER_COURIER} photos allowed per courier truck.`);
     }

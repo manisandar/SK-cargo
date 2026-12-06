@@ -692,10 +692,9 @@ export const RepackingScreen: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
             {boxes.map((box) => {
             const boxPhotos: LightboxPhoto[] = [];
-            // 1. Repacked Master Box's own photos first
+            // 1. Repacked Master Box's own photos first (read-only preview on list card)
             (box.photos || []).forEach((bp, pi) => {
               boxPhotos.push({
-                id: bp.id,
                 url: bp.url,
                 title: `${box.box_code} • Repacked Master Box`,
                 subtitle: `Box Photo ${pi + 1}`,
@@ -918,7 +917,9 @@ export const RepackingScreen: React.FC = () => {
 
                   {(activeBox.photos || []).length === 0 ? (
                     <p className="text-[11px] text-slate-400 dark:text-slate-500 italic">
-                      Tap &quot;+ Add Box Photo&quot; to upload carton photos.
+                      {isBoxLocked
+                        ? `Photos are locked while this box is ${boxLockReason}.`
+                        : 'Tap "+ Add Box Photo" to upload carton photos.'}
                     </p>
                   ) : (
                     <div className="flex items-center gap-2 overflow-x-auto py-1">
@@ -935,7 +936,7 @@ export const RepackingScreen: React.FC = () => {
                             onClick={() => {
                               const allPhotos: LightboxPhoto[] = [
                                 ...(activeBox.photos || []).map((bp, i) => ({
-                                  id: bp.id,
+                                  id: !isBoxLocked ? bp.id : undefined,
                                   url: bp.url,
                                   title: `${activeBox.box_code} • Repacked Master Box`,
                                   subtitle: `Box Photo ${i + 1}`,
@@ -1289,10 +1290,14 @@ export const RepackingScreen: React.FC = () => {
           photos={lightboxPhotos}
           initialIndex={lightboxIndex}
           onClose={() => setIsLightboxOpen(false)}
-          onDeletePhoto={async (photoId) => {
-            await handleDeleteBoxPhoto(photoId);
-            setIsLightboxOpen(false);
-          }}
+          onDeletePhoto={
+            activeBox && !isBoxLocked
+              ? async (photoId) => {
+                  await handleDeleteBoxPhoto(photoId);
+                  setIsLightboxOpen(false);
+                }
+              : undefined
+          }
         />
       )}
     </div>

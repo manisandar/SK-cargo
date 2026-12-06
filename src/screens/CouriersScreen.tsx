@@ -133,13 +133,19 @@ export const CouriersScreen: React.FC = () => {
   const [unloadingCargoId, setUnloadingCargoId] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  // Courier / Truck Photos upload
+  // Courier / Truck Photos upload (ONLY editable while truck is in Loading / draft status)
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const courierFileInputRef = useRef<HTMLInputElement>(null);
+  const isCourierPhotoEditable = Boolean(activeCourier && activeCourier.status === 'draft');
 
   const handleUploadCourierPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !activeCourier) return;
+    if (activeCourier.status !== 'draft') {
+      alert('Photos can only be added while the courier truck is in Loading (draft) status.');
+      if (courierFileInputRef.current) courierFileInputRef.current.value = '';
+      return;
+    }
     try {
       setIsUploadingPhoto(true);
       const blobs: Blob[] = [];
@@ -167,6 +173,10 @@ export const CouriersScreen: React.FC = () => {
 
   const handleDeleteCourierPhoto = async (photoId: string) => {
     if (!activeCourier) return;
+    if (activeCourier.status !== 'draft') {
+      alert('Photos can only be deleted while the courier truck is in Loading (draft) status.');
+      return;
+    }
     try {
       await repository.deleteCourierPhoto(photoId);
       const updated: CourierWithDetails = {
@@ -182,7 +192,8 @@ export const CouriersScreen: React.FC = () => {
       );
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
-      alert('Failed to delete photo.');
+      const msg = err instanceof Error ? err.message : 'Failed to delete photo.';
+      alert(msg);
     }
   };
 
@@ -883,20 +894,18 @@ export const CouriersScreen: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
             {couriers.map((c) => {
             const courierPhotos: LightboxPhoto[] = [];
-            // 1. Truck Run / Courier's own photos first
+            // 1. Truck Run / Courier's own photos first (read-only preview on list card)
             (c.photos || []).forEach((cp, pi) => {
               courierPhotos.push({
-                id: cp.id,
                 url: cp.url,
                 title: `${c.truck_no || c.courier_code} • Truck Photo`,
                 subtitle: `Truck Photo ${pi + 1}`,
               });
             });
-            // 2. Big box photos and box contents photos
+            // 2. Big box photos and box contents photos (read-only)
             (c.boxes || []).forEach((b) => {
               (b.photos || []).forEach((bp, pi) => {
                 courierPhotos.push({
-                  id: bp.id,
                   url: bp.url,
                   title: `${c.courier_code} • Box ${b.box_code} • Master Carton`,
                   subtitle: `Box Photo ${pi + 1}`,
@@ -1240,35 +1249,39 @@ export const CouriersScreen: React.FC = () => {
                         Truck Photos ({(activeCourier.photos || []).length})
                       </span>
                     </div>
-                    <div>
-                      <input
-                        ref={courierFileInputRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        multiple
-                        className="hidden"
-                        onChange={handleUploadCourierPhoto}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => courierFileInputRef.current?.click()}
-                        disabled={isUploadingPhoto}
-                        className="px-2.5 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-600 text-[#1E75BB] dark:text-[#2D8AD1] rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[32px] shadow-2xs"
-                      >
-                        {isUploadingPhoto ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Plus className="w-3.5 h-3.5" />
-                        )}
-                        <span>Add Photo</span>
-                      </button>
-                    </div>
+                    {isCourierPhotoEditable && (
+                      <div>
+                        <input
+                          ref={courierFileInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          multiple
+                          className="hidden"
+                          onChange={handleUploadCourierPhoto}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => courierFileInputRef.current?.click()}
+                          disabled={isUploadingPhoto}
+                          className="px-2.5 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-600 text-[#1E75BB] dark:text-[#2D8AD1] rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[32px] shadow-2xs"
+                        >
+                          {isUploadingPhoto ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Plus className="w-3.5 h-3.5" />
+                          )}
+                          <span>Add Photo</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {(activeCourier.photos || []).length === 0 ? (
                     <p className="text-[11px] text-slate-400 dark:text-slate-500 italic">
-                      Tap &quot;+ Add Photo&quot; to upload vehicle photos.
+                      {isCourierPhotoEditable
+                        ? 'Tap "+ Add Photo" to upload vehicle photos.'
+                        : 'Photos are locked once the truck is In Transit or Delivered.'}
                     </p>
                   ) : (
                     <div className="flex items-center gap-2 overflow-x-auto py-1">
@@ -1285,14 +1298,14 @@ export const CouriersScreen: React.FC = () => {
                             onClick={() => {
                               const allPhotos: LightboxPhoto[] = [
                                 ...(activeCourier.photos || []).map((cp, i) => ({
-                                  id: cp.id,
+                                  id: isCourierPhotoEditable ? cp.id : undefined,
                                   url: cp.url,
                                   title: `${activeCourier.truck_no || activeCourier.courier_code} • Truck Run`,
                                   subtitle: `Truck Photo ${i + 1}`,
                                 })),
                                 ...((activeCourier.boxes || []).flatMap((b) =>
                                   (b.photos || []).map((bp, i) => ({
-                                    id: bp.id,
+                                    id: undefined,
                                     url: bp.url,
                                     title: `${activeCourier.courier_code} • Box ${b.box_code}`,
                                     subtitle: `Master Box Photo ${i + 1}`,
@@ -1310,19 +1323,21 @@ export const CouriersScreen: React.FC = () => {
                               handleOpenLightbox(allPhotos, pIdx);
                             }}
                           />
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (confirm('Delete this photo of the truck run?')) {
-                                handleDeleteCourierPhoto(p.id);
-                              }
-                            }}
-                            className="absolute top-1 right-1 p-1 bg-black/70 hover:bg-red-600 text-white rounded-md transition-colors"
-                            title="Delete photo"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
+                          {isCourierPhotoEditable && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (confirm('Delete this photo of the truck run?')) {
+                                  handleDeleteCourierPhoto(p.id);
+                                }
+                              }}
+                              className="absolute top-1 right-1 p-1 bg-black/70 hover:bg-red-600 text-white rounded-md transition-colors"
+                              title="Delete photo"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -1982,10 +1997,14 @@ export const CouriersScreen: React.FC = () => {
           photos={lightboxPhotos}
           initialIndex={lightboxIndex}
           onClose={() => setIsLightboxOpen(false)}
-          onDeletePhoto={async (photoId) => {
-            await handleDeleteCourierPhoto(photoId);
-            setIsLightboxOpen(false);
-          }}
+          onDeletePhoto={
+            isCourierPhotoEditable
+              ? async (photoId) => {
+                  await handleDeleteCourierPhoto(photoId);
+                  setIsLightboxOpen(false);
+                }
+              : undefined
+          }
         />
       )}
     </div>

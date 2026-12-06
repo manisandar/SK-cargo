@@ -1422,7 +1422,20 @@ export class LocalRepository implements IRepository {
     return db.parcel_photos.where('parcel_id').equals(parcelId).toArray();
   }
 
+  private async assertParcelPhotoEditable(parcelId: string): Promise<void> {
+    const parcel = await db.parcels.get(parcelId);
+    if (!parcel) throw new Error('Parcel not found.');
+    const [boxItemCount, looseItemCount] = await Promise.all([
+      db.box_items.where('parcel_id').equals(parcelId).count(),
+      db.courier_loose_items.where('parcel_id').equals(parcelId).count(),
+    ]);
+    if (parcel.status !== 'stored' || boxItemCount > 0 || looseItemCount > 0) {
+      throw new Error('Parcel photos can only be added or deleted while the parcel is in Stored status.');
+    }
+  }
+
   async addParcelPhoto(parcelId: string, parcelItemId: string | null, blob: Blob): Promise<ParcelPhoto> {
+    await this.assertParcelPhotoEditable(parcelId);
     const photo: ParcelPhoto = {
       id: crypto.randomUUID(),
       parcel_id: parcelId,
@@ -1435,6 +1448,10 @@ export class LocalRepository implements IRepository {
   }
 
   async deleteParcelPhoto(photoId: string): Promise<void> {
+    const existing = await db.parcel_photos.get(photoId);
+    if (existing) {
+      await this.assertParcelPhotoEditable(existing.parcel_id);
+    }
     await db.parcel_photos.delete(photoId);
   }
 
@@ -1711,6 +1728,9 @@ export class LocalRepository implements IRepository {
   async addBoxPhotos(boxId: string, photos: Blob[], _userId?: string): Promise<BoxWithDetails> {
     const box = await db.boxes.get(boxId);
     if (!box) throw new Error(`Box ${boxId} not found`);
+    if (box.courier_id || box.status !== 'active') {
+      throw new Error('Big Box photos can only be modified while the box is stored in warehouse (not loaded on a truck).');
+    }
     for (const blob of photos) {
       await db.box_photos.add({
         id: crypto.randomUUID(),
@@ -1723,6 +1743,13 @@ export class LocalRepository implements IRepository {
   }
 
   async deleteBoxPhoto(photoId: string): Promise<void> {
+    const photo = await db.box_photos.get(photoId);
+    if (photo) {
+      const box = await db.boxes.get(photo.box_id);
+      if (box && (box.courier_id || box.status !== 'active')) {
+        throw new Error('Big Box photos can only be modified while the box is stored in warehouse (not loaded on a truck).');
+      }
+    }
     await db.box_photos.delete(photoId);
   }
 
@@ -2227,6 +2254,9 @@ export class LocalRepository implements IRepository {
   async addCourierPhotos(courierId: string, photos: Blob[], _userId?: string): Promise<CourierWithDetails> {
     const courier = await db.couriers.get(courierId);
     if (!courier) throw new Error(`Courier ${courierId} not found`);
+    if (courier.status !== 'draft') {
+      throw new Error('Truck photos can only be modified while the courier is in Loading (draft) status.');
+    }
     for (const blob of photos) {
       await db.courier_photos.add({
         id: crypto.randomUUID(),
@@ -2239,6 +2269,13 @@ export class LocalRepository implements IRepository {
   }
 
   async deleteCourierPhoto(photoId: string): Promise<void> {
+    const photo = await db.courier_photos.get(photoId);
+    if (photo) {
+      const courier = await db.couriers.get(photo.courier_id);
+      if (courier && courier.status !== 'draft') {
+        throw new Error('Truck photos can only be modified while the courier is in Loading (draft) status.');
+      }
+    }
     await db.courier_photos.delete(photoId);
   }
 

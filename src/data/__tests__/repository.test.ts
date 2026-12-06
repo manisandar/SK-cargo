@@ -722,6 +722,98 @@ async function runTests() {
   console.assert(typeof custPage1.items[0].total_weight_kg === 'number', 'Customer stats must include total_weight_kg');
   console.log('✅ Test 18 Passed: All 4 paginated query endpoints & counts verified.');
 
+  // Test 19: Strict photo status locks across Parcels, Big Boxes, and Couriers
+  console.log('Test 19: Strict photo add/delete locks (Stored-only parcels, Active-unloaded boxes, Draft-only couriers)...');
+  const lockCust = await repo.createCustomer({ name: 'Photo Lock Test Cust' });
+  const lockBlob = new Blob(['photo-lock-test'], { type: 'image/jpeg' });
+  const lockParcel = await repo.createParcel(
+    {
+      customer_id: lockCust.id,
+      received_at: new Date().toISOString(),
+      items: [
+        {
+          item_name: 'Lock Test Item',
+          sub_name_id: null,
+          name_on_parcel: 'Photo Lock Test Cust',
+          qty: 2,
+          weight_per_piece_kg: 1,
+          weight_kg: 2,
+          length_cm: 10,
+          width_cm: 10,
+          height_cm: 10,
+          photos: [lockBlob],
+        },
+      ],
+    },
+    logged.id
+  );
+  const lockItemId = lockParcel.items[0].id;
+  const lockParcelPhotoId = lockParcel.items[0].photos![0].id;
+
+  // Pack 1 piece into a Big Box -> parcel is no longer strictly Stored
+  const lockBox = await repo.createBox(logged.id);
+  const lockBoxWithPhoto = await repo.addBoxPhotos(lockBox.id, [lockBlob]);
+  const lockBoxPhotoId = lockBoxWithPhoto.photos![0].id;
+  await repo.addParcelItemPiecesToBox(lockBox.id, lockParcel.id, lockItemId, 1, logged.id);
+
+  let blockedParcelAdd = false;
+  try {
+    await repo.addParcelPhoto(lockParcel.id, lockItemId, lockBlob);
+  } catch {
+    blockedParcelAdd = true;
+  }
+  console.assert(blockedParcelAdd, 'Adding photo to packed parcel must be rejected');
+
+  let blockedParcelDel = false;
+  try {
+    await repo.deleteParcelPhoto(lockParcelPhotoId);
+  } catch {
+    blockedParcelDel = true;
+  }
+  console.assert(blockedParcelDel, 'Deleting photo from packed parcel must be rejected');
+
+  // Load Big Box onto a draft courier -> Big Box photos become locked
+  const lockCourier = await repo.createCourier({ truck_no: 'LOCK-01', dispatch_date: '2026-12-06' }, logged.id);
+  const lockCourierWithPhoto = await repo.addCourierPhotos(lockCourier.id, [lockBlob]);
+  const lockCourierPhotoId = lockCourierWithPhoto.photos![0].id;
+  await repo.addBoxToCourier(lockCourier.id, lockBox.id, logged.id);
+
+  let blockedBoxAdd = false;
+  try {
+    await repo.addBoxPhotos(lockBox.id, [lockBlob]);
+  } catch {
+    blockedBoxAdd = true;
+  }
+  console.assert(blockedBoxAdd, 'Adding photo to box loaded on truck must be rejected');
+
+  let blockedBoxDel = false;
+  try {
+    await repo.deleteBoxPhoto(lockBoxPhotoId);
+  } catch {
+    blockedBoxDel = true;
+  }
+  console.assert(blockedBoxDel, 'Deleting photo from box loaded on truck must be rejected');
+
+  // Dispatch courier -> Courier truck photos become locked (in_transit)
+  await repo.updateCourierStatus(lockCourier.id, 'in_transit', logged.id, undefined, '2026-12-06');
+
+  let blockedCourierAdd = false;
+  try {
+    await repo.addCourierPhotos(lockCourier.id, [lockBlob]);
+  } catch {
+    blockedCourierAdd = true;
+  }
+  console.assert(blockedCourierAdd, 'Adding photo to in_transit courier must be rejected');
+
+  let blockedCourierDel = false;
+  try {
+    await repo.deleteCourierPhoto(lockCourierPhotoId);
+  } catch {
+    blockedCourierDel = true;
+  }
+  console.assert(blockedCourierDel, 'Deleting photo from in_transit courier must be rejected');
+  console.log('✅ Test 19 Passed: Strict photo status locks verified across Parcels, Boxes, and Couriers.');
+
   console.log('🎉 ALL REPOSITORY TESTS PASSED SUCCESSFULLY!');
 }
 
