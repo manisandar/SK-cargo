@@ -24,6 +24,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
 import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { useDateFilter } from '../context/DateFilterContext';
 import { BoxWithDetails, CourierTabCounts, CourierWithDetails, PaginatedCouriersResult, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
@@ -44,6 +45,7 @@ const EMPTY_COURIER_COUNTS: CourierTabCounts = {
 export const CouriersScreen: React.FC = () => {
   const repository = useRepository();
   const { user } = useAuth();
+  const { showAlert, showConfirm } = useDialog();
   const isAdmin = user?.role === 'admin';
 
   // Sticky Date Bar from Context
@@ -142,7 +144,10 @@ export const CouriersScreen: React.FC = () => {
     const files = e.target.files;
     if (!files || files.length === 0 || !activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      alert('Photos can only be added while the courier truck is in Loading (draft) status.');
+      await showAlert('Photos can only be added while the courier truck is in Loading (draft) status.', {
+        title: 'Photos Locked',
+        tone: 'warning',
+      });
       if (courierFileInputRef.current) courierFileInputRef.current.value = '';
       return;
     }
@@ -164,7 +169,7 @@ export const CouriersScreen: React.FC = () => {
     } catch (err: unknown) {
       logDevError('Failed to upload truck photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
-      alert(msg);
+      await showAlert(msg, { title: 'Photo Upload Failed', tone: 'danger' });
     } finally {
       setIsUploadingPhoto(false);
       if (courierFileInputRef.current) courierFileInputRef.current.value = '';
@@ -174,7 +179,10 @@ export const CouriersScreen: React.FC = () => {
   const handleDeleteCourierPhoto = async (photoId: string) => {
     if (!activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      alert('Photos can only be deleted while the courier truck is in Loading (draft) status.');
+      await showAlert('Photos can only be deleted while the courier truck is in Loading (draft) status.', {
+        title: 'Photos Locked',
+        tone: 'warning',
+      });
       return;
     }
     try {
@@ -193,7 +201,7 @@ export const CouriersScreen: React.FC = () => {
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to delete photo.';
-      alert(msg);
+      await showAlert(msg, { title: 'Delete Failed', tone: 'danger' });
     }
   };
 
@@ -373,7 +381,7 @@ export const CouriersScreen: React.FC = () => {
     if (!activeCourier) return;
     const trimmed = editedTruckNo.trim();
     if (!trimmed) {
-      alert('Please enter a valid truck number.');
+      await showAlert('Please enter a valid truck number.', { title: 'Invalid Truck Number', tone: 'warning' });
       return;
     }
     setIsSavingTruckNo(true);
@@ -387,7 +395,7 @@ export const CouriersScreen: React.FC = () => {
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update truck number';
-      alert(msg);
+      await showAlert(msg, { title: 'Update Failed', tone: 'danger' });
     } finally {
       setIsSavingTruckNo(false);
     }
@@ -397,14 +405,17 @@ export const CouriersScreen: React.FC = () => {
   const handleDeleteCourierRun = async () => {
     if (!activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      alert('Cannot delete courier while in transit or delivered.');
+      await showAlert('Cannot delete courier while in transit or delivered.', {
+        title: 'Cannot Delete Courier',
+        tone: 'warning',
+      });
       return;
     }
-    if (
-      !confirm(
-        `Are you sure you want to delete courier truck "${activeCourier.truck_no}"? Any loaded boxes and loose cargo will return to warehouse storage.`
-      )
-    ) {
+    const confirmed = await showConfirm(
+      `Are you sure you want to delete courier truck "${activeCourier.truck_no}"? Any loaded boxes and loose cargo will return to warehouse storage.`,
+      { title: 'Delete Truck Run', tone: 'danger', confirmText: 'Delete' }
+    );
+    if (!confirmed) {
       return;
     }
     try {
@@ -417,7 +428,7 @@ export const CouriersScreen: React.FC = () => {
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to delete courier';
-      alert(msg);
+      await showAlert(msg, { title: 'Delete Failed', tone: 'danger' });
     }
   };
 
@@ -482,7 +493,7 @@ export const CouriersScreen: React.FC = () => {
       setModalView('details');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load box';
-      alert(msg);
+      await showAlert(msg, { title: 'Load Box Failed', tone: 'danger' });
     } finally {
       setLoadingCargoId(null);
     }
@@ -498,7 +509,7 @@ export const CouriersScreen: React.FC = () => {
       await loadCourierDetails(activeCourier.id);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove box';
-      alert(msg);
+      await showAlert(msg, { title: 'Unload Failed', tone: 'danger' });
     } finally {
       setUnloadingCargoId(null);
     }
@@ -573,7 +584,10 @@ export const CouriersScreen: React.FC = () => {
     const parsedQty = rawQty === undefined || rawQty.trim() === '' ? item.stored_qty : parseInt(rawQty, 10);
     const qtyToLoad = Number.isNaN(parsedQty) ? 0 : parsedQty;
     if (qtyToLoad <= 0 || qtyToLoad > item.stored_qty) {
-      alert(`Please enter a quantity between 1 and ${item.stored_qty}`);
+      await showAlert(`Please enter a quantity between 1 and ${item.stored_qty}.`, {
+        title: 'Invalid Quantity',
+        tone: 'warning',
+      });
       return;
     }
 
@@ -585,7 +599,7 @@ export const CouriersScreen: React.FC = () => {
       setModalView('details');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load parcel';
-      alert(msg);
+      await showAlert(msg, { title: 'Load Failed', tone: 'danger' });
     } finally {
       setLoadingCargoId(null);
     }
@@ -601,7 +615,7 @@ export const CouriersScreen: React.FC = () => {
       await loadCourierDetails(activeCourier.id);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove parcel';
-      alert(msg);
+      await showAlert(msg, { title: 'Unload Failed', tone: 'danger' });
     } finally {
       setUnloadingCargoId(null);
     }
@@ -641,7 +655,7 @@ export const CouriersScreen: React.FC = () => {
       void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to dispatch truck';
-      alert(msg);
+      await showAlert(msg, { title: 'Dispatch Failed', tone: 'danger' });
     } finally {
       setIsDispatching(false);
     }
@@ -653,21 +667,36 @@ export const CouriersScreen: React.FC = () => {
 
     if (toStatus === 'delivered') {
       if (!isAdmin) {
-        alert(strings.couriers.onlyAdminCanDeliver);
+        await showAlert(strings.couriers.onlyAdminCanDeliver, { title: 'Admin Required', tone: 'warning' });
         return;
       }
       const confirmMsg = `Mark truck ${activeCourier.truck_no} (${activeCourier.courier_code}) as DELIVERED?\n\nThis will mark all ${activeCourier.total_pieces_count || 0} cargo pieces on this truck as Delivered.`;
-      if (!window.confirm(confirmMsg)) return;
+      const confirmed = await showConfirm(confirmMsg, {
+        title: 'Mark Truck Delivered',
+        tone: 'info',
+        confirmText: 'Mark Delivered',
+      });
+      if (!confirmed) return;
     } else if (toStatus === 'in_transit' && activeCourier.status === 'delivered') {
       if (!isAdmin) {
-        alert(strings.couriers.onlyAdminCanRevertDelivered);
+        await showAlert(strings.couriers.onlyAdminCanRevertDelivered, { title: 'Admin Required', tone: 'warning' });
         return;
       }
       const confirmMsg = `Revert truck ${activeCourier.truck_no} back to IN TRANSIT?\n\nThis will restore all cargo contents back to In Transit status.`;
-      if (!window.confirm(confirmMsg)) return;
+      const confirmed = await showConfirm(confirmMsg, {
+        title: 'Revert to In Transit',
+        tone: 'warning',
+        confirmText: 'Revert',
+      });
+      if (!confirmed) return;
     } else if (toStatus === 'draft') {
       const confirmMsg = `Revert truck ${activeCourier.truck_no} back to LOADING (Draft)?\n\nThis will allow adding or removing cargo again.`;
-      if (!window.confirm(confirmMsg)) return;
+      const confirmed = await showConfirm(confirmMsg, {
+        title: 'Revert to Loading',
+        tone: 'warning',
+        confirmText: 'Revert to Loading',
+      });
+      if (!confirmed) return;
     }
 
     const userId = user?.id || crypto.randomUUID();
@@ -681,7 +710,7 @@ export const CouriersScreen: React.FC = () => {
       void loadCouriers();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update courier status';
-      alert(msg);
+      await showAlert(msg, { title: 'Status Update Failed', tone: 'danger' });
     } finally {
       setUpdatingStatusTarget(null);
     }
@@ -1326,10 +1355,15 @@ export const CouriersScreen: React.FC = () => {
                           {isCourierPhotoEditable && (
                             <button
                               type="button"
-                              onClick={(e) => {
+                              onClick={async (e) => {
                                 e.stopPropagation();
-                                if (confirm('Delete this photo of the truck run?')) {
-                                  handleDeleteCourierPhoto(p.id);
+                                const confirmed = await showConfirm('Delete this photo of the truck run?', {
+                                  title: 'Delete Truck Photo',
+                                  tone: 'danger',
+                                  confirmText: 'Delete',
+                                });
+                                if (confirmed) {
+                                  void handleDeleteCourierPhoto(p.id);
                                 }
                               }}
                               className="absolute top-1 right-1 p-1 bg-black/70 hover:bg-red-600 text-white rounded-md transition-colors"

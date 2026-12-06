@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { RepositoryProvider } from './data';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
+import { DialogProvider } from './context/DialogContext';
 import { DateFilterProvider } from './context/DateFilterContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
@@ -82,10 +83,11 @@ export const App: React.FC = () => {
   return (
     <ErrorBoundary>
       <ThemeProvider>
-        <RepositoryProvider>
-          <AuthProvider>
-            <DateFilterProvider>
-              <BrowserRouter>
+        <DialogProvider>
+          <RepositoryProvider>
+            <AuthProvider>
+              <DateFilterProvider>
+                <BrowserRouter>
                 <Suspense fallback={<RouteFallback />}>
                   <Routes>
                     <Route path="/homepage" element={<LandingScreen />} />
@@ -147,10 +149,11 @@ export const App: React.FC = () => {
                     <Route path="*" element={<Navigate to="/" replace />} />
                   </Routes>
                 </Suspense>
-              </BrowserRouter>
-            </DateFilterProvider>
-          </AuthProvider>
-        </RepositoryProvider>
+                </BrowserRouter>
+              </DateFilterProvider>
+            </AuthProvider>
+          </RepositoryProvider>
+        </DialogProvider>
       </ThemeProvider>
     </ErrorBoundary>
   );

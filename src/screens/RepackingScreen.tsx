@@ -21,6 +21,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
 import { LoadMoreBar } from '../components/LoadMoreBar';
 import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { useDateFilter } from '../context/DateFilterContext';
 import { BoxWithDetails, PaginatedResult, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
@@ -46,6 +47,7 @@ const PAGE_SIZE = 15;
 export const RepackingScreen: React.FC = () => {
   const repository = useRepository();
   const { user } = useAuth();
+  const { showAlert, showConfirm } = useDialog();
 
   // Sticky Date Bar from Context
   const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
@@ -147,7 +149,10 @@ export const RepackingScreen: React.FC = () => {
     const files = e.target.files;
     if (!files || files.length === 0 || !activeBox) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${boxLockReason}. Adding photos is not permitted.`);
+      await showAlert(`Big Box is ${boxLockReason}. Adding photos is not permitted.`, {
+        title: 'Big Box Locked',
+        tone: 'warning',
+      });
       return;
     }
     try {
@@ -168,7 +173,7 @@ export const RepackingScreen: React.FC = () => {
     } catch (err: unknown) {
       logDevError('Failed to upload box photo:', err);
       const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
-      alert(msg);
+      await showAlert(msg, { title: 'Photo Upload Failed', tone: 'danger' });
     } finally {
       setIsUploadingPhoto(false);
       if (boxFileInputRef.current) boxFileInputRef.current.value = '';
@@ -178,7 +183,10 @@ export const RepackingScreen: React.FC = () => {
   const handleDeleteBoxPhoto = async (photoId: string) => {
     if (!activeBox) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${boxLockReason}. Modifying photos is not permitted.`);
+      await showAlert(`Big Box is ${boxLockReason}. Modifying photos is not permitted.`, {
+        title: 'Big Box Locked',
+        tone: 'warning',
+      });
       return;
     }
     try {
@@ -196,7 +204,7 @@ export const RepackingScreen: React.FC = () => {
       );
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
-      alert('Failed to delete photo.');
+      await showAlert('Failed to delete photo.', { title: 'Delete Failed', tone: 'danger' });
     }
   };
 
@@ -391,7 +399,10 @@ export const RepackingScreen: React.FC = () => {
 
   const handleOpenAddParcelsView = () => {
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${boxLockReason}. Modifying is not permitted.`);
+      void showAlert(`Big Box is ${boxLockReason}. Modifying is not permitted.`, {
+        title: 'Big Box Locked',
+        tone: 'warning',
+      });
       return;
     }
     setPickerSearch('');
@@ -417,7 +428,7 @@ export const RepackingScreen: React.FC = () => {
       void loadBoxes();
     } catch (err) {
       logDevError('Failed to create box:', err);
-      alert('Could not create box. Please retry.');
+      await showAlert('Could not create box. Please retry.', { title: 'Create Failed', tone: 'danger' });
     } finally {
       setIsCreatingBox(false);
     }
@@ -427,14 +438,20 @@ export const RepackingScreen: React.FC = () => {
   const handleAddPiecesToBox = async (parcel: ParcelWithDetails, item: ParcelItemWithDetails) => {
     if (!activeBox || packingItemId) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${boxLockReason}. Modifying cargo pieces or adding parcels is not permitted.`);
+      await showAlert(`Big Box is ${boxLockReason}. Modifying cargo pieces or adding parcels is not permitted.`, {
+        title: 'Big Box Locked',
+        tone: 'warning',
+      });
       return;
     }
     const rawQty = packQtyMap[item.id];
     const parsedQty = rawQty === undefined || rawQty.trim() === '' ? item.stored_qty : parseInt(rawQty, 10);
     const qtyToTake = Number.isNaN(parsedQty) ? 0 : parsedQty;
     if (qtyToTake <= 0 || qtyToTake > item.stored_qty) {
-      alert(`Please enter a quantity between 1 and ${item.stored_qty}`);
+      await showAlert(`Please enter a quantity between 1 and ${item.stored_qty}.`, {
+        title: 'Invalid Quantity',
+        tone: 'warning',
+      });
       return;
     }
 
@@ -448,7 +465,7 @@ export const RepackingScreen: React.FC = () => {
       setModalView('details');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to pack parcel';
-      alert(msg);
+      await showAlert(msg, { title: 'Packing Failed', tone: 'danger' });
     } finally {
       setPackingItemId(null);
     }
@@ -458,7 +475,10 @@ export const RepackingScreen: React.FC = () => {
   const handleRemoveFromBox = async (boxItemId: string) => {
     if (!activeBox || removingBoxItemId) return;
     if (isBoxLocked) {
-      alert(`⚠️ Big Box is ${boxLockReason}. Modifying cargo pieces or removing items is not permitted.`);
+      await showAlert(`Big Box is ${boxLockReason}. Modifying cargo pieces or removing items is not permitted.`, {
+        title: 'Big Box Locked',
+        tone: 'warning',
+      });
       return;
     }
     setRemovingBoxItemId(boxItemId);
@@ -468,7 +488,7 @@ export const RepackingScreen: React.FC = () => {
       await loadBoxDetails(activeBox.id);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to remove from box';
-      alert(msg);
+      await showAlert(msg, { title: 'Remove Failed', tone: 'danger' });
     } finally {
       setRemovingBoxItemId(null);
     }
@@ -478,13 +498,18 @@ export const RepackingScreen: React.FC = () => {
   const handleDeleteBox = async () => {
     if (!activeBox) return;
     if (activeBox.courier_id || activeBox.courier || activeBox.status !== 'active') {
-      alert(
-        `Cannot delete this big box while loaded on a courier truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'in transit'}). Please unload it from the courier run first.`
+      await showAlert(
+        `Cannot delete this big box while loaded on a courier truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'in transit'}). Please unload it from the courier run first.`,
+        { title: 'Cannot Delete Big Box', tone: 'warning' }
       );
       return;
     }
 
-    if (!confirm('Are you sure you want to delete this big box? Any items inside will return to stored warehouse inventory.')) {
+    const confirmed = await showConfirm(
+      'Are you sure you want to delete this big box? Any items inside will return to stored warehouse inventory.',
+      { title: 'Delete Big Box', tone: 'danger', confirmText: 'Delete' }
+    );
+    if (!confirmed) {
       return;
     }
 
@@ -495,7 +520,7 @@ export const RepackingScreen: React.FC = () => {
       await loadBoxes();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to delete box';
-      alert(msg);
+      await showAlert(msg, { title: 'Delete Failed', tone: 'danger' });
     }
   };
 
@@ -956,10 +981,15 @@ export const RepackingScreen: React.FC = () => {
                           {!isBoxLocked && (
                             <button
                               type="button"
-                              onClick={(e) => {
+                              onClick={async (e) => {
                                 e.stopPropagation();
-                                if (confirm('Delete this photo of the repacked box?')) {
-                                  handleDeleteBoxPhoto(p.id);
+                                const confirmed = await showConfirm('Delete this photo of the repacked box?', {
+                                  title: 'Delete Box Photo',
+                                  tone: 'danger',
+                                  confirmText: 'Delete',
+                                });
+                                if (confirmed) {
+                                  void handleDeleteBoxPhoto(p.id);
                                 }
                               }}
                               className="absolute top-1 right-1 p-1 bg-black/70 hover:bg-red-600 text-white rounded-md transition-colors"

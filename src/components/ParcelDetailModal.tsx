@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useRepository, ParcelWithDetails, ParcelItemWithDetails, ParcelStatus } from '../data';
 import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { strings } from '../strings';
 import { compressPhoto } from '../utils/imageCompression';
 import { formatLocalDate } from '../utils/date';
@@ -35,6 +36,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
 }) => {
   const repository = useRepository();
   const { user } = useAuth();
+  const { showAlert, showConfirm } = useDialog();
 
   // Immediately render with list-view data (thumbnails), then upgrade to full-res signed photos on open
   const [fullParcel, setFullParcel] = useState<ParcelWithDetails | null>(initialParcel);
@@ -151,12 +153,19 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
     setLightboxIndex(idx >= 0 ? idx : 0);
   };
 
-  const handleDeleteExistingPhoto = async (photoId: string) => {
+  const handleDeleteExistingPhoto = async (photoId: string, skipConfirm: boolean = false) => {
     if (!isStoredOnly) {
       setEditError('Photos can only be deleted while the parcel is in Stored status.');
       return;
     }
-    if (!window.confirm(strings.parcelsList.deletePhotoConfirm)) return;
+    if (!skipConfirm) {
+      const confirmed = await showConfirm(strings.parcelsList.deletePhotoConfirm, {
+        title: 'Delete Photo',
+        tone: 'danger',
+        confirmText: 'Delete',
+      });
+      if (!confirmed) return;
+    }
     try {
       await repository.deleteParcelPhoto(photoId);
       const fresh = await repository.getParcelById(parcel.id);
@@ -177,7 +186,10 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
   const handleInitiateDeleteParcel = async () => {
     if (!parcel) return;
     if (parcel.breakdown.packed_qty > 0 || parcel.breakdown.in_transit_qty > 0 || parcel.breakdown.delivered_qty > 0) {
-      alert('Cannot delete parcel lot while packages are packed in Big Box, in transit, or delivered.');
+      await showAlert('Cannot delete parcel lot while packages are packed in Big Box, in transit, or delivered.', {
+        title: 'Cannot Delete Parcel',
+        tone: 'warning',
+      });
       return;
     }
     try {
@@ -255,7 +267,12 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
 
   const handleStaffMarkAsReturned = async () => {
     if (!parcel) return;
-    if (!window.confirm(strings.parcelsList.markAsReturnedConfirm)) return;
+    const confirmed = await showConfirm(strings.parcelsList.markAsReturnedConfirm, {
+      title: 'Confirm Return',
+      tone: 'warning',
+      confirmText: 'Mark Returned',
+    });
+    if (!confirmed) return;
     setIsUpdatingStatus(true);
     try {
       const userId = user?.id || crypto.randomUUID();
@@ -387,22 +404,22 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
 
   const handleStartEditItem = (item: ParcelItemWithDetails) => {
     if (item.delivered_qty > 0) {
-      alert('⚠️ Cannot edit: Package has already been delivered.');
+      void showAlert('Cannot edit: Package has already been delivered.', { title: 'Package Locked', tone: 'warning' });
       return;
     }
     if (item.in_transit_qty > 0) {
-      alert('⚠️ Cannot edit: Package is currently in transit on a courier truck.');
+      void showAlert('Cannot edit: Package is currently in transit on a courier truck.', { title: 'Package Locked', tone: 'warning' });
       return;
     }
     if (item.packed_qty > 0) {
       const boxLoc = (item.locations || []).find((l) => l.type === 'box');
       const courierLoc = (item.locations || []).find((l) => l.type === 'courier');
       if (boxLoc) {
-        alert(`⚠️ Cannot edit: Package is packed inside Big Box (${boxLoc.label}). Please unpack from Big Box first to edit.`);
+        void showAlert(`Cannot edit: Package is packed inside Big Box (${boxLoc.label}). Please unpack from Big Box first to edit.`, { title: 'Package Locked', tone: 'warning' });
       } else if (courierLoc) {
-        alert(`⚠️ Cannot edit: Package is loaded on courier (${courierLoc.label}). Please unload from truck first to edit.`);
+        void showAlert(`Cannot edit: Package is loaded on courier (${courierLoc.label}). Please unload from truck first to edit.`, { title: 'Package Locked', tone: 'warning' });
       } else {
-        alert('⚠️ Cannot edit: Package is already packed/loaded. Please remove from packing/loading first to edit.');
+        void showAlert('Cannot edit: Package is already packed/loaded. Please remove from packing/loading first to edit.', { title: 'Package Locked', tone: 'warning' });
       }
       return;
     }
@@ -550,7 +567,10 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
                       type="button"
                       onClick={() => {
                         if (isParcelLocked) {
-                          alert('⚠️ Cannot change receive date once packages are packed in Big Box or in transit/delivered.');
+                          void showAlert('Cannot change receive date once packages are packed in Big Box or in transit/delivered.', {
+                            title: 'Date Locked',
+                            tone: 'warning',
+                          });
                           return;
                         }
                         setEditDateValue(formatLocalDate(parcel.received_at) || '');
@@ -1363,7 +1383,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
           photos={allParcelPhotos}
           initialIndex={lightboxIndex}
           onClose={() => setLightboxIndex(null)}
-          onDeletePhoto={isStoredOnly ? handleDeleteExistingPhoto : undefined}
+          onDeletePhoto={isStoredOnly ? (photoId) => handleDeleteExistingPhoto(photoId, true) : undefined}
         />
       )}
     </>

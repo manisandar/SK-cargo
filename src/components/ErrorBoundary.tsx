@@ -10,6 +10,7 @@ interface State {
   hasError: boolean;
   error: Error | null;
   errorInfo: ErrorInfo | null;
+  confirmingClear: boolean;
 }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -17,10 +18,11 @@ export class ErrorBoundary extends Component<Props, State> {
     hasError: false,
     error: null,
     errorInfo: null,
+    confirmingClear: false,
   };
 
   public static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, error, errorInfo: null };
+    return { hasError: true, error, errorInfo: null, confirmingClear: false };
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
@@ -33,23 +35,25 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   private handleClearSessionAndReload = async () => {
-    if (window.confirm('Clear local cached session data and reload the app?')) {
-      try {
-        if (import.meta.env.DEV) {
-          const { db } = await import('../data/db');
-          await db.delete();
-        }
-        if (typeof caches !== 'undefined') {
-          const keys = await caches.keys();
-          await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
-        }
-        localStorage.clear();
-        sessionStorage.clear();
-        window.location.href = '/';
-      } catch (err) {
-        logDevError('Failed to clear local session:', err);
-        window.location.reload();
+    if (!this.state.confirmingClear) {
+      this.setState({ confirmingClear: true });
+      return;
+    }
+    try {
+      if (import.meta.env.DEV) {
+        const { db } = await import('../data/db');
+        await db.delete();
       }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+      }
+      localStorage.clear();
+      sessionStorage.clear();
+      window.location.href = '/';
+    } catch (err) {
+      logDevError('Failed to clear local session:', err);
+      window.location.reload();
     }
   };
 
@@ -88,14 +92,38 @@ export class ErrorBoundary extends Component<Props, State> {
                 <span>Reload Page</span>
               </button>
 
-              <button
-                type="button"
-                onClick={this.handleClearSessionAndReload}
-                className="w-full py-2 bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors min-h-[38px]"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-red-500" />
-                <span>Clear Local Session & Restart</span>
-              </button>
+              {this.state.confirmingClear ? (
+                <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl space-y-2">
+                  <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                    Clear local cached session data and reload the app?
+                  </p>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => this.setState({ confirmingClear: false })}
+                      className="px-3 py-1.5 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={this.handleClearSessionAndReload}
+                      className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-bold"
+                    >
+                      Confirm Clear
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={this.handleClearSessionAndReload}
+                  className="w-full py-2 bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors min-h-[38px]"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-red-500" />
+                  <span>Clear Local Session & Restart</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

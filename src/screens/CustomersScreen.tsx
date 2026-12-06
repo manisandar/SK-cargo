@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useRepository, CustomerWithStats, PaginatedResult } from '../data';
+import { useDialog } from '../context/DialogContext';
 import { Customer, ParcelWithDetails } from '../types';
 import { strings } from '../strings';
 import { formatLocalDate } from '../utils/date';
@@ -33,6 +34,7 @@ const PAGE_SIZE = 15;
 
 export const CustomersScreen: React.FC = () => {
   const repository = useRepository();
+  const { showAlert, showConfirm } = useDialog();
 
   // Seed initial state synchronously from SWR cache (0ms instant tab return!)
   const initialPeek = dataQueryCache.peek<PaginatedResult<CustomerWithStats>>(
@@ -252,7 +254,7 @@ export const CustomersScreen: React.FC = () => {
       setIsMergeModalOpen(true);
     } catch (err) {
       logDevError('Failed to load merge data:', err);
-      alert('Failed to load customer merge list.');
+      await showAlert('Failed to load customer merge list.', { title: 'Load Failed', tone: 'danger' });
     } finally {
       setLoadingMergeData(false);
     }
@@ -325,10 +327,15 @@ export const CustomersScreen: React.FC = () => {
 
   const handleDeleteCustomer = async (customerId: string) => {
     if (customerLogsTotal > 0) {
-      alert(strings.customers.cannotDeleteWithShipments);
+      await showAlert(strings.customers.cannotDeleteWithShipments, { title: 'Cannot Delete Customer', tone: 'warning' });
       return;
     }
-    if (!window.confirm(strings.customers.deleteCustomerConfirm)) return;
+    const confirmed = await showConfirm(strings.customers.deleteCustomerConfirm, {
+      title: 'Delete Customer',
+      tone: 'danger',
+      confirmText: 'Delete',
+    });
+    if (!confirmed) return;
 
     try {
       await repository.deleteCustomer(customerId);
@@ -336,7 +343,7 @@ export const CustomersScreen: React.FC = () => {
       await refreshData();
     } catch (err) {
       logDevError('Failed to delete customer:', err);
-      alert('Could not delete customer.');
+      await showAlert('Could not delete customer.', { title: 'Delete Failed', tone: 'danger' });
     }
   };
 

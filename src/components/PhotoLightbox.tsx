@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { X, ChevronLeft, ChevronRight, Trash2, Loader2 } from 'lucide-react';
 import { strings } from '../strings';
 import { logDevError } from '../utils/logger';
+import { useDialog } from '../context/DialogContext';
 
 export interface LightboxPhoto {
   id?: string;
@@ -24,6 +25,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   onClose,
   onDeletePhoto,
 }) => {
+  const { showConfirm } = useDialog();
   const [currentIndex, setCurrentIndex] = useState(
     Math.min(Math.max(0, initialIndex), Math.max(0, photos.length - 1))
   );
@@ -85,7 +87,12 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 
   const handleDelete = async () => {
     if (!activePhoto?.id || !onDeletePhoto) return;
-    if (!window.confirm(strings.parcelsList.deletePhotoConfirm)) return;
+    const confirmed = await showConfirm(strings.parcelsList.deletePhotoConfirm, {
+      title: 'Delete Photo',
+      tone: 'danger',
+      confirmText: 'Delete',
+    });
+    if (!confirmed) return;
 
     try {
       setIsDeleting(true);

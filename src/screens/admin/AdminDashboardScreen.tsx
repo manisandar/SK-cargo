@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useRepository, AdminKPIData } from '../../data';
+import { useDialog } from '../../context/DialogContext';
 import { strings } from '../../strings';
 import { getTodayIsoDate } from '../../utils/date';
 import { escapeCSV } from '../../utils/csv';
@@ -26,6 +27,7 @@ import {
 export const AdminDashboardScreen: React.FC = () => {
   const repository = useRepository();
   const navigate = useNavigate();
+  const { showAlert } = useDialog();
 
   const [period, setPeriod] = useState<'today' | 'week' | 'month' | 'all' | 'custom'>('today');
   const [customFrom, setCustomFrom] = useState<string>(getTodayIsoDate());
@@ -434,7 +436,10 @@ export const AdminDashboardScreen: React.FC = () => {
       URL.revokeObjectURL(url);
     } catch (err) {
       logDevError('Failed to export CSV:', err);
-      alert('Failed to generate CSV export. Please try again.');
+      await showAlert('Failed to generate CSV export. Please try again.', {
+        title: 'Export Failed',
+        tone: 'danger',
+      });
     } finally {
       setIsExporting(false);
     }

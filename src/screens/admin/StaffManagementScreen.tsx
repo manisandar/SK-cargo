@@ -13,12 +13,14 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { useDialog } from '../../context/DialogContext';
 import { StaffUser, useRepository } from '../../data';
 import { strings } from '../../strings';
 
 export const StaffManagementScreen: React.FC = () => {
   const repository = useRepository();
   const { user: currentUser } = useAuth();
+  const { showConfirm } = useDialog();
 
   const [staffList, setStaffList] = useState<StaffUser[]>([]);
   const [loading, setLoading] = useState(true);
@@ -148,7 +150,11 @@ export const StaffManagementScreen: React.FC = () => {
   });
 
   const handleDeleteStaff = async (staffId: string, staffName: string) => {
-    if (!window.confirm(`Are you sure you want to permanently delete "${staffName}"? This action cannot be undone.`)) {
+    const confirmed = await showConfirm(
+      `Are you sure you want to permanently delete "${staffName}"? This action cannot be undone.`,
+      { title: 'Delete Staff Account', tone: 'danger', confirmText: 'Delete' }
+    );
+    if (!confirmed) {
       return;
     }
     setIsSubmitting(true);

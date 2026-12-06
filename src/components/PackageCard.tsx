@@ -3,6 +3,7 @@ import { CustomerSubName } from '../types';
 import { strings } from '../strings';
 import { compressPhoto } from '../utils/imageCompression';
 import { logDevError } from '../utils/logger';
+import { useDialog } from '../context/DialogContext';
 import { Plus, X, Loader2, Edit3, Trash2 } from 'lucide-react';
 
 export interface PackageFormData {
@@ -46,6 +47,7 @@ export const PackageCard: React.FC<PackageCardProps> = ({
   onRemove,
   onExpand,
 }) => {
+  const { showAlert } = useDialog();
   const [isCompressing, setIsCompressing] = React.useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -88,7 +90,7 @@ export const PackageCard: React.FC<PackageCardProps> = ({
     } catch (err: unknown) {
       logDevError('Photo compression error:', err);
       const msg = err instanceof Error ? err.message : strings.receive.photoCaptureFailed;
-      alert(msg);
+      await showAlert(msg, { title: 'Photo Error', tone: 'warning' });
     } finally {
       setIsCompressing(false);
       if (fileInputRef.current) fileInputRef.current.value = '';

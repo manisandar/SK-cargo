@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useRepository, Customer, ParcelWithDetails } from '../data';
 import { useAuth } from '../context/AuthContext';
+import { useDialog } from '../context/DialogContext';
 import { strings } from '../strings';
 import { X, GitMerge, AlertTriangle, Loader2, ChevronDown } from 'lucide-react';
 
@@ -21,6 +22,7 @@ export const CustomerMergeModal: React.FC<CustomerMergeModalProps> = ({
 }) => {
   const repository = useRepository();
   const { user } = useAuth();
+  const { showConfirm } = useDialog();
 
   const [targetId, setTargetId] = useState<string>(initialTargetCustomerId || (customers[0]?.id || ''));
   const [sourceId, setSourceId] = useState<string>(
@@ -50,11 +52,11 @@ export const CustomerMergeModal: React.FC<CustomerMergeModalProps> = ({
       return;
     }
 
-    if (
-      !window.confirm(
-        `Are you sure you want to merge "${sourceCustomer?.name}" into "${targetCustomer?.name}"? All ${sourceParcels.length} parcels (${sourceWeight.toFixed(2)} kg) will be reassigned, and "${sourceCustomer?.name}" will be deleted.`
-      )
-    ) {
+    const confirmed = await showConfirm(
+      `Are you sure you want to merge "${sourceCustomer?.name}" into "${targetCustomer?.name}"? All ${sourceParcels.length} parcels (${sourceWeight.toFixed(2)} kg) will be reassigned, and "${sourceCustomer?.name}" will be deleted.`,
+      { title: 'Merge Customers', tone: 'danger', confirmText: 'Merge & Delete' }
+    );
+    if (!confirmed) {
       return;
     }
 
