@@ -7,6 +7,11 @@ import {
   signedUrlCache,
 } from '../inMemoryCache';
 import { escapeCSV } from '../csv';
+import {
+  drainPendingStorageCleanup,
+  removeStoragePathsWithAck,
+  StorageCleanupClient,
+} from '../storageCleanup';
 
 function assert(cond: boolean, msg: string) {
   if (!cond) {
@@ -133,6 +138,74 @@ async function runTests() {
   assert(signedUrlCache.get('parcels/p-0.webp') === null, 'Oldest signed URL should be evicted');
   assert(signedUrlCache.get('parcels/p-549.webp') === 'https://signed.example/549', 'Newest signed URL should stay cached');
   console.log('✅ Test 8 Passed: Bounded cache eviction cap verified.');
+
+  // Test 9: Lazy-Thenable storage cleanup RPC execution (mirrors Supabase PostgrestFilterBuilder)
+  console.log('Test 9: Storage cleanup lazy-Thenable RPC execution & queue drain...');
+  const executedRpcs: Array<{ fn: string; args?: Record<string, unknown> }> = [];
+  let removeShouldFail = false;
+  let pendingQueue = ['parcels/p1/orphan.webp', 'boxes/b1/orphan.webp'];
+
+  // Simulates @supabase/supabase-js PostgrestFilterBuilder: HTTP only fires inside .then()!
+  const makeLazyThenable = <T,>(executor: () => T): PromiseLike<T> => ({
+    then(onfulfilled, onrejected) {
+      return Promise.resolve().then(executor).then(onfulfilled, onrejected);
+    },
+  });
+
+  const mockClient: StorageCleanupClient = {
+    storage: {
+      from() {
+        return {
+          remove(paths: string[]) {
+            return makeLazyThenable(() => {
+              if (removeShouldFail) return { error: { message: 'simulated storage outage' } };
+              pendingQueue = pendingQueue.filter((p) => !paths.includes(p));
+              return { error: null };
+            });
+          },
+        };
+      },
+    },
+    rpc(fn: string, args?: Record<string, unknown>) {
+      return makeLazyThenable(() => {
+        executedRpcs.push({ fn, args });
+        if (fn === 'rpc_list_pending_storage_cleanup') {
+          return { data: [...pendingQueue], error: null };
+        }
+        return { data: null, error: null };
+      });
+    },
+  };
+
+  // 9a: Successful remove MUST actually execute rpc_ack_storage_cleanup
+  const ok = await removeStoragePathsWithAck(mockClient, 'parcel-photos', ['parcels/p1/a.webp'], { retryDelayMs: 0 });
+  assert(ok === true, 'Successful storage remove should return true');
+  assert(
+    executedRpcs.length === 1 && executedRpcs[0].fn === 'rpc_ack_storage_cleanup',
+    `Expected rpc_ack_storage_cleanup to execute once, got ${JSON.stringify(executedRpcs)}`
+  );
+
+  // 9b: Failed remove after retry MUST actually execute rpc_record_storage_cleanup_failure
+  executedRpcs.length = 0;
+  removeShouldFail = true;
+  const failed = await removeStoragePathsWithAck(mockClient, 'parcel-photos', ['parcels/p1/b.webp'], { retryDelayMs: 0 });
+  assert(failed === false, 'Failed storage remove should return false');
+  assert(
+    executedRpcs.length === 1 && executedRpcs[0].fn === 'rpc_record_storage_cleanup_failure',
+    `Expected rpc_record_storage_cleanup_failure to execute once, got ${JSON.stringify(executedRpcs)}`
+  );
+
+  // 9c: Queue drain MUST list pending paths, remove from storage, and ack them
+  executedRpcs.length = 0;
+  removeShouldFail = false;
+  const drainedCount = await drainPendingStorageCleanup(mockClient, 'parcel-photos', 20, { retryDelayMs: 0 });
+  assert(drainedCount === 2, `Expected 2 drained paths, got ${drainedCount}`);
+  assert(pendingQueue.length === 0, 'Pending queue should be empty after drain');
+  assert(
+    executedRpcs.map((r) => r.fn).join(',') === 'rpc_list_pending_storage_cleanup,rpc_ack_storage_cleanup',
+    `Expected list + ack RPC sequence, got ${executedRpcs.map((r) => r.fn).join(',')}`
+  );
+  console.log('✅ Test 9 Passed: Lazy-Thenable cleanup RPCs execute over network and drain queue.');
 
   console.log('🎉 ALL IN-MEMORY SWR CACHE & SECURITY TESTS PASSED!');
 }

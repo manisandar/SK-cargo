@@ -52,6 +52,7 @@ import {
 } from './supabaseClient';
 import { getTodayIsoDate } from '../utils/date';
 import { generateThumbnail } from '../utils/imageCompression';
+import { drainPendingStorageCleanup, removeStoragePathsWithAck } from '../utils/storageCleanup';
 import {
   CacheResourcePrefix,
   clearAllClientCaches,
@@ -252,6 +253,8 @@ function getExtensionFromMime(mime: string): string {
 }
 
 export class SupabaseRepository implements IRepository {
+  private hasDrainedCleanupQueue = false;
+
   private get sb() {
     return getSupabaseClient();
   }
@@ -361,32 +364,14 @@ export class SupabaseRepository implements IRepository {
   }
 
   private async removeStoragePaths(paths: Array<string | null | undefined>): Promise<void> {
-    const clean = Array.from(new Set(paths.filter((p): p is string => Boolean(p && p.trim()))));
-    if (clean.length === 0) return;
-
-    const { error } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
-    if (!error) {
-      // Acknowledge cleanup in storage_cleanup_queue (best-effort)
-      void this.sb.rpc('rpc_ack_storage_cleanup', { p_paths: clean });
-      return;
-    }
-
-    // Retry once after brief backoff for transient storage network failures
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const { error: retryErr } = await this.sb.storage.from(STORAGE_BUCKET).remove(clean);
-    if (!retryErr) {
-      void this.sb.rpc('rpc_ack_storage_cleanup', { p_paths: clean });
-      return;
-    }
-
-    // Record failure in durable storage_cleanup_queue so orphans are never silently lost
-    void this.sb.rpc('rpc_record_storage_cleanup_failure', {
-      p_paths: clean,
-      p_error: retryErr.message || 'Storage remove failed',
+    await removeStoragePathsWithAck(this.sb, STORAGE_BUCKET, paths, {
+      retryDelayMs: 300,
+      onDevError: (msg) => {
+        if (import.meta.env.DEV) {
+          console.error('Failed to remove storage objects after retry:', msg);
+        }
+      },
     });
-    if (import.meta.env.DEV) {
-      console.error('Failed to remove storage objects after retry:', retryErr.message);
-    }
   }
 
   // --------------------------------------------------------------------------
@@ -417,6 +402,7 @@ export class SupabaseRepository implements IRepository {
       throw new Error('Email and password are required.');
     }
 
+    this.hasDrainedCleanupQueue = false;
     clearAllClientCaches();
     setSessionPersistence(rememberMe !== false);
 
@@ -449,6 +435,7 @@ export class SupabaseRepository implements IRepository {
   }
 
   async logout(): Promise<void> {
+    this.hasDrainedCleanupQueue = false;
     clearAllClientCaches();
     try {
       await this.sb.auth.signOut({ scope: 'local' });
@@ -2615,6 +2602,19 @@ export class SupabaseRepository implements IRepository {
   // Admin Dashboard KPIs (Zero photo URL signing!)
   // --------------------------------------------------------------------------
   async getAdminKPIs(dateRange?: { from?: string; to?: string }): Promise<AdminKPIData> {
+    // Free-Tier-friendly background queue drain: runs once per Admin session without blocking UI
+    if (!this.hasDrainedCleanupQueue) {
+      this.hasDrainedCleanupQueue = true;
+      void drainPendingStorageCleanup(this.sb, STORAGE_BUCKET, 20, {
+        retryDelayMs: 300,
+        onDevError: (msg) => {
+          if (import.meta.env.DEV) {
+            console.error('Background storage cleanup drain failed:', msg);
+          }
+        },
+      });
+    }
+
     const cacheKey = getAdminKpiCacheKey(dateRange);
     const cached = dataQueryCache.get<AdminKPIData>(cacheKey);
     if (cached) return cached;
