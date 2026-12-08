@@ -35,6 +35,8 @@ const getCourierBadgeStyle = (status?: string) => {
       return 'bg-amber-50 text-[#ED7D24] border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-900/50';
     case 'in_transit':
       return 'bg-blue-50 text-[#1E75BB] border-blue-200 dark:bg-blue-950/40 dark:text-blue-400 dark:border-blue-900/50';
+    case 'in_ygn':
+      return 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900/50';
     case 'delivered':
       return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-900/50';
     default:
@@ -116,6 +118,7 @@ export const RepackingScreen: React.FC = () => {
     return (
       Boolean(activeBox.courier_id || activeBox.courier) ||
       activeBox.status === 'in_transit' ||
+      activeBox.status === 'in_ygn' ||
       activeBox.status === 'delivered'
     );
   }, [activeBox]);
@@ -123,6 +126,11 @@ export const RepackingScreen: React.FC = () => {
   const isBoxDelivered = useMemo(() => {
     if (!activeBox) return false;
     return activeBox.status === 'delivered' || activeBox.courier?.status === 'delivered';
+  }, [activeBox]);
+
+  const isBoxInYgn = useMemo(() => {
+    if (!activeBox) return false;
+    return activeBox.status === 'in_ygn' || activeBox.courier?.status === 'in_ygn';
   }, [activeBox]);
 
   const isBoxOnLoadingTruck = useMemo(() => {
@@ -133,17 +141,21 @@ export const RepackingScreen: React.FC = () => {
   const boxLockReason = useMemo(() => {
     if (!activeBox) return 'locked';
     if (isBoxDelivered) return 'delivered';
+    if (isBoxInYgn) {
+      return `arrived in YGN on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'In YGN'})`;
+    }
     if (isBoxOnLoadingTruck) {
       return `loaded on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'Loading'}) in Loading stage. Unload it from the courier first`;
     }
     return `in transit on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'dispatched'})`;
-  }, [activeBox, isBoxDelivered, isBoxOnLoadingTruck]);
+  }, [activeBox, isBoxDelivered, isBoxInYgn, isBoxOnLoadingTruck]);
 
   const boxLockShortBadge = useMemo(() => {
     if (isBoxDelivered) return 'Delivered';
+    if (isBoxInYgn) return 'In YGN';
     if (isBoxOnLoadingTruck) return 'Loaded on Truck';
     return 'In Transit';
-  }, [isBoxDelivered, isBoxOnLoadingTruck]);
+  }, [isBoxDelivered, isBoxInYgn, isBoxOnLoadingTruck]);
 
   const handleUploadBoxPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;

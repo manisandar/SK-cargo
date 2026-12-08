@@ -11,6 +11,7 @@ import {
   Edit2,
   Layers,
   Loader2,
+  MapPin,
   PackageSearch,
   Plus,
   RotateCcw,
@@ -39,6 +40,7 @@ const EMPTY_COURIER_COUNTS: CourierTabCounts = {
   all: 0,
   draft: 0,
   in_transit: 0,
+  in_ygn: 0,
   delivered: 0,
 };
 
@@ -405,7 +407,7 @@ export const CouriersScreen: React.FC = () => {
   const handleDeleteCourierRun = async () => {
     if (!activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      await showAlert('Cannot delete courier while in transit or delivered.', {
+      await showAlert('Cannot delete courier while in transit, in YGN, or delivered.', {
         title: 'Cannot Delete Courier',
         tone: 'warning',
       });
@@ -662,14 +664,46 @@ export const CouriersScreen: React.FC = () => {
   };
 
   // Status transitions
+  // 1. Loading (draft) & 2. In Transit (in_transit): Staff & Admin
+  // 3. In YGN (in_ygn) & 4. Delivered (delivered): Admin ONLY (both entering and reverting)
   const handleUpdateStatus = async (toStatus: CourierStatus) => {
     if (!activeCourier || updatingStatusTarget) return;
 
-    if (toStatus === 'delivered') {
-      if (!isAdmin) {
-        await showAlert(strings.couriers.onlyAdminCanDeliver, { title: 'Admin Required', tone: 'warning' });
-        return;
-      }
+    const fromStatus = activeCourier.status;
+    const isAdminOnlyTransition =
+      toStatus === 'in_ygn' ||
+      toStatus === 'delivered' ||
+      fromStatus === 'in_ygn' ||
+      fromStatus === 'delivered';
+
+    if (isAdminOnlyTransition && !isAdmin) {
+      const msg =
+        toStatus === 'delivered'
+          ? strings.couriers.onlyAdminCanDeliver
+          : toStatus === 'in_ygn'
+          ? strings.couriers.onlyAdminCanInYgn
+          : strings.couriers.onlyAdminCanRevertAdminStatus;
+      await showAlert(msg, { title: 'Admin Required', tone: 'warning' });
+      return;
+    }
+
+    if (toStatus === 'in_ygn' && fromStatus === 'in_transit') {
+      const confirmMsg = `Mark truck ${activeCourier.truck_no} (${activeCourier.courier_code}) as IN YGN?\n\nCargo has arrived at the Yangon hub and is ready for final delivery.`;
+      const confirmed = await showConfirm(confirmMsg, {
+        title: 'Mark Arrived in YGN',
+        tone: 'info',
+        confirmText: 'Mark In YGN',
+      });
+      if (!confirmed) return;
+    } else if (toStatus === 'in_ygn' && fromStatus === 'delivered') {
+      const confirmMsg = `Revert truck ${activeCourier.truck_no} back to IN YGN?\n\nThis will change all cargo contents from Delivered back to In YGN.`;
+      const confirmed = await showConfirm(confirmMsg, {
+        title: 'Revert to In YGN',
+        tone: 'warning',
+        confirmText: 'Revert to In YGN',
+      });
+      if (!confirmed) return;
+    } else if (toStatus === 'delivered') {
       const confirmMsg = `Mark truck ${activeCourier.truck_no} (${activeCourier.courier_code}) as DELIVERED?\n\nThis will mark all ${activeCourier.total_pieces_count || 0} cargo pieces on this truck as Delivered.`;
       const confirmed = await showConfirm(confirmMsg, {
         title: 'Mark Truck Delivered',
@@ -677,12 +711,8 @@ export const CouriersScreen: React.FC = () => {
         confirmText: 'Mark Delivered',
       });
       if (!confirmed) return;
-    } else if (toStatus === 'in_transit' && activeCourier.status === 'delivered') {
-      if (!isAdmin) {
-        await showAlert(strings.couriers.onlyAdminCanRevertDelivered, { title: 'Admin Required', tone: 'warning' });
-        return;
-      }
-      const confirmMsg = `Revert truck ${activeCourier.truck_no} back to IN TRANSIT?\n\nThis will restore all cargo contents back to In Transit status.`;
+    } else if (toStatus === 'in_transit' && (fromStatus === 'in_ygn' || fromStatus === 'delivered')) {
+      const confirmMsg = `Revert truck ${activeCourier.truck_no} back to IN TRANSIT?\n\nThis will restore the truck and cargo back to In Transit status.`;
       const confirmed = await showConfirm(confirmMsg, {
         title: 'Revert to In Transit',
         tone: 'warning',
@@ -722,6 +752,8 @@ export const CouriersScreen: React.FC = () => {
         return 'bg-amber-50 text-[#ED7D24] border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-900/50';
       case 'in_transit':
         return 'bg-blue-50 text-[#1E75BB] border-blue-200 dark:bg-blue-950/40 dark:text-blue-400 dark:border-blue-900/50';
+      case 'in_ygn':
+        return 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900/50';
       case 'delivered':
         return 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900/50';
       default:
@@ -870,6 +902,7 @@ export const CouriersScreen: React.FC = () => {
             { id: 'all', label: strings.couriers.filterAll },
             { id: 'draft', label: strings.couriers.filterLoading },
             { id: 'in_transit', label: strings.couriers.filterInTransit },
+            { id: 'in_ygn', label: strings.couriers.filterInYgn },
             { id: 'delivered', label: strings.couriers.filterDelivered },
           ].map((tab) => {
             const active = statusFilter === tab.id;
@@ -1410,17 +1443,17 @@ export const CouriersScreen: React.FC = () => {
                         <>
                           <button
                             type="button"
-                            onClick={() => handleUpdateStatus('delivered')}
+                            onClick={() => handleUpdateStatus('in_ygn')}
                             disabled={Boolean(updatingStatusTarget)}
-                            className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
-                            title="Mark truck run as delivered and update all cargo contents to Delivered"
+                            className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
+                            title="Mark truck run as arrived in Yangon (Admin only)"
                           >
-                            {updatingStatusTarget === 'delivered' ? (
+                            {updatingStatusTarget === 'in_ygn' ? (
                               <Loader2 className="w-4 h-4 animate-spin" />
                             ) : (
-                              <CheckCircle2 className="w-4 h-4" />
+                              <MapPin className="w-4 h-4" />
                             )}
-                            <span>{strings.couriers.markDeliveredButton}</span>
+                            <span>{strings.couriers.markInYgnButton}</span>
                           </button>
 
                           <button
@@ -1457,6 +1490,49 @@ export const CouriersScreen: React.FC = () => {
                     </>
                   )}
 
+                  {activeCourier.status === 'in_ygn' && (
+                    <>
+                      {isAdmin ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateStatus('delivered')}
+                            disabled={Boolean(updatingStatusTarget)}
+                            className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
+                            title="Mark truck run as delivered and update all cargo contents to Delivered (Admin only)"
+                          >
+                            {updatingStatusTarget === 'delivered' ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4" />
+                            )}
+                            <span>{strings.couriers.markDeliveredButton}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateStatus('in_transit')}
+                            disabled={Boolean(updatingStatusTarget)}
+                            className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/60 disabled:opacity-60 text-[#ED7D24] dark:text-amber-400 border border-amber-200 dark:border-amber-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5 shrink-0"
+                            title="Revert back to In Transit (Admin only)"
+                          >
+                            {updatingStatusTarget === 'in_transit' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            )}
+                            <span>{strings.couriers.revertToTransitButton}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 px-3 py-2.5 rounded-xl w-full">
+                          <MapPin className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                          <span>{strings.couriers.inYgnArrivedBadge}</span>
+                        </div>
+                      )}
+                    </>
+                  )}
+
                   {activeCourier.status === 'delivered' && (
                     <div className="flex items-center justify-between w-full gap-2 flex-wrap">
                       <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 px-3 py-2.5 rounded-xl flex-1">
@@ -1466,17 +1542,17 @@ export const CouriersScreen: React.FC = () => {
                       {isAdmin && (
                         <button
                           type="button"
-                          onClick={() => handleUpdateStatus('in_transit')}
+                          onClick={() => handleUpdateStatus('in_ygn')}
                           disabled={Boolean(updatingStatusTarget)}
-                          className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/60 disabled:opacity-60 text-[#ED7D24] dark:text-amber-400 border border-amber-200 dark:border-amber-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5"
-                          title="Revert back to in transit if marked delivered by mistake"
+                          className="px-3.5 py-2.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/60 disabled:opacity-60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5"
+                          title="Revert back to In YGN if marked delivered by mistake"
                         >
-                          {updatingStatusTarget === 'in_transit' ? (
+                          {updatingStatusTarget === 'in_ygn' ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
                             <RotateCcw className="w-3.5 h-3.5" />
                           )}
-                          <span>{strings.couriers.revertToTransitButton}</span>
+                          <span>{strings.couriers.revertToInYgnButton}</span>
                         </button>
                       )}
                     </div>

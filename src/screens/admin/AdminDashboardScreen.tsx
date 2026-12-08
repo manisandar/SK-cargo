@@ -919,12 +919,18 @@ export const AdminDashboardScreen: React.FC = () => {
 
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase shrink-0 ${
-                            c.status === 'in_transit'
+                            c.status === 'in_ygn'
+                              ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                              : c.status === 'in_transit'
                               ? 'bg-blue-100 text-[#1E75BB] dark:bg-blue-950/60 dark:text-blue-300'
                               : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                           }`}
                         >
-                          {c.status === 'in_transit' ? 'In Transit' : 'Loading'}
+                          {c.status === 'in_ygn'
+                            ? 'In YGN'
+                            : c.status === 'in_transit'
+                            ? 'In Transit'
+                            : 'Loading'}
                         </span>
                       </div>
 

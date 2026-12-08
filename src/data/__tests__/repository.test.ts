@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { LocalRepository } from '../localRepository';
+import { buildVoucherShareText } from '../../utils/voucherGenerator';
 
 async function runTests() {
   console.log('🧪 Starting Repository Tests...');
@@ -813,6 +814,167 @@ async function runTests() {
   }
   console.assert(blockedCourierDel, 'Deleting photo from in_transit courier must be rejected');
   console.log('✅ Test 19 Passed: Strict photo status locks verified across Parcels, Boxes, and Couriers.');
+
+  // ==========================================
+  // Test 20: Courier 'in_ygn' Status & Admin-Only Enforcement
+  // ==========================================
+  console.log('Test 20: Testing Courier in_ygn Status & Admin-Only Role Enforcement...');
+  const staffMember = await repo.createStaffUser({
+    email: 'ygnstaff@skcargo.com',
+    name: 'YGN Test Staff',
+    role: 'staff',
+    password: 'password123',
+  });
+  const adminMember = await repo.createStaffUser({
+    email: 'ygnadmin@skcargo.com',
+    name: 'YGN Test Admin',
+    role: 'admin',
+    password: 'password123',
+  });
+
+  // Staff CAN dispatch draft -> in_transit
+  const ygnCust = await repo.createCustomer({ name: 'YGN Hub Customer', phone: '09799810999' });
+  const ygnParcel = await repo.createParcel(
+    {
+      customer_id: ygnCust.id,
+      received_at: '2026-12-07',
+      items: [
+        {
+          item_name: 'Face Mask Pack',
+          sub_name_id: null,
+          name_on_parcel: 'YGN Hub Customer',
+          qty: 2,
+          weight_per_piece_kg: 0.55,
+          weight_kg: 1.1,
+          length_cm: 0,
+          width_cm: 0,
+          height_cm: 0,
+        },
+      ],
+    },
+    staffMember.id
+  );
+  const ygnCourier = await repo.createCourier({ truck_no: '9D/1643', dispatch_date: '2026-12-07' }, staffMember.id);
+  await repo.addLooseParcelItemPiecesToCourier(
+    ygnCourier.id,
+    ygnParcel.id,
+    ygnParcel.items[0].id,
+    2,
+    staffMember.id
+  );
+
+  // Staff dispatches to in_transit -> OK
+  const dispatchedYgn = await repo.updateCourierStatus(ygnCourier.id, 'in_transit', staffMember.id);
+  if (dispatchedYgn.status !== 'in_transit') {
+    throw new Error('Staff must be allowed to dispatch draft -> in_transit');
+  }
+
+  // Staff tries in_transit -> in_ygn -> MUST BE REJECTED
+  let staffInYgnBlocked = false;
+  try {
+    await repo.updateCourierStatus(ygnCourier.id, 'in_ygn', staffMember.id);
+  } catch {
+    staffInYgnBlocked = true;
+  }
+  if (!staffInYgnBlocked) {
+    throw new Error('Staff must NOT be allowed to mark courier as in_ygn');
+  }
+
+  // Staff tries in_transit -> delivered -> MUST BE REJECTED
+  let staffDeliverBlocked = false;
+  try {
+    await repo.updateCourierStatus(ygnCourier.id, 'delivered', staffMember.id);
+  } catch {
+    staffDeliverBlocked = true;
+  }
+  if (!staffDeliverBlocked) {
+    throw new Error('Staff must NOT be allowed to mark courier as delivered');
+  }
+
+  // Admin marks in_transit -> in_ygn -> OK
+  const arrivedYgn = await repo.updateCourierStatus(ygnCourier.id, 'in_ygn', adminMember.id);
+  if (arrivedYgn.status !== 'in_ygn') {
+    throw new Error('Admin must be allowed to mark courier as in_ygn');
+  }
+
+  // Deleting an in_ygn courier must be rejected
+  let deleteInYgnBlocked = false;
+  try {
+    await repo.deleteCourier(ygnCourier.id, adminMember.id);
+  } catch {
+    deleteInYgnBlocked = true;
+  }
+  if (!deleteInYgnBlocked) {
+    throw new Error('Deleting an in_ygn courier must be rejected');
+  }
+
+  // Staff tries reverting in_ygn -> in_transit -> MUST BE REJECTED
+  let staffRevertYgnBlocked = false;
+  try {
+    await repo.updateCourierStatus(ygnCourier.id, 'in_transit', staffMember.id);
+  } catch {
+    staffRevertYgnBlocked = true;
+  }
+  if (!staffRevertYgnBlocked) {
+    throw new Error('Staff must NOT be allowed to revert an in_ygn courier');
+  }
+
+  // Verify parcel breakdown keeps in_ygn cargo in dispatched/in_transit (never regressed to packed) & shows in_ygn location
+  const parcelWhileInYgn = await repo.getParcelById(ygnParcel.id);
+  if (
+    !parcelWhileInYgn ||
+    parcelWhileInYgn.status !== 'in_transit' ||
+    parcelWhileInYgn.breakdown.in_transit_qty !== 2 ||
+    parcelWhileInYgn.breakdown.locations[0]?.status !== 'in_ygn'
+  ) {
+    throw new Error('Parcel on in_ygn truck must stay in_transit with in_ygn location');
+  }
+
+  // Verify courier pagination counts & search for 'ygn'
+  const ygnPage = await repo.getCouriersPaginated({ date: 'all', status: 'in_ygn', query: 'ygn' });
+  if (ygnPage.counts.in_ygn < 1 || !ygnPage.items.some((c) => c.id === ygnCourier.id)) {
+    throw new Error('getCouriersPaginated must count and search in_ygn couriers');
+  }
+
+  // Verify Admin KPIs still include in_ygn truck in activeCouriers & activeTrucksCount
+  const kpiInYgn = await repo.getAdminKPIs();
+  if (!kpiInYgn.activeCouriers.some((c) => c.id === ygnCourier.id)) {
+    throw new Error('Admin KPIs activeCouriers must include in_ygn couriers');
+  }
+
+  // Admin marks in_ygn -> delivered -> OK
+  const deliveredYgn = await repo.updateCourierStatus(ygnCourier.id, 'delivered', adminMember.id);
+  if (deliveredYgn.status !== 'delivered') {
+    throw new Error('Admin must be allowed to mark in_ygn courier as delivered');
+  }
+
+  // Admin can revert delivered -> in_ygn -> OK
+  const revertedToYgn = await repo.updateCourierStatus(ygnCourier.id, 'in_ygn', adminMember.id);
+  if (revertedToYgn.status !== 'in_ygn') {
+    throw new Error('Admin must be allowed to revert delivered -> in_ygn');
+  }
+  console.log('✅ Test 20 Passed: Courier in_ygn workflow, propagation, and Admin-only RBAC verified.');
+
+  // ==========================================
+  // Test 21: Parcel Creator Name & Voucher Share Text
+  // ==========================================
+  console.log('Test 21: Testing Parcel Creator Name & Voucher Share Text...');
+  if (parcelWhileInYgn.created_by_name !== 'YGN Test Staff') {
+    throw new Error(`Expected created_by_name "YGN Test Staff", got "${parcelWhileInYgn.created_by_name}"`);
+  }
+  const shareText = buildVoucherShareText(parcelWhileInYgn, parcelWhileInYgn.created_by_name);
+  if (
+    !shareText.includes(`Inv No: ${parcelWhileInYgn.parcel_code}`) ||
+    !shareText.includes('Face Mask Pack') ||
+    !shareText.includes('2 pcs') ||
+    !shareText.includes('1.10 kg') ||
+    !shareText.includes('Sign: YGN Test Staff') ||
+    shareText.toLowerCase().includes('rate') ||
+    shareText.toLowerCase().includes('amount')
+  ) {
+    throw new Error(`Voucher share text did not match expected format:\n${shareText}`);
+  }
+  console.log('✅ Test 21 Passed: Parcel creator signature and voucher share text verified.');
 
   console.log('🎉 ALL REPOSITORY TESTS PASSED SUCCESSFULLY!');
 }

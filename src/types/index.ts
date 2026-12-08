@@ -142,7 +142,7 @@ export interface ParcelPhoto {
 export interface Box {
   id: string; // UUID
   box_code: string; // e.g. B-001
-  status: 'active' | 'in_transit' | 'delivered';
+  status: 'active' | 'in_transit' | 'in_ygn' | 'delivered';
   courier_id?: string | null; // null until loaded on courier run
   created_by: string; // UUID
   created_at: string; // ISO
@@ -157,7 +157,7 @@ export interface BoxItem {
   created_at: string; // ISO
 }
 
-export type CourierStatus = 'draft' | 'in_transit' | 'delivered';
+export type CourierStatus = 'draft' | 'in_transit' | 'in_ygn' | 'delivered';
 
 export interface Courier {
   id: string; // UUID
@@ -256,7 +256,7 @@ export interface ParcelStatusLocation {
   label: string; // e.g. "B-001" or "Truck: 7D-4521"
   item_name: string; // package name on parcel
   qty: number;
-  status: 'packed' | 'in_transit' | 'delivered';
+  status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered';
 }
 
 export interface ParcelStatusBreakdown {
@@ -269,6 +269,7 @@ export interface ParcelStatusBreakdown {
 
 export interface ParcelWithDetails extends Parcel {
   customer?: Customer;
+  created_by_name?: string;
   items: ParcelItemWithDetails[];
   photos_count: number;
   breakdown: ParcelStatusBreakdown;

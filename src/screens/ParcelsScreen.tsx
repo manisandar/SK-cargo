@@ -438,9 +438,16 @@ export const ParcelsScreen: React.FC = () => {
                                 Stored
                               </span>
                             ) : p.breakdown.in_transit_qty > 0 ? (
-                              <span className="text-[10px] bg-blue-50 dark:bg-blue-950/40 text-[#1E75BB] dark:text-[#2D8AD1] border border-blue-200 dark:border-blue-800 font-bold px-1.5 py-0.5 rounded">
-                                In Transit
-                              </span>
+                              p.breakdown.locations.some((loc) => loc.status === 'in_ygn') &&
+                              !p.breakdown.locations.some((loc) => loc.status === 'in_transit') ? (
+                                <span className="text-[10px] bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold px-1.5 py-0.5 rounded">
+                                  In YGN
+                                </span>
+                              ) : (
+                                <span className="text-[10px] bg-blue-50 dark:bg-blue-950/40 text-[#1E75BB] dark:text-[#2D8AD1] border border-blue-200 dark:border-blue-800 font-bold px-1.5 py-0.5 rounded">
+                                  In Transit
+                                </span>
+                              )
                             ) : p.breakdown.packed_qty > 0 ? (
                               <span className="text-[10px] bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold px-1.5 py-0.5 rounded">
                                 Packed

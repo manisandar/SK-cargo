@@ -14,6 +14,7 @@ import {
   RotateCcw,
   ShieldAlert,
   CheckCircle2,
+  Share2,
 } from 'lucide-react';
 import { useRepository, ParcelWithDetails, ParcelItemWithDetails, ParcelStatus } from '../data';
 import { useAuth } from '../context/AuthContext';
@@ -22,6 +23,7 @@ import { strings } from '../strings';
 import { compressPhoto } from '../utils/imageCompression';
 import { formatLocalDate } from '../utils/date';
 import { PhotoLightbox, LightboxPhoto } from './PhotoLightbox';
+import { ParcelVoucherModal } from './ParcelVoucherModal';
 
 interface ParcelDetailModalProps {
   parcel: ParcelWithDetails | null;
@@ -79,6 +81,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
 
   // Lightbox State
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [showVoucherModal, setShowVoucherModal] = useState(false);
 
   // Date Editing State
   const [isEditingDate, setIsEditingDate] = useState(false);
@@ -617,7 +620,9 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
             </div>
 
             <button
+              type="button"
               onClick={onClose}
+              aria-label="Close parcel details"
               className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               <X className="w-5 h-5" />
@@ -1225,6 +1230,10 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
                           colorClasses = 'bg-blue-50 text-[#1E75BB] border-blue-200 dark:bg-blue-950/40 dark:text-blue-400 dark:border-blue-900/50';
                           dotColor = 'bg-[#1E75BB] dark:bg-blue-400';
                           statusText = 'In Transit';
+                        } else if (loc.status === 'in_ygn') {
+                          colorClasses = 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900/50';
+                          dotColor = 'bg-indigo-600 dark:bg-indigo-400';
+                          statusText = 'In YGN';
                         } else if (loc.status === 'delivered') {
                           colorClasses = 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900/50';
                           dotColor = 'bg-emerald-600 dark:bg-emerald-400';
@@ -1271,7 +1280,7 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
             </div>
           </div>
 
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 shrink-0 flex items-center justify-between">
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 shrink-0 flex items-center justify-between gap-2 flex-wrap">
             {isStaff && isToBeReturned ? (
               <button
                 type="button"
@@ -1301,6 +1310,16 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
                 <span>{strings.parcelsList.deleteParcelButton}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowVoucherModal(true)}
+              className="px-3.5 py-2 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-[#1E75BB] dark:text-[#2D8AD1] border border-blue-200 dark:border-blue-800/70 rounded-xl text-xs font-extrabold transition-colors flex items-center gap-1.5 min-h-[40px]"
+              title="Create and share parcel received voucher"
+            >
+              <Share2 className="w-4 h-4 shrink-0" />
+              <span>Voucher</span>
+            </button>
           </div>
         </div>
       </div>
@@ -1384,6 +1403,15 @@ export const ParcelDetailModal: React.FC<ParcelDetailModalProps> = ({
           initialIndex={lightboxIndex}
           onClose={() => setLightboxIndex(null)}
           onDeletePhoto={isStoredOnly ? (photoId) => handleDeleteExistingPhoto(photoId, true) : undefined}
+        />
+      )}
+
+      {/* Parcel Received Receipt / Voucher Modal */}
+      {showVoucherModal && (
+        <ParcelVoucherModal
+          parcel={parcel}
+          fallbackStaffName={parcel.created_by === user?.id ? user?.name : undefined}
+          onClose={() => setShowVoucherModal(false)}
         />
       )}
     </>

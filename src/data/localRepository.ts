@@ -636,7 +636,7 @@ export class LocalRepository implements IRepository {
         const box = await db.boxes.get(bi.box_id);
         if (!box) continue;
 
-        let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
         let courierLabel = '';
 
         if (box.courier_id) {
@@ -644,12 +644,19 @@ export class LocalRepository implements IRepository {
           if (courier) {
             courierLabel = ` • Truck: ${courier.truck_no}`;
             if (courier.status === 'in_transit') status = 'in_transit';
+            else if (courier.status === 'in_ygn') status = 'in_ygn';
             else if (courier.status === 'delivered') status = 'delivered';
           }
+        } else if (box.status === 'in_transit') {
+          status = 'in_transit';
+        } else if (box.status === 'in_ygn') {
+          status = 'in_ygn';
+        } else if (box.status === 'delivered') {
+          status = 'delivered';
         }
 
         if (status === 'packed') itemPacked += bi.qty;
-        else if (status === 'in_transit') itemInTransit += bi.qty;
+        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += bi.qty;
         else if (status === 'delivered') itemDelivered += bi.qty;
 
         const locEntry: ParcelStatusLocation = {
@@ -669,12 +676,13 @@ export class LocalRepository implements IRepository {
         const courier = await db.couriers.get(cli.courier_id);
         if (!courier) continue;
 
-        let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
         if (courier.status === 'in_transit') status = 'in_transit';
+        else if (courier.status === 'in_ygn') status = 'in_ygn';
         else if (courier.status === 'delivered') status = 'delivered';
 
         if (status === 'packed') itemPacked += cli.qty;
-        else if (status === 'in_transit') itemInTransit += cli.qty;
+        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += cli.qty;
         else if (status === 'delivered') itemDelivered += cli.qty;
 
         const locEntry: ParcelStatusLocation = {
@@ -741,12 +749,15 @@ export class LocalRepository implements IRepository {
       primaryStatus = 'stored';
     }
 
+    const creator = p.created_by ? await db.staff_users.get(p.created_by) : undefined;
+
     return {
       ...p,
       total_qty: calculatedTotalQty,
       total_weight_kg: Number(calculatedTotalWeight.toFixed(2)),
       status: primaryStatus,
       customer: customer || undefined,
+      created_by_name: creator?.name || undefined,
       items: enrichedItems,
       photos_count: photos.length,
       breakdown,
@@ -1780,6 +1791,7 @@ export class LocalRepository implements IRepository {
         all: rawCouriers.length,
         draft: rawCouriers.filter((c) => c.status === 'draft').length,
         in_transit: rawCouriers.filter((c) => c.status === 'in_transit').length,
+        in_ygn: rawCouriers.filter((c) => c.status === 'in_ygn').length,
         delivered: rawCouriers.filter((c) => c.status === 'delivered').length,
       };
 
@@ -1806,12 +1818,14 @@ export class LocalRepository implements IRepository {
       const matchesTruck = c.truck_no?.toLowerCase().includes(q);
       const isDraft = c.status === 'draft';
       const isTransit = c.status === 'in_transit';
+      const isInYgn = c.status === 'in_ygn';
       const isDelivered = c.status === 'delivered';
 
       const matchesStatus =
         c.status.toLowerCase().includes(q) ||
         (isDraft && (q === 'loading' || q === 'load' || q === 'draft')) ||
         (isTransit && (q === 'transit' || q === 'in transit' || q === 'in_transit' || q === 'on the road')) ||
+        (isInYgn && (q === 'ygn' || q === 'in ygn' || q === 'in_ygn' || q === 'yangon')) ||
         (isDelivered && (q === 'delivered' || q === 'deliver'));
 
       const matchesBox = (c.boxes || []).some((b) => {
@@ -1854,6 +1868,7 @@ export class LocalRepository implements IRepository {
       all: searchMatched.length,
       draft: searchMatched.filter((c) => c.status === 'draft').length,
       in_transit: searchMatched.filter((c) => c.status === 'in_transit').length,
+      in_ygn: searchMatched.filter((c) => c.status === 'in_ygn').length,
       delivered: searchMatched.filter((c) => c.status === 'delivered').length,
     };
 
@@ -1984,9 +1999,9 @@ export class LocalRepository implements IRepository {
     const courier = await db.couriers.get(courierId);
     if (!courier) throw new Error(`Courier ${courierId} not found`);
 
-    if (courier.status === 'in_transit' || courier.status === 'delivered') {
+    if (courier.status !== 'draft') {
       throw new Error(
-        `Cannot delete courier truck while ${courier.status === 'in_transit' ? 'in transit' : 'delivered'}. Only loading trucks can be deleted.`
+        `Cannot delete courier truck while ${courier.status === 'in_transit' ? 'in transit' : courier.status === 'in_ygn' ? 'in YGN' : 'delivered'}. Only loading trucks can be deleted.`
       );
     }
 
@@ -2142,11 +2157,16 @@ export class LocalRepository implements IRepository {
 
     const fromStatus = courier.status;
 
-    // Strict permission guard: Only administrators can update to or from 'delivered' status
-    if (toStatus === 'delivered' || fromStatus === 'delivered') {
+    // Strict permission guard: Only administrators can update to or from 'in_ygn' or 'delivered' status
+    if (
+      toStatus === 'in_ygn' ||
+      toStatus === 'delivered' ||
+      fromStatus === 'in_ygn' ||
+      fromStatus === 'delivered'
+    ) {
       const staffUser = await db.staff_users.get(userId);
-      if (staffUser && staffUser.role !== 'admin') {
-        throw new Error('Permission denied: Only administrators can update courier delivery status.');
+      if (!staffUser || staffUser.role !== 'admin') {
+        throw new Error('Permission denied: Only administrators can update In YGN or Delivered courier status.');
       }
     }
 
@@ -2167,7 +2187,14 @@ export class LocalRepository implements IRepository {
       // Cascade status to loaded boxes
       const loadedBoxes = await db.boxes.where('courier_id').equals(courierId).toArray();
       for (const b of loadedBoxes) {
-        const boxStatus = toStatus === 'delivered' ? 'delivered' : toStatus === 'in_transit' ? 'in_transit' : 'active';
+        const boxStatus =
+          toStatus === 'delivered'
+            ? 'delivered'
+            : toStatus === 'in_ygn'
+            ? 'in_ygn'
+            : toStatus === 'in_transit'
+            ? 'in_transit'
+            : 'active';
         await db.boxes.update(b.id, { status: boxStatus });
       }
 
@@ -2532,9 +2559,13 @@ export class LocalRepository implements IRepository {
       dailyMap.set(d, prev);
     }
 
-    const inTransitBoxesCount = allBoxes.filter((b) => b.status === 'in_transit').length;
-    const activeCouriers = allCouriers.filter((c) => c.status === 'in_transit' || c.status === 'draft');
-    const activeTrucksCount = allCouriers.filter((c) => c.status === 'in_transit').length;
+    const inTransitBoxesCount = allBoxes.filter((b) => b.status === 'in_transit' || b.status === 'in_ygn').length;
+    const activeCouriers = allCouriers.filter(
+      (c) => c.status === 'in_transit' || c.status === 'in_ygn' || c.status === 'draft'
+    );
+    const activeTrucksCount = allCouriers.filter(
+      (c) => c.status === 'in_transit' || c.status === 'in_ygn'
+    ).length;
 
     const topCustomers = Array.from(customerStats.entries())
       .map(([custId, stat]) => {

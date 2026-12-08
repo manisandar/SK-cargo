@@ -255,9 +255,47 @@ function getExtensionFromMime(mime: string): string {
 export class SupabaseRepository implements IRepository {
   private hasDrainedCleanupQueue = false;
   private cleanupDrainInFlight = false;
+  private staffNameCache = new Map<string, string>();
 
   private get sb() {
     return getSupabaseClient();
+  }
+
+  private async resolveStaffDisplayName(userId: string | null | undefined): Promise<string | undefined> {
+    if (!userId) return undefined;
+    const cached = this.staffNameCache.get(userId);
+    if (cached) return cached;
+
+    try {
+      const { data, error } = await this.sb.rpc('rpc_get_staff_display_name', {
+        p_user_id: userId,
+      });
+      if (!error && typeof data === 'string' && data.trim()) {
+        const name = data.trim();
+        if (this.staffNameCache.size >= 200) this.staffNameCache.clear();
+        this.staffNameCache.set(userId, name);
+        return name;
+      }
+    } catch {
+      // Fallback below if migration 006 has not been applied yet
+    }
+
+    try {
+      const { data } = await this.sb
+        .from('staff_users')
+        .select('name')
+        .eq('id', userId)
+        .maybeSingle();
+      if (data && typeof data.name === 'string' && data.name.trim()) {
+        const name = data.name.trim();
+        if (this.staffNameCache.size >= 200) this.staffNameCache.clear();
+        this.staffNameCache.set(userId, name);
+        return name;
+      }
+    } catch {
+      // Ignore RLS-restricted lookup fallback
+    }
+    return undefined;
   }
 
   private enrichUser(user: StaffUser): StaffUser {
@@ -439,6 +477,7 @@ export class SupabaseRepository implements IRepository {
   async logout(): Promise<void> {
     this.hasDrainedCleanupQueue = false;
     this.cleanupDrainInFlight = false;
+    this.staffNameCache.clear();
     clearAllClientCaches();
     try {
       await this.sb.auth.signOut({ scope: 'local' });
@@ -810,22 +849,25 @@ export class SupabaseRepository implements IRepository {
         const box = unwrapOne(bi.box);
         if (!box) continue;
         const qty = toNum(bi.qty);
-        let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
         let courierLabel = '';
 
         const courier = unwrapOne(box.courier);
         if (courier) {
           courierLabel = ` • Truck: ${courier.truck_no}`;
           if (courier.status === 'in_transit') status = 'in_transit';
+          else if (courier.status === 'in_ygn') status = 'in_ygn';
           else if (courier.status === 'delivered') status = 'delivered';
         } else if (box.status === 'in_transit') {
           status = 'in_transit';
+        } else if (box.status === 'in_ygn') {
+          status = 'in_ygn';
         } else if (box.status === 'delivered') {
           status = 'delivered';
         }
 
         if (status === 'packed') itemPacked += qty;
-        else if (status === 'in_transit') itemInTransit += qty;
+        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += qty;
         else if (status === 'delivered') itemDelivered += qty;
 
         const loc: ParcelStatusLocation = {
@@ -845,12 +887,13 @@ export class SupabaseRepository implements IRepository {
         const courier = unwrapOne(li.courier);
         if (!courier) continue;
         const qty = toNum(li.qty);
-        let status: 'packed' | 'in_transit' | 'delivered' = 'packed';
+        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
         if (courier.status === 'in_transit') status = 'in_transit';
+        else if (courier.status === 'in_ygn') status = 'in_ygn';
         else if (courier.status === 'delivered') status = 'delivered';
 
         if (status === 'packed') itemPacked += qty;
-        else if (status === 'in_transit') itemInTransit += qty;
+        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += qty;
         else if (status === 'delivered') itemDelivered += qty;
 
         const loc: ParcelStatusLocation = {
@@ -1098,9 +1141,17 @@ export class SupabaseRepository implements IRepository {
     if (error) throw new Error(error.message);
     if (!data) return null;
 
-    // Detail view: 1 nested DB query + batch-sign FULL resolution photos on demand
-    const hydrated = await this.hydrateNestedParcels([data as unknown as RawNestedParcel], 'full');
-    return hydrated[0] || null;
+    // Detail view: 1 nested DB query + batch-sign FULL resolution photos + creator name on demand
+    const rawParcel = data as unknown as RawNestedParcel;
+    const [hydrated, createdByName] = await Promise.all([
+      this.hydrateNestedParcels([rawParcel], 'full'),
+      this.resolveStaffDisplayName(rawParcel.created_by),
+    ]);
+    if (!hydrated[0]) return null;
+    return {
+      ...hydrated[0],
+      created_by_name: createdByName,
+    };
   }
 
   async getParcelByCode(code: string): Promise<ParcelWithDetails | null> {
@@ -1112,8 +1163,16 @@ export class SupabaseRepository implements IRepository {
 
     if (error) throw new Error(error.message);
     if (!data) return null;
-    const hydrated = await this.hydrateNestedParcels([data as unknown as RawNestedParcel], 'full');
-    return hydrated[0] || null;
+    const rawParcel = data as unknown as RawNestedParcel;
+    const [hydrated, createdByName] = await Promise.all([
+      this.hydrateNestedParcels([rawParcel], 'full'),
+      this.resolveStaffDisplayName(rawParcel.created_by),
+    ]);
+    if (!hydrated[0]) return null;
+    return {
+      ...hydrated[0],
+      created_by_name: createdByName,
+    };
   }
 
   async createParcel(input: CreateParcelInput, userId: string): Promise<ParcelWithDetails> {
@@ -2208,6 +2267,7 @@ export class SupabaseRepository implements IRepository {
         all: toNum(payload.counts?.all),
         draft: toNum(payload.counts?.draft),
         in_transit: toNum(payload.counts?.in_transit),
+        in_ygn: toNum(payload.counts?.in_ygn),
         delivered: toNum(payload.counts?.delivered),
       };
 
@@ -2659,7 +2719,7 @@ export class SupabaseRepository implements IRepository {
           this.sb
             .from('couriers')
             .select(SELECT_COURIER_BASE)
-            .in('status', ['draft', 'in_transit'])
+            .in('status', ['draft', 'in_transit', 'in_ygn'])
             .order('created_at', { ascending: false }),
         ]);
 

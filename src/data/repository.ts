@@ -89,6 +89,7 @@ export interface CourierTabCounts {
   all: number;
   draft: number;
   in_transit: number;
+  in_ygn: number;
   delivered: number;
 }
 

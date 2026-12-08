@@ -260,9 +260,9 @@ export const PackageCard: React.FC<PackageCardProps> = ({
       </div>
 
       {/* Bulk Quantity & Weight per 1 piece */}
-      <div className="grid grid-cols-2 gap-2">
-        <div>
-          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-0.5">
+      <div className="grid grid-cols-2 gap-2 items-start">
+        <div className="min-w-0">
+          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-0.5 truncate">
             {strings.receive.qtyLabel}
           </label>
           <input
@@ -276,17 +276,10 @@ export const PackageCard: React.FC<PackageCardProps> = ({
           />
         </div>
 
-        <div>
-          <div className="flex items-center justify-between mb-0.5">
-            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-              {strings.receive.weightPerPieceLabel}
-            </label>
-            {perPieceNum > 0 && (
-              <span className="text-[10px] font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
-                Total: {computedTotalWeight} kg
-              </span>
-            )}
-          </div>
+        <div className="min-w-0">
+          <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-0.5 truncate">
+            {strings.receive.weightPerPieceLabel}
+          </label>
           <input
             type="number"
             step="0.01"
@@ -296,6 +289,11 @@ export const PackageCard: React.FC<PackageCardProps> = ({
             placeholder="0.00"
             className="w-full px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-sm font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB] focus:bg-white dark:focus:bg-slate-900 min-h-[36px]"
           />
+          {perPieceNum > 0 && (
+            <div className="mt-0.5 text-right text-[11px] font-bold text-[#1E75BB] dark:text-[#2D8AD1] truncate">
+              Total: {computedTotalWeight} kg
+            </div>
+          )}
         </div>
       </div>
 

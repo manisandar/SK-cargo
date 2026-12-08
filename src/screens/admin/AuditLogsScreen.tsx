@@ -312,6 +312,8 @@ export const AuditLogsScreen: React.FC = () => {
                             className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                               log.to_status === 'delivered'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : log.to_status === 'in_ygn'
+                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
                                 : log.to_status === 'in_transit'
                                 ? 'bg-blue-100 text-[#1E75BB] dark:bg-blue-950/60 dark:text-blue-300'
                                 : log.to_status === 'to_be_returned'
@@ -362,6 +364,8 @@ export const AuditLogsScreen: React.FC = () => {
                       className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                         log.to_status === 'delivered'
                           ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : log.to_status === 'in_ygn'
+                          ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
                           : log.to_status === 'in_transit'
                           ? 'bg-blue-100 text-[#1E75BB] dark:bg-blue-950/60 dark:text-blue-300'
                           : log.to_status === 'to_be_returned'
