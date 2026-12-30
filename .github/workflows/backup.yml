@@ -1,0 +1,99 @@
+# Nightly backup of the live SK Cargo database and parcel photos to Google Drive and Cloudflare R2.
+# This repo is public: never save backup files into the repo or as Actions artifacts.
+# Setup and restore steps: see "Backups" in README.md.
+name: Nightly backup
+
+on:
+  schedule:
+    - cron: '30 19 * * *' # 02:00 Myanmar time (UTC+6:30)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+env:
+  PROJECT_REF: wbjvbkzxkrraxhdbkknl
+  DB_HOST: aws-1-ap-northeast-1.pooler.supabase.com
+  KEEP_DUMPS: '90'
+  DRIVE_DIR: gdrive:SK Cargo Backups
+  R2_DIR: r2:sk-cargo-backups
+  PHOTO_BUCKET: parcel-photos
+  # Refuse a mirror run that would delete more photos than this (protects against an empty or wrong source)
+  MAX_PHOTO_DELETES: '200'
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      # Google Drive (token made with `rclone config create gdrive drive scope=drive.file`)
+      RCLONE_CONFIG_GDRIVE_TYPE: drive
+      RCLONE_CONFIG_GDRIVE_SCOPE: drive.file
+      RCLONE_CONFIG_GDRIVE_TOKEN: ${{ secrets.GDRIVE_TOKEN }}
+      # Cloudflare R2
+      RCLONE_CONFIG_R2_TYPE: s3
+      RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+      RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      RCLONE_CONFIG_R2_NO_CHECK_BUCKET: 'true'
+      # Supabase Storage through its S3 endpoint (read source for photos)
+      RCLONE_CONFIG_SB_TYPE: s3
+      RCLONE_CONFIG_SB_PROVIDER: Other
+      RCLONE_CONFIG_SB_ENDPOINT: https://wbjvbkzxkrraxhdbkknl.storage.supabase.co/storage/v1/s3
+      RCLONE_CONFIG_SB_REGION: ap-northeast-1
+      RCLONE_CONFIG_SB_FORCE_PATH_STYLE: 'true'
+      RCLONE_CONFIG_SB_ACCESS_KEY_ID: ${{ secrets.SUPABASE_S3_ACCESS_KEY_ID }}
+      RCLONE_CONFIG_SB_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_S3_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Install pg_dump 17 and rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common rclone > /dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null
+          sudo apt-get install -y -qq postgresql-client-17 > /dev/null
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          rclone version | head -1
+
+      - name: Dump the database
+        run: |
+          name="sk-cargo-db-$(TZ=Asia/Yangon date +%F).dump"
+          /usr/lib/postgresql/17/bin/pg_dump \
+            "postgresql://postgres.${PROJECT_REF}@${DB_HOST}:5432/postgres" \
+            -Fc --no-owner -f "$name"
+          size=$(stat -c %s "$name")
+          echo "Dump $name: $size bytes"
+          # A real dump is several hundred KB; a tiny file means something went wrong
+          [ "$size" -gt 100000 ] || { echo "Dump is too small"; exit 1; }
+          echo "DUMP=$name" >> "$GITHUB_ENV"
+
+      - name: Download photos
+        run: |
+          rclone copy "sb:${PHOTO_BUCKET}" photos --size-only --transfers 8 -q
+          count=$(find photos -type f | wc -l)
+          echo "Photos downloaded: $count"
+          [ "$count" -gt 0 ] || { echo "No photos found: check the Supabase S3 keys"; exit 1; }
+
+      - name: Upload to Google Drive and R2
+        run: |
+          failed=0
+          for dest in "$DRIVE_DIR" "$R2_DIR"; do
+            echo "== $dest"
+            if rclone copyto "$DUMP" "$dest/db/$DUMP" -q \
+              && rclone sync photos "$dest/photos" --size-only --max-delete "$MAX_PHOTO_DELETES" --transfers 8 -q; then
+              # Keep only the newest dumps (names sort by date)
+              rclone lsf "$dest/db" --files-only | sort | head -n -"$KEEP_DUMPS" | while read -r old; do
+                rclone deletefile "$dest/db/$old" && echo "Removed old dump $old"
+              done
+              echo "Dumps kept: $(rclone lsf "$dest/db" --files-only | wc -l), photos: $(rclone lsf -R "$dest/photos" --files-only | wc -l)"
+            else
+              echo "::error::Backup to $dest failed"
+              failed=1
+            fi
+          done
+          exit $failed

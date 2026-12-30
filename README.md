@@ -127,3 +127,33 @@ supabase functions deploy manage-staff --remote=<project-ref> --use-api
 - `009_truck_codes_3digit.sql` shortens old truck codes to 3 digits (`SK0003/26` becomes `SK003/26`), including in the audit log.
 - Take a `pg_dump` backup before running them on live.
 
+
+## Backups
+
+`.github/workflows/backup.yml` runs every night at 02:00 Myanmar time (and on demand from the Actions tab).
+It saves:
+
+- a full `pg_dump` of the live database (`db/sk-cargo-db-YYYY-MM-DD.dump`), keeping the newest 90;
+- an exact mirror of the `parcel-photos` storage bucket (`photos/`). A photo deleted in the app is removed from the backup the next night. A run that would delete more than 200 photos stops instead.
+
+Each night's dump is a complete copy of the whole database, not only that day's changes.
+The files go to two places: the folder `SK Cargo Backups` in Google Drive, and the Cloudflare R2 bucket `sk-cargo-backups`.
+This repository is public, so backups are never stored in the repo or as Actions artifacts. If a run fails, GitHub emails the repository owner.
+
+GitHub turns off scheduled workflows in public repositories after 60 days without commits, and emails a warning first. To turn the workflow back on, open the Actions tab and click "Enable workflow".
+
+### Secrets the workflow needs
+
+| Secret | Where it comes from |
+|---|---|
+| `SUPABASE_DB_PASSWORD` | Supabase → Project Settings → Database (the database password) |
+| `SUPABASE_S3_ACCESS_KEY_ID`, `SUPABASE_S3_SECRET_ACCESS_KEY` | Supabase → Storage → S3 configuration → new access key |
+| `GDRIVE_TOKEN` | `rclone config create gdrive drive scope=drive.file`, then the `token` value of the `gdrive` remote |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` | Cloudflare → R2 → API tokens (Object Read & Write on `sk-cargo-backups`); the endpoint is `https://<account-id>.r2.cloudflarestorage.com` |
+
+Set each one with `gh secret set <NAME> -R manisandar/SK-cargo`, which asks for the value, so it never appears in a file or in the shell history.
+
+### Restoring
+
+- **Database:** download a dump, then run `pg_restore --clean --if-exists --no-owner -d "<connection string>" sk-cargo-db-YYYY-MM-DD.dump`. This replaces the current data, so take a fresh dump first.
+- **Photos:** `rclone copy "gdrive:SK Cargo Backups/photos" sb:parcel-photos`, with the `sb` remote configured as in the workflow.
