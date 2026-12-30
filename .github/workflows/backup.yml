@@ -72,28 +72,31 @@ jobs:
           [ "$size" -gt 100000 ] || { echo "Dump is too small"; exit 1; }
           echo "DUMP=$name" >> "$GITHUB_ENV"
 
-      - name: Download photos
+      - name: Check photo access
         run: |
-          rclone copy "sb:${PHOTO_BUCKET}" photos --size-only --transfers 8 -q
-          count=$(find photos -type f | wc -l)
-          echo "Photos downloaded: $count"
+          # Lists the bucket only (no download), so a wrong key fails here instead of emptying the mirror
+          count=$(rclone lsf -R "sb:${PHOTO_BUCKET}" --files-only | wc -l)
+          echo "Photos in storage: $count"
           [ "$count" -gt 0 ] || { echo "No photos found: check the Supabase S3 keys"; exit 1; }
 
       - name: Upload to Google Drive and R2
         run: |
+          # Copy straight from Supabase so only new photos are downloaded (keeps Supabase egress low)
+          backup_to() {
+            local dest="$1"
+            rclone copyto "$DUMP" "$dest/db/$DUMP" -q || return 1
+            rclone sync "sb:${PHOTO_BUCKET}" "$dest/photos" --size-only --max-delete "$MAX_PHOTO_DELETES" --transfers 8 -q || return 1
+            # Keep only the newest dumps (names sort by date)
+            local old
+            for old in $(rclone lsf "$dest/db" --files-only | sort | head -n -"$KEEP_DUMPS"); do
+              rclone deletefile "$dest/db/$old" && echo "Removed old dump $old"
+            done
+            echo "Dumps kept: $(rclone lsf "$dest/db" --files-only | wc -l), photos: $(rclone lsf -R "$dest/photos" --files-only | wc -l)"
+          }
           failed=0
           for dest in "$DRIVE_DIR" "$R2_DIR"; do
             echo "== $dest"
-            if rclone copyto "$DUMP" "$dest/db/$DUMP" -q \
-              && rclone sync photos "$dest/photos" --size-only --max-delete "$MAX_PHOTO_DELETES" --transfers 8 -q; then
-              # Keep only the newest dumps (names sort by date)
-              rclone lsf "$dest/db" --files-only | sort | head -n -"$KEEP_DUMPS" | while read -r old; do
-                rclone deletefile "$dest/db/$old" && echo "Removed old dump $old"
-              done
-              echo "Dumps kept: $(rclone lsf "$dest/db" --files-only | wc -l), photos: $(rclone lsf -R "$dest/photos" --files-only | wc -l)"
-            else
-              echo "::error::Backup to $dest failed"
-              failed=1
-            fi
+            # One destination failing must not stop the other
+            backup_to "$dest" || { echo "::error::Backup to $dest failed"; failed=1; }
           done
           exit $failed
