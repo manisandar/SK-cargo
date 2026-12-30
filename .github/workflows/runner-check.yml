@@ -1,0 +1,10 @@
+# Temporary: checks that a GitHub-hosted runner picks up jobs in this repo. Delete after the check.
+name: Runner check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo hello
