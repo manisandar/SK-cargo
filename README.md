@@ -74,9 +74,9 @@ npm run dev
 ```
 Open `http://localhost:5173` in your browser. Use mobile device emulation (such as 390px width) for mobile testing.
 
-### 3. Run Automated Tests
+### 3. Type Check
 ```bash
-npm test
+./node_modules/.bin/tsc --noEmit -p .
 ```
 
 ### 4. Build for Production
@@ -100,3 +100,30 @@ npm run preview
 ## Supabase Integration
 
 The application uses an abstract repository interface (`IRepository`). Switching from local IndexedDB storage to a remote Supabase backend requires implementing `SupabaseRepository` against `IRepository` and swapping the instance in `src/data/index.tsx`, with zero modifications to React components.
+
+### Package model (December 2026 upgrade)
+
+- One `parcel_items` row is one carton (package): `qty` is always 1 and `weight_kg` is the received kg.
+- The goods inside a package are item lines in `parcel_items.contents` (jsonb: `id`, `name`, `qty`, `weight_per_piece_kg`).
+- A Big Box or truck entry holds either a whole package (`content_id` NULL, `qty` 1) or some pieces of one item line (`content_id` = the line id).
+- The received kg is the truth. A re-weigh (`reweigh_kg`) is only a note, so the stage weights always add up to intake.
+- Dashboard "Delivered" counts on the day the truck was marked Delivered, not the day the parcel was received.
+- Deleted parcels, customers, boxes, trucks and staff keep their name in `status_history.entity_label`, so the audit log can still show them.
+
+### Database migrations
+
+The live project has no CLI migration history, so never run a plain `supabase db push` against it.
+Apply each file on its own, always naming the project:
+
+```bash
+supabase db query --remote=<project-ref> -f supabase/migrations/007_package_model.sql
+supabase db query --remote=<project-ref> -f supabase/migrations/008_convert_packages.sql
+supabase db query --remote=<project-ref> -f supabase/migrations/009_truck_codes_3digit.sql
+supabase functions deploy manage-staff --remote=<project-ref> --use-api
+```
+
+- `007_package_model.sql` adds the new columns, views and RPCs.
+- `008_convert_packages.sql` converts old items with `qty > 1` into one package with one item line, keeping every weight and status.
+- `009_truck_codes_3digit.sql` shortens old truck codes to 3 digits (`SK0003/26` becomes `SK003/26`), including in the audit log.
+- Take a `pg_dump` backup before running them on live.
+

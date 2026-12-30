@@ -1,1045 +1,812 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useRepository, AdminKPIData } from '../../data';
-import { useDialog } from '../../context/DialogContext';
+import { useRepository, AdminKPIData, DailyVolumeTrend, CourierWithDetails } from '../../data';
 import { strings } from '../../strings';
 import { getTodayIsoDate } from '../../utils/date';
-import { escapeCSV } from '../../utils/csv';
 import { logDevError } from '../../utils/logger';
+import { formatKg, formatPkgs, formatTime, monthName, withWeekday } from '../../utils/format';
+import { getLang } from '../../i18n';
 import { dataQueryCache, getAdminKpiCacheKey } from '../../utils/inMemoryCache';
-import {
-  LayoutDashboard,
-  PackagePlus,
-  Warehouse,
-  Truck,
-  CheckCircle2,
-  RotateCcw,
-  RefreshCw,
-  Loader2,
-  Users,
-  ChevronRight,
-  ChevronDown,
-  Download,
-  Calendar,
-  X,
-} from 'lucide-react';
+import { StatusTag, STATUS_STYLE, getCourierStatus } from '../../components/StatusTag';
+import { Boxes, ChevronRight, MapPin, Truck, Warehouse } from 'lucide-react';
+
+const D = strings.dashboard;
+
+type Period = 'today' | '7d' | '30d' | 'month' | 'all' | 'custom';
+type Metric = 'kg' | 'parcels' | 'pcs';
+type Grain = 'day' | 'week' | 'month';
+
+// Getters: labels are read when shown, so they follow the language switch.
+const PERIODS: { id: Period; label: string; short: string }[] = [
+  { id: 'today', get label() { return D.periodToday; }, get short() { return D.periodToday; } },
+  { id: '7d', get label() { return D.period7; }, get short() { return getLang() === 'my' ? D.period7 : '7d'; } },
+  { id: '30d', get label() { return D.period30; }, get short() { return getLang() === 'my' ? D.period30 : '30d'; } },
+  { id: 'month', get label() { return D.periodMonth; }, get short() { return getLang() === 'my' ? D.periodMonth : 'Month'; } },
+  { id: 'all', get label() { return D.periodAll; }, get short() { return getLang() === 'my' ? D.periodAll : 'All'; } },
+  { id: 'custom', get label() { return D.periodCustom; }, get short() { return D.periodCustom; } },
+];
+
+// ---------------------------------------------------------------------------
+// Date helpers (local dates as YYYY-MM-DD)
+// ---------------------------------------------------------------------------
+
+function toIso(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function fromIso(s: string): Date {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+function addDays(s: string, n: number): string {
+  const d = fromIso(s);
+  d.setDate(d.getDate() + n);
+  return toIso(d);
+}
+function daysBetween(a: string, b: string): number {
+  return Math.round((fromIso(b).getTime() - fromIso(a).getTime()) / 86400000);
+}
+function shortDate(s: string, withYear = false): string {
+  const d = fromIso(s);
+  const base = `${d.getDate()} ${monthName(d.getMonth())}`;
+  return withYear || d.getFullYear() !== new Date().getFullYear() ? `${base} ${d.getFullYear()}` : base;
+}
+
+function rangeFor(period: Period, customFrom: string, customTo: string): { from: string; to: string } | undefined {
+  const today = getTodayIsoDate();
+  switch (period) {
+    case 'today':
+      return { from: today, to: today };
+    case '7d':
+      return { from: addDays(today, -6), to: today };
+    case '30d':
+      return { from: addDays(today, -29), to: today };
+    case 'month':
+      return { from: `${today.slice(0, 8)}01`, to: today };
+    case 'custom': {
+      const a = customFrom || today;
+      const b = customTo || today;
+      return a <= b ? { from: a, to: b } : { from: b, to: a };
+    }
+    default:
+      return undefined; // all time
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Trend series: fill the empty days (the server only sends days with intake),
+// then group by week or month when the range is long.
+// ---------------------------------------------------------------------------
+
+interface Bucket {
+  key: string; // first day of the bucket
+  label: string; // axis label
+  longLabel: string; // tooltip / table label
+  kg: number;
+  parcels: number;
+  pcs: number;
+  deliveredParcels: number;
+}
+
+function buildSeries(trends: DailyVolumeTrend[], range: { from: string; to: string } | undefined): { grain: Grain; buckets: Bucket[] } {
+  if (trends.length === 0) return { grain: 'day', buckets: [] };
+  const byDay = new Map(trends.map((t) => [t.date, t]));
+  const from = range?.from || trends[0].date;
+  const to = range?.to || getTodayIsoDate();
+  const span = daysBetween(from, to) + 1;
+  const grain: Grain = span <= 45 ? 'day' : span <= 182 ? 'week' : 'month';
+
+  const out: Bucket[] = [];
+  const index = new Map<string, Bucket>();
+  for (let day = from; day <= to; day = addDays(day, 1)) {
+    const d = fromIso(day);
+    let key: string;
+    let label: string;
+    let longLabel: string;
+    if (grain === 'day') {
+      key = day;
+      label = shortDate(day);
+      longLabel = withWeekday(d, shortDate(day));
+    } else if (grain === 'week') {
+      const monday = new Date(d);
+      monday.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+      key = toIso(monday);
+      label = shortDate(key);
+      longLabel = D.weekOf(shortDate(key));
+    } else {
+      key = `${day.slice(0, 7)}-01`;
+      label = `${monthName(d.getMonth())} ${String(d.getFullYear()).slice(2)}`;
+      longLabel = `${monthName(d.getMonth())} ${d.getFullYear()}`;
+    }
+    let b = index.get(key);
+    if (!b) {
+      b = { key, label, longLabel, kg: 0, parcels: 0, pcs: 0, deliveredParcels: 0 };
+      index.set(key, b);
+      out.push(b);
+    }
+    const t = byDay.get(day);
+    if (t) {
+      b.kg += t.weightKg || 0;
+      b.parcels += t.lotsCount || 0;
+      b.pcs += t.pieces || 0;
+      b.deliveredParcels += t.deliveredLotsCount || 0;
+    }
+  }
+  return { grain, buckets: out };
+}
+
+function valueOf(b: Bucket, m: Metric): number {
+  return m === 'kg' ? b.kg : m === 'parcels' ? b.parcels : b.pcs;
+}
+
+/** Round axis maximum up to a clean step (1, 2, 2.5, 5 × 10^n), 4 steps. */
+function niceScale(max: number): { top: number; ticks: number[] } {
+  if (max <= 0) return { top: 4, ticks: [0, 1, 2, 3, 4] };
+  const raw = max / 4;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((f) => f * pow).find((s) => s >= raw) || 10 * pow;
+  const top = step * 4;
+  return { top, ticks: [0, 1, 2, 3, 4].map((i) => i * step) };
+}
+
+/**
+ * Pick the y-axis so one huge day doesn't flatten the rest.
+ * If a few bars are far above the usual level (over 4x the 80th percentile),
+ * the axis is sized for the normal bars and the tall ones are drawn cut,
+ * with their real number on top.
+ */
+function chartScale(values: number[], avg: number): { top: number; ticks: number[]; cut: boolean } {
+  const pos = values.filter((v) => v > 0).sort((a, b) => a - b);
+  const max = pos.length ? pos[pos.length - 1] : 0;
+  if (pos.length >= 4) {
+    const q = pos[Math.floor((pos.length - 1) * 0.8)];
+    const limit = q * 4;
+    if (q > 0 && max > limit) {
+      const normalMax = Math.max(...pos.filter((v) => v <= limit));
+      // Keep the average line on the chart too.
+      return { ...niceScale(Math.max(normalMax * 1.1, avg * 1.15)), cut: true };
+    }
+  }
+  return { ...niceScale(max), cut: false };
+}
+
+function compact(n: number): string {
+  if (n >= 10000) return `${(n / 1000).toLocaleString('en-US', { maximumFractionDigits: 1 })}K`;
+  return n.toLocaleString('en-US', { maximumFractionDigits: n < 10 ? 1 : 0 });
+}
+
+function metricText(n: number, m: Metric): string {
+  if (m === 'kg') return formatKg(n);
+  if (m === 'pcs') return formatPkgs(n);
+  return D.parcelsN(n);
+}
+
+/** Big standalone kg number: 1,234.5 (no trailing .00 at display size). */
+function bigKg(n: number): string {
+  return n.toLocaleString('en-US', { maximumFractionDigits: n >= 1000 ? 0 : 1 });
+}
+
+// ---------------------------------------------------------------------------
 
 export const AdminDashboardScreen: React.FC = () => {
   const repository = useRepository();
   const navigate = useNavigate();
-  const { showAlert } = useDialog();
 
-  const [period, setPeriod] = useState<'today' | 'week' | 'month' | 'all' | 'custom'>('today');
-  const [customFrom, setCustomFrom] = useState<string>(getTodayIsoDate());
+  const [period, setPeriod] = useState<Period>('7d');
+  const [customFrom, setCustomFrom] = useState<string>(addDays(getTodayIsoDate(), -6));
   const [customTo, setCustomTo] = useState<string>(getTodayIsoDate());
-  const [customerSort, setCustomerSort] = useState<'weight' | 'shipments'>('weight');
-  const [graphMetric, setGraphMetric] = useState<'weight' | 'shipments' | 'pieces'>('weight');
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [metric, setMetric] = useState<Metric>('kg');
+  const [view, setView] = useState<'chart' | 'table'>('chart');
 
-  const todayInit = getTodayIsoDate();
-  const initialPeek = dataQueryCache.peek<AdminKPIData>(
-    getAdminKpiCacheKey({ from: todayInit, to: todayInit })
-  );
+  const initialPeek = dataQueryCache.peek<AdminKPIData>(getAdminKpiCacheKey(rangeFor('7d', '', '')));
 
   const [kpis, setKpis] = useState<AdminKPIData | null>(() => initialPeek?.data ?? null);
   const [loading, setLoading] = useState(() => !initialPeek);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(() => (initialPeek ? new Date() : null));
 
-  const calculateDateRange = useCallback(() => {
-    const today = getTodayIsoDate();
-    if (period === 'today') {
-      return { from: today, to: today };
-    }
-    if (period === 'week') {
-      const now = new Date();
-      const day = now.getDay() || 7;
-      now.setDate(now.getDate() - day + 1);
-      const from = now.toISOString().split('T')[0];
-      return { from, to: today };
-    }
-    if (period === 'month') {
-      const now = new Date();
-      const from = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-      return { from, to: today };
-    }
-    if (period === 'custom') {
-      return { from: customFrom || today, to: customTo || today };
-    }
-    return undefined; // All time
-  }, [period, customFrom, customTo]);
+  const calculateDateRange = useCallback(() => rangeFor(period, customFrom, customTo), [period, customFrom, customTo]);
 
-  const loadMetrics = useCallback(async (force: boolean = false) => {
-    const range = calculateDateRange();
-    const cacheKey = getAdminKpiCacheKey(range);
+  const loadMetrics = useCallback(
+    async (force: boolean = false) => {
+      const range = calculateDateRange();
+      const cacheKey = getAdminKpiCacheKey(range);
 
-    if (force) {
-      dataQueryCache.markStale('kpi');
-    }
-
-    const peeked = !force ? dataQueryCache.peek<AdminKPIData>(cacheKey) : null;
-    if (peeked) {
-      setKpis(peeked.data);
-      setLoading(false);
-      if (!peeked.isStale) {
-        setIsSyncing(false);
-        return;
+      if (force) {
+        dataQueryCache.markStale('kpi');
       }
-    }
 
-    if (peeked || force) {
-      setIsSyncing(true);
-    } else {
-      setLoading(true);
-    }
+      const peeked = !force ? dataQueryCache.peek<AdminKPIData>(cacheKey) : null;
+      if (peeked) {
+        setKpis(peeked.data);
+        setLoading(false);
+        if (!peeked.isStale) {
+          setIsSyncing(false);
+          return;
+        }
+      }
 
-    try {
-      const data = await repository.getAdminKPIs(range);
-      setKpis(data);
-    } catch (err) {
-      logDevError('Failed to load KPIs:', err);
-    } finally {
-      setLoading(false);
-      setIsSyncing(false);
-    }
-  }, [repository, calculateDateRange]);
+      if (peeked || force || kpis) {
+        setIsSyncing(true);
+      } else {
+        setLoading(true);
+      }
+
+      try {
+        const data = await repository.getAdminKPIs(range);
+        setKpis(data);
+        setUpdatedAt(new Date());
+      } catch (err) {
+        logDevError('Failed to load KPIs:', err);
+      } finally {
+        setLoading(false);
+        setIsSyncing(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [repository, calculateDateRange]
+  );
 
   useEffect(() => {
     loadMetrics(false);
   }, [loadMetrics]);
 
-  // Dynamic intake title based on period
-  const getIntakeCardTitle = () => {
-    switch (period) {
-      case 'today':
-        return strings.admin.kpiIntakeToday;
-      case 'week':
-        return strings.admin.kpiIntakeWeek;
-      case 'month':
-        return strings.admin.kpiIntakeMonth;
-      case 'all':
-        return strings.admin.kpiIntakeAll;
-      case 'custom':
-        return strings.admin.kpiIntakeCustom;
-    }
-  };
+  // -------------------------------------------------------------------------
+  // Derived numbers
+  // -------------------------------------------------------------------------
 
-  // Top Customers dynamically sorted by Weight or Shipments
-  const sortedTopCustomers = useMemo(() => {
-    if (!kpis?.topCustomers) return [];
-    const list = [...kpis.topCustomers];
-    if (customerSort === 'shipments') {
-      return list
-        .sort((a, b) => b.parcelsCount - a.parcelsCount || b.totalWeightKg - a.totalWeightKg)
-        .slice(0, 5);
-    }
-    return list
-      .sort((a, b) => b.totalWeightKg - a.totalWeightKg || b.parcelsCount - a.parcelsCount)
-      .slice(0, 5);
-  }, [kpis?.topCustomers, customerSort]);
+  const range = calculateDateRange();
+  const periodLabel = PERIODS.find((p) => p.id === period)?.label || '';
+  const rangeLabel =
+    period === 'custom' && range ? (range.from === range.to ? shortDate(range.from) : `${shortDate(range.from)} – ${shortDate(range.to)}`) : periodLabel;
 
-  // Trend item matching selectedDate (when user chooses a date from the intake graph)
-  const selectedTrendItem = useMemo(() => {
-    if (!selectedDate || !kpis?.dailyTrends) return null;
-    return kpis.dailyTrends.find((t) => t.date === selectedDate) || null;
-  }, [selectedDate, kpis?.dailyTrends]);
-
-  const activeTrendItem = useMemo(() => {
-    if (!kpis?.dailyTrends || kpis.dailyTrends.length === 0) return null;
-    if (selectedTrendItem) return selectedTrendItem;
-    return kpis.dailyTrends[kpis.dailyTrends.length - 1];
-  }, [kpis?.dailyTrends, selectedTrendItem]);
-
-  // Delivered & Returned dynamic metrics linked to graph selection or active period
-  const {
-    displayDeliveredPieces,
-    displayDeliveredWeightKg,
-    displayDeliveredLotsCount,
-    displayReturnedPieces,
-    displayReturnedWeightKg,
-    displayReturnedCount,
-    deliveredDateBadge,
-    returnedDateBadge,
-  } = useMemo(() => {
-    const today = getTodayIsoDate();
-
-    // 1. If user chose a specific date from the period intake graph
-    if (selectedTrendItem) {
-      const isToday = selectedTrendItem.date === today;
-      const dateTag = isToday ? 'Today' : selectedTrendItem.displayDate;
+  const live = useMemo(() => {
+    const trucks = kpis?.activeCouriers || [];
+    const pick = (s: CourierWithDetails['status']) => {
+      const list = trucks.filter((c) => c.status === s);
       return {
-        displayDeliveredPieces: selectedTrendItem.deliveredPieces ?? 0,
-        displayDeliveredWeightKg: selectedTrendItem.deliveredWeightKg ?? 0,
-        displayDeliveredLotsCount: selectedTrendItem.deliveredLotsCount ?? 0,
-        displayReturnedPieces: selectedTrendItem.returnedPieces ?? 0,
-        displayReturnedWeightKg: selectedTrendItem.returnedWeightKg ?? 0,
-        displayReturnedCount: selectedTrendItem.returnedCount ?? 0,
-        deliveredDateBadge: dateTag,
-        returnedDateBadge: dateTag,
+        count: list.length,
+        kg: list.reduce((n, c) => n + (c.total_weight_kg || 0), 0),
+        boxes: list.reduce((n, c) => n + (c.total_boxes_count ?? c.boxes?.length ?? 0), 0),
       };
-    }
-
-    // 2. Otherwise follow the period selection
-    let periodTag = 'Today';
-    switch (period) {
-      case 'today':
-        periodTag = 'Today';
-        break;
-      case 'week':
-        periodTag = 'This Week';
-        break;
-      case 'month':
-        periodTag = 'This Month';
-        break;
-      case 'all':
-        periodTag = 'All Time';
-        break;
-      case 'custom':
-        periodTag =
-          customFrom === customTo
-            ? customFrom === today
-              ? 'Today'
-              : customFrom
-            : `${customFrom} - ${customTo}`;
-        break;
-    }
-
-    return {
-      displayDeliveredPieces: kpis?.deliveredPieces ?? 0,
-      displayDeliveredWeightKg: kpis?.deliveredWeightKg ?? 0,
-      displayDeliveredLotsCount: kpis?.deliveredParcelsCount ?? 0,
-      displayReturnedPieces: kpis?.returnedPieces ?? 0,
-      displayReturnedWeightKg: kpis?.returnedWeightKg ?? 0,
-      displayReturnedCount: (kpis?.returnedCount ?? 0) + (kpis?.toBeReturnedCount ?? 0),
-      deliveredDateBadge: periodTag,
-      returnedDateBadge: periodTag,
     };
-  }, [selectedTrendItem, kpis, period, customFrom, customTo]);
+    return { loading: pick('draft'), transit: pick('in_transit'), ygn: pick('in_ygn') };
+  }, [kpis?.activeCouriers]);
 
-  const maxVal = useMemo(() => {
-    if (!kpis?.dailyTrends || kpis.dailyTrends.length === 0) return 10;
-    const values = kpis.dailyTrends.map((t) =>
-      graphMetric === 'weight' ? t.weightKg : graphMetric === 'shipments' ? t.lotsCount : t.pieces
-    );
-    const max = Math.max(...values, 0);
-    return max <= 0 ? 10 : Math.ceil(max * 1.15);
-  }, [kpis?.dailyTrends, graphMetric]);
+  const series = useMemo(() => buildSeries(kpis?.dailyTrends || [], range), [kpis?.dailyTrends, range?.from, range?.to]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const midVal = useMemo(() => {
-    return Math.round((maxVal / 2) * 10) / 10;
-  }, [maxVal]);
+  const intake = kpis?.intakeCount || 0;
+  const outcome = useMemo(() => {
+    const delivered = kpis?.deliveredParcelsCount || 0;
+    const toReturn = kpis?.toBeReturnedCount || 0;
+    const returned = kpis?.returnedCount || 0;
+    const notYet = Math.max(0, intake - delivered - toReturn - returned);
+    return [
+      { key: 'delivered', label: D.delivered, value: delivered, fill: 'bg-[#16A34A]', text: 'text-white' },
+      { key: 'notYet', label: D.notYet, value: notYet, fill: 'bg-[#1E75BB] dark:bg-[#3B8FD6]', text: 'text-white' },
+      { key: 'toReturn', label: D.toReturn, value: toReturn, fill: 'bg-[#EA580C]', text: 'text-white' },
+      { key: 'returned', label: D.returned, value: returned, fill: 'bg-[#94A3B8] dark:bg-[#64748B]', text: 'text-slate-900 dark:text-white' },
+    ];
+  }, [kpis, intake]);
 
-  const metricUnit = graphMetric === 'weight' ? 'kg' : graphMetric === 'shipments' ? 'lots' : 'pcs';
+  const stats = useMemo(() => {
+    const b = series.buckets;
+    if (b.length === 0) return null;
+    const total = b.reduce((n, x) => n + valueOf(x, metric), 0);
+    const busiest = b.reduce((best, x) => (valueOf(x, metric) > valueOf(best, metric) ? x : best), b[0]);
+    return { avg: total / b.length, busiest };
+  }, [series, metric]);
 
-  // Export Unified Operations & Audit CSV in decreasing date order
-  const handleExportCSV = async () => {
-    try {
-      setIsExporting(true);
-      const range = calculateDateRange();
+  const avgLabel = series.grain === 'day' ? D.perDay : series.grain === 'week' ? D.perWeek : D.perMonth;
+  const chartTitle = series.grain === 'day' ? D.chartTitleDay : series.grain === 'week' ? D.chartTitleWeek : D.chartTitleMonth;
 
-      const [allParcels, allBoxes, allCouriers, staffUsers, auditHistory] = await Promise.all([
-        repository.getParcels(),
-        repository.getBoxes(),
-        repository.getCouriers(),
-        repository.getStaffUsers(),
-        repository.getAllStatusHistory({
-          dateFrom: range?.from,
-          dateTo: range?.to,
-          limit: 5000,
-        }),
-      ]);
+  const trucks = useMemo(() => {
+    const order: Record<string, number> = { in_transit: 0, in_ygn: 1, draft: 2 };
+    return [...(kpis?.activeCouriers || [])].sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9));
+  }, [kpis?.activeCouriers]);
 
-      const staffMap = new Map<string, string>(
-        staffUsers.map((u) => [u.id, `${u.name} (${u.role})`])
-      );
+  const customers = useMemo(
+    () => [...(kpis?.topCustomers || [])].sort((a, b) => b.totalWeightKg - a.totalWeightKg || b.parcelsCount - a.parcelsCount).slice(0, 5),
+    [kpis?.topCustomers]
+  );
+  const maxCustomerKg = Math.max(...customers.map((c) => c.totalWeightKg), 0);
 
-      interface ExportRow {
-        timestamp: string;
-        date: string;
-        recordType: string;
-        refCode: string;
-        customerOrDestination: string;
-        recipient: string;
-        statusOrAction: string;
-        qtyPcs: number | string;
-        weightKg: number | string;
-        dimensionsInches: string;
-        details: string;
-        performedBy: string;
-        notes: string;
-      }
+  // -------------------------------------------------------------------------
+  // Render
+  // -------------------------------------------------------------------------
 
-      const rows: ExportRow[] = [];
-
-      // 1. Parcels within date range
-      for (const p of allParcels) {
-        const pDate = (p.received_at || '').split('T')[0];
-        if (range?.from && pDate < range.from) continue;
-        if (range?.to && pDate > range.to) continue;
-
-        const customerInfo = p.customer ? `${p.customer.name} (${p.customer.code})` : 'Unknown';
-        const recipients = Array.from(
-          new Set((p.items || []).map((it) => it.name_on_parcel).filter(Boolean))
-        ).join('; ');
-        const dims = (p.items || [])
-          .filter((it) => it.length_cm > 0)
-          .map((it) => `${it.length_cm}x${it.width_cm}x${it.height_cm} in`)
-          .join('; ');
-        const itemContents = (p.items || [])
-          .map((it) => `${it.qty}x ${it.item_name || it.name_on_parcel}`)
-          .join('; ');
-
-        rows.push({
-          timestamp: p.received_at || p.created_at || `${pDate}T00:00:00`,
-          date: pDate,
-          recordType: 'PARCEL',
-          refCode: p.parcel_code,
-          customerOrDestination: customerInfo,
-          recipient: recipients || '-',
-          statusOrAction: p.status,
-          qtyPcs: p.total_qty,
-          weightKg: p.total_weight_kg.toFixed(2),
-          dimensionsInches: dims || '-',
-          details: itemContents || '-',
-          performedBy: staffMap.get(p.created_by) || 'Staff',
-          notes: (p as any).notes || '-',
-        });
-      }
-
-      // 2. Repacking Boxes within date range
-      for (const b of allBoxes) {
-        const bTimestamp = b.created_at || '';
-        const bDate = bTimestamp.split('T')[0];
-        if (range?.from && bDate < range.from) continue;
-        if (range?.to && bDate > range.to) continue;
-
-        const boxContents = `${b.parcels_count || b.items.length} lots packed (${b.total_pieces} pcs)`;
-
-        rows.push({
-          timestamp: bTimestamp || `${bDate}T00:00:00`,
-          date: bDate,
-          recordType: 'REPACK_BOX',
-          refCode: b.box_code,
-          customerOrDestination: 'Warehouse Repacked Box',
-          recipient: '-',
-          statusOrAction: b.status,
-          qtyPcs: b.total_pieces,
-          weightKg: (b.total_weight_kg || 0).toFixed(2),
-          dimensionsInches: '-',
-          details: boxContents,
-          performedBy: staffMap.get(b.created_by) || 'Staff',
-          notes: '-',
-        });
-      }
-
-      // 3. Couriers within date range
-      for (const c of allCouriers) {
-        const cTimestamp = c.dispatch_date ? `${c.dispatch_date}T00:00:00` : c.created_at || '';
-        const cDate = (c.dispatch_date || c.created_at || '').split('T')[0];
-        if (range?.from && cDate < range.from) continue;
-        if (range?.to && cDate > range.to) continue;
-
-        const courierDetails = `${c.boxes.length} boxes, ${c.loose_items.length} loose items`;
-
-        rows.push({
-          timestamp: cTimestamp || `${cDate}T00:00:00`,
-          date: cDate,
-          recordType: 'COURIER_TRUCK',
-          refCode: c.courier_code,
-          customerOrDestination: `Truck: ${c.truck_no}`,
-          recipient: '-',
-          statusOrAction: c.status,
-          qtyPcs: c.total_pieces_count,
-          weightKg: (c.total_weight_kg || 0).toFixed(2),
-          dimensionsInches: '-',
-          details: courierDetails,
-          performedBy: staffMap.get(c.created_by) || 'Staff',
-          notes: '-',
-        });
-      }
-
-      // 4. System Audit Logs within date range
-      for (const h of auditHistory) {
-        const hTimestamp = h.changed_at;
-        const hDate = (hTimestamp || '').split('T')[0];
-
-        rows.push({
-          timestamp: hTimestamp,
-          date: hDate,
-          recordType: 'AUDIT_LOG',
-          refCode: h.entity_label || h.entity_id,
-          customerOrDestination: `Entity: ${h.entity_type.toUpperCase()}`,
-          recipient: '-',
-          statusOrAction: `${h.from_status || 'initial'} -> ${h.to_status}`,
-          qtyPcs: '-',
-          weightKg: '-',
-          dimensionsInches: '-',
-          details: `Status Change (${h.entity_type})`,
-          performedBy: h.changed_by_name || 'Staff',
-          notes: h.note || '-',
-        });
-      }
-
-      // Strict decreasing order of date / timestamp (latest first)
-      rows.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-
-      // Build CSV content
-      const headers = [
-        'Timestamp',
-        'Date',
-        'Record_Type',
-        'Reference_Code',
-        'Customer_Or_Destination',
-        'Recipient',
-        'Status_Or_Action',
-        'Pieces_Count',
-        'Weight_Kg',
-        'Dimensions_Inches',
-        'Details_Contents',
-        'Performed_By',
-        'Notes',
-      ];
-
-      const csvLines = [
-        headers.join(','),
-        ...rows.map((r) =>
-          [
-            escapeCSV(r.timestamp),
-            escapeCSV(r.date),
-            escapeCSV(r.recordType),
-            escapeCSV(r.refCode),
-            escapeCSV(r.customerOrDestination),
-            escapeCSV(r.recipient),
-            escapeCSV(r.statusOrAction),
-            escapeCSV(r.qtyPcs),
-            escapeCSV(r.weightKg),
-            escapeCSV(r.dimensionsInches),
-            escapeCSV(r.details),
-            escapeCSV(r.performedBy),
-            escapeCSV(r.notes),
-          ].join(',')
-        ),
-      ];
-
-      // Prepend UTF-8 BOM so Microsoft Excel renders accented and special characters correctly
-      const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], {
-        type: 'text/csv;charset=utf-8;',
-      });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      const filenameDate = range?.from ? `${range.from}_to_${range.to || range.from}` : 'all_time';
-      link.href = url;
-      link.setAttribute('download', `sk_cargo_operations_${filenameDate}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      logDevError('Failed to export CSV:', err);
-      await showAlert('Failed to generate CSV export. Please try again.', {
-        title: 'Export Failed',
-        tone: 'danger',
-      });
-    } finally {
-      setIsExporting(false);
-    }
-  };
+  const card = 'rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900';
+  const segBtn = (on: boolean) =>
+    `h-8 px-3 rounded-md text-[13px] whitespace-nowrap transition-colors ${
+      on ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white font-semibold shadow-sm' : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-medium'
+    }`;
+  const dateClass =
+    'h-9 px-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-base md:text-[13px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 dark:[color-scheme:dark]';
 
   return (
-    <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-3 sm:py-4 space-y-3 sm:space-y-4">
-      {/* Top Header with Refresh Icon and Export CSV Button */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            <LayoutDashboard className="w-5 h-5 sm:w-6 sm:h-6 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
-            <h2 className="text-lg sm:text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] tracking-tight">
-              {strings.admin.dashboardTitle}
-            </h2>
-            <button
-              onClick={() => loadMetrics(true)}
-              title="Refresh metrics immediately"
-              className="p-1 sm:p-1.5 text-slate-400 hover:text-[#1E75BB] dark:hover:text-[#2D8AD1] hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors shrink-0"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading || isSyncing ? 'animate-spin text-[#1E75BB]' : ''}`} />
-            </button>
-          </div>
-          <p className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400">
-            {strings.admin.dashboardSubtitle}
+    <div className="font-ui px-3 sm:px-5 lg:px-8 pt-3 lg:pt-6 pb-6 max-w-7xl mx-auto w-full">
+      {/* Header */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-white">{D.title}</h1>
+          <p className="text-[13px] text-slate-500 dark:text-slate-400 mt-0.5">
+            {updatedAt ? D.updated(formatTime(updatedAt)) : '\u00A0'}
           </p>
-        </div>
-
-        {/* Top Header Actions: Export CSV Button */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleExportCSV}
-            disabled={isExporting}
-            className="px-3 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white rounded-xl text-xs font-bold shadow-xs hover:shadow-md transition-all flex items-center gap-1.5 min-h-[34px] cursor-pointer disabled:opacity-50"
-            title="Export all operations, parcels, repacking, couriers, and audit logs for the selected date range"
-          >
-            {isExporting ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            <span>Export CSV</span>
-          </button>
         </div>
       </div>
 
-      {loading && !kpis ? (
-        <div className="p-16 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
-          <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
-          <span>Loading performance metrics...</span>
+      {/* Right now (live, not affected by the period) */}
+      <section aria-labelledby="dash-now" className="mt-4 md:mt-5">
+        <h2 id="dash-now" className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-2 flex items-center gap-1.5">
+          <span className="relative flex w-1.5 h-1.5">
+            <span className="absolute inline-flex w-full h-full rounded-full bg-green-500 opacity-60 motion-safe:animate-ping" />
+            <span className="relative inline-flex w-1.5 h-1.5 rounded-full bg-green-500" />
+          </span>
+          {D.rightNow}
+        </h2>
+        {loading && !kpis ? (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className={`${card} h-[92px] animate-pulse`} />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+            <LiveTile
+              tone="stored"
+              icon={Warehouse}
+              label={D.inWarehouse}
+              value={bigKg(kpis?.storedWeightKg || 0)}
+              unit="kg"
+              sub={`${D.parcelsN(kpis?.storedParcelsCount || 0)} · ${formatPkgs(kpis?.storedPieces || 0)}${kpis?.storedBoxesCount ? ` · ${D.boxesN(kpis.storedBoxesCount)}` : ''}`}
+              onClick={() => navigate('/parcels')}
+            />
+            <LiveTile
+              tone="loading"
+              icon={Boxes}
+              label={D.loading}
+              value={bigKg(live.loading.kg)}
+              unit="kg"
+              sub={`${D.trucksN(live.loading.count)} · ${D.boxesN(live.loading.boxes)}`}
+              onClick={() => navigate('/couriers')}
+            />
+            <LiveTile
+              tone="in_transit"
+              icon={Truck}
+              label={D.inTransit}
+              value={bigKg(live.transit.kg)}
+              unit="kg"
+              sub={`${D.trucksN(live.transit.count)} · ${D.boxesN(live.transit.boxes)}`}
+              onClick={() => navigate('/couriers')}
+            />
+            <LiveTile
+              tone="in_ygn"
+              icon={MapPin}
+              label={D.inYgn}
+              value={bigKg(live.ygn.kg)}
+              unit="kg"
+              sub={`${D.trucksN(live.ygn.count)} · ${D.boxesN(live.ygn.boxes)}`}
+              onClick={() => navigate('/couriers')}
+            />
+          </div>
+        )}
+        {/* Weighed boxes count their scale reading, so live totals can be a little more than what was received */}
+        {Math.abs(kpis?.packingWeightKg || 0) >= 0.01 && (
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">{D.packingIncluded(formatKg(kpis?.packingWeightKg || 0))}</p>
+        )}
+      </section>
+
+      {/* Period filter: one row, scopes everything below */}
+      <div className="mt-5 flex flex-wrap items-center gap-2">
+        <div role="radiogroup" aria-label={strings.ui.period} className="flex max-sm:w-full max-w-full overflow-x-auto scrollbar-none p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+          {PERIODS.map((p) => (
+            <button key={p.id} type="button" role="radio" aria-checked={period === p.id} aria-label={p.label} onClick={() => setPeriod(p.id)} className={`${segBtn(period === p.id)} max-sm:flex-1 max-sm:px-1`}>
+              <span className="sm:hidden">{p.short}</span>
+              <span className="max-sm:hidden">{p.label}</span>
+            </button>
+          ))}
         </div>
+        {period === 'custom' && (
+          <div className="flex items-center gap-1.5">
+            <input type="date" value={customFrom} max={customTo || undefined} onChange={(e) => setCustomFrom(e.target.value)} aria-label={D.from} className={dateClass} />
+            <span className="text-slate-400" aria-hidden>
+              –
+            </span>
+            <input type="date" value={customTo} min={customFrom || undefined} onChange={(e) => setCustomTo(e.target.value)} aria-label={D.to} className={dateClass} />
+          </div>
+        )}
+      </div>
+
+      {/* Period card */}
+      {loading && !kpis ? (
+        <div className={`${card} mt-2 h-[420px] animate-pulse`} />
       ) : (
-        <>
-          {/* Exactly 4 Main KPI Metric Cards (Consistent light & dark theme matching all dashboard boxes) */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
-            {/* 1. Warehouse Stock (Always Right now) */}
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs flex flex-col justify-between transition-colors min-h-[120px]">
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] sm:text-[11px] font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">
-                    WAREHOUSE STOCK
-                  </span>
-                  <div className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 shrink-0">
-                    <Warehouse className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+        <section aria-label={D.receivedIn(rangeLabel)} className={`${card} mt-2 transition-opacity ${isSyncing ? 'opacity-60' : ''}`}>
+          <div className="grid md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] md:divide-x divide-slate-200 dark:divide-slate-800">
+            {/* Received (hero) */}
+            <div className="p-4">
+              <div className="text-[13px] text-slate-500 dark:text-slate-400">{D.receivedIn(rangeLabel)}</div>
+              <div className="mt-1 flex items-baseline gap-1.5">
+                <span className="text-[40px] md:text-5xl leading-none font-semibold tracking-tight text-slate-900 dark:text-white">{bigKg(kpis?.intakeWeightKg || 0)}</span>
+                <span className="text-base font-medium text-slate-500 dark:text-slate-400">kg</span>
+              </div>
+              <div className="mt-1.5 text-[13px] text-slate-600 dark:text-slate-300">
+                {D.parcelsN(intake)} · {formatPkgs(kpis?.intakePieces || 0)}
+              </div>
+              {period !== 'today' && stats && intake > 0 && (
+                <dl className="mt-4 grid grid-cols-2 gap-3 text-[13px]">
+                  <div className="min-w-0">
+                    <dt className="text-xs text-slate-500 dark:text-slate-400">{avgLabel}</dt>
+                    <dd className="font-semibold text-slate-900 dark:text-white truncate">{metricText(Math.round(stats.avg * 10) / 10, metric)}</dd>
                   </div>
-                </div>
-                <div className="mt-1 flex items-baseline gap-1.5">
-                  <span className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
-                    {kpis?.storedPieces || 0}
-                  </span>
-                  <span className="text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400">
-                    pcs
-                  </span>
-                </div>
-                <div className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">
-                  {(kpis?.storedWeightKg || 0).toFixed(2)} kg · {kpis?.storedParcelsCount || 0} lots
-                </div>
-              </div>
-              <div className="mt-3">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-400 dark:border-emerald-800/60 shadow-2xs">
-                  Right now
-                </span>
-              </div>
+                  <div className="min-w-0">
+                    <dt className="text-xs text-slate-500 dark:text-slate-400">{D.busiest}</dt>
+                    <dd className="font-semibold text-slate-900 dark:text-white truncate">
+                      {stats.busiest.longLabel}
+                      <span className="font-normal text-slate-500 dark:text-slate-400"> · {compact(valueOf(stats.busiest, metric))}</span>
+                    </dd>
+                  </div>
+                </dl>
+              )}
             </div>
 
-            {/* 2. In Transit (Always Right now) */}
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs flex flex-col justify-between transition-colors min-h-[120px]">
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] sm:text-[11px] font-bold text-amber-600 dark:text-amber-400 uppercase tracking-wider">
-                    IN TRANSIT
-                  </span>
-                  <div className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-[#ED7D24] dark:text-amber-400 shrink-0">
-                    <Truck className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            {/* Outcome of the parcels received in this period */}
+            <div className="p-4 border-t md:border-t-0 border-slate-200 dark:border-slate-800">
+              <div className="text-[13px] text-slate-500 dark:text-slate-400">{D.outcomeTitle}</div>
+              {intake === 0 ? (
+                <p className="mt-3 text-[13px] text-slate-500 dark:text-slate-400">{D.noIntake}</p>
+              ) : (
+                <>
+                  <div
+                    role="img"
+                    aria-label={outcome.map((o) => `${o.label} ${o.value}`).join(', ')}
+                    className="mt-3 flex gap-[2px] h-7"
+                  >
+                    {outcome
+                      .filter((o) => o.value > 0)
+                      .map((o) => {
+                        const pct = (o.value / intake) * 100;
+                        return (
+                          <div
+                            key={o.key}
+                            title={`${o.label}: ${o.value} (${Math.round(pct)}%)`}
+                            style={{ width: `${pct}%` }}
+                            className={`${o.fill} rounded min-w-[4px] flex items-center px-2 text-xs font-semibold ${o.text} tabular-nums`}
+                          >
+                            {pct >= 12 && `${Math.round(pct)}%`}
+                          </div>
+                        );
+                      })}
                   </div>
-                </div>
-                <div className="mt-1 flex items-baseline gap-1.5">
-                  <span className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
-                    {kpis?.activeTrucksCount || 0}
-                  </span>
-                  <span className="text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400">
-                    trucks
-                  </span>
-                </div>
-                <div className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">
-                  {(kpis?.inTransitWeightKg || 0).toFixed(2)} kg · {kpis?.inTransitBoxesCount || 0} boxes
-                </div>
-              </div>
-              <div className="mt-3">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-400 dark:border-emerald-800/60 shadow-2xs">
-                  Right now
-                </span>
-              </div>
-            </div>
-
-            {/* 3. Delivered (Linked to Intake Graph Date / Period) */}
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs flex flex-col justify-between transition-colors min-h-[120px]">
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] sm:text-[11px] font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider">
-                    DELIVERED
-                  </span>
-                  <div className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 shrink-0">
-                    <CheckCircle2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                </div>
-                <div className="mt-1 flex items-baseline gap-1.5">
-                  <span className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
-                    {displayDeliveredPieces}
-                  </span>
-                  <span className="text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400">
-                    pcs
-                  </span>
-                </div>
-                <div className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">
-                  {displayDeliveredWeightKg.toFixed(2)} kg · {displayDeliveredLotsCount} lot{displayDeliveredLotsCount === 1 ? '' : 's'}
-                </div>
-              </div>
-              <div className="mt-3">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-950/60 dark:text-blue-400 dark:border-blue-800/60 shadow-2xs">
-                  {deliveredDateBadge}
-                </span>
-              </div>
-            </div>
-
-            {/* 4. Returned (Linked to Intake Graph Date / Period) */}
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs flex flex-col justify-between transition-colors min-h-[120px]">
-              <div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] sm:text-[11px] font-bold text-purple-600 dark:text-purple-400 uppercase tracking-wider">
-                    RETURNED
-                  </span>
-                  <div className="p-1.5 rounded-lg bg-purple-50 dark:bg-purple-950/40 text-purple-600 dark:text-purple-400 shrink-0">
-                    <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                </div>
-                <div className="mt-1 flex items-baseline gap-1.5">
-                  <span className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
-                    {displayReturnedPieces}
-                  </span>
-                  <span className="text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400">
-                    pcs
-                  </span>
-                </div>
-                <div className="text-[11px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">
-                  {displayReturnedWeightKg.toFixed(2)} kg · {displayReturnedCount} return{displayReturnedCount === 1 ? '' : 's'}
-                </div>
-              </div>
-              <div className="mt-3">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-950/60 dark:text-blue-400 dark:border-blue-800/60 shadow-2xs">
-                  {returnedDateBadge}
-                </span>
-              </div>
+                  <ul className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2">
+                    {outcome.map((o) => (
+                      <li key={o.key} className="flex items-center gap-2 min-w-0 text-[13px]">
+                        <span className={`w-2.5 h-2.5 rounded-sm shrink-0 ${o.fill}`} aria-hidden />
+                        <span className="min-w-0 truncate text-slate-600 dark:text-slate-300">{o.label}</span>
+                        <span className="ml-auto shrink-0 font-semibold text-slate-900 dark:text-white tabular-nums">{o.value.toLocaleString('en-US')}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
             </div>
           </div>
 
-          {/* Graph Box with Intake Summary, Date Dropdown, and Weight/Shipment Trends */}
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-4 shadow-xs space-y-3">
-            {/* Graph Box Header: Dynamic Intake Title, Stats Pills, Date Dropdown */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <div className="p-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0">
-                    <PackagePlus className="w-4 h-4" />
+          {/* Trend */}
+          <div className="border-t border-slate-200 dark:border-slate-800 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{chartTitle}</h3>
+              {period !== 'today' && (
+                <div className="flex items-center gap-2">
+                  <div role="radiogroup" aria-label={strings.ui.measure} className="flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                    {(
+                      [
+                        ['kg', D.metricKg],
+                        ['parcels', D.metricParcels],
+                        ['pcs', D.metricPcs],
+                      ] as [Metric, string][]
+                    ).map(([id, label]) => (
+                      <button key={id} type="button" role="radio" aria-checked={metric === id} onClick={() => setMetric(id)} className={segBtn(metric === id)}>
+                        {label}
+                      </button>
+                    ))}
                   </div>
-                  <h3 className="font-black text-sm sm:text-base text-slate-900 dark:text-white tracking-tight">
-                    {getIntakeCardTitle()}
-                  </h3>
-
-                  {selectedTrendItem && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDate(null)}
-                      className="px-2 py-0.5 rounded-lg bg-blue-100 text-[#1E75BB] dark:bg-blue-950/70 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-bold flex items-center gap-1 hover:bg-blue-200 dark:hover:bg-blue-900 transition-colors cursor-pointer"
-                      title="Click to reset filter to full period"
-                    >
-                      <span>Filtered: {selectedTrendItem.displayDate}</span>
-                      <X className="w-3 h-3" />
-                    </button>
-                  )}
-
-                  {/* Summary Intake Badges */}
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="px-2 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-[#1E75BB] dark:text-blue-300 border border-blue-200/60 dark:border-blue-800 text-[11px] font-black">
-                      {kpis?.intakePieces || 0} pcs
-                    </span>
-                    <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[11px] font-bold">
-                      {(kpis?.intakeWeightKg || 0).toFixed(2)} kg
-                    </span>
-                    <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[11px] font-mono font-semibold">
-                      {kpis?.intakeCount || 0} shipments
-                    </span>
+                  <div role="radiogroup" aria-label={strings.ui.view} className="flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                    {(
+                      [
+                        ['chart', D.chart],
+                        ['table', D.table],
+                      ] as ['chart' | 'table', string][]
+                    ).map(([id, label]) => (
+                      <button key={id} type="button" role="radio" aria-checked={view === id} onClick={() => setView(id)} className={segBtn(view === id)}>
+                        {label}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              </div>
-
-              {/* Date Filter & Metric Toggle Controls */}
-              <div className="flex items-center gap-2 flex-wrap justify-between sm:justify-end">
-                {/* Graph Metric Toggle: Weight vs Shipments vs Pieces */}
-                <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-lg text-[10px] font-bold shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setGraphMetric('weight')}
-                    className={`px-2 py-1 rounded-md transition-all ${
-                      graphMetric === 'weight'
-                        ? 'bg-white dark:bg-slate-900 text-[#1E75BB] dark:text-[#2D8AD1] shadow-2xs font-extrabold'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    Weight (kg)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setGraphMetric('shipments')}
-                    className={`px-2 py-1 rounded-md transition-all ${
-                      graphMetric === 'shipments'
-                        ? 'bg-white dark:bg-slate-900 text-[#1E75BB] dark:text-[#2D8AD1] shadow-2xs font-extrabold'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    Shipments
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setGraphMetric('pieces')}
-                    className={`px-2 py-1 rounded-md transition-all ${
-                      graphMetric === 'pieces'
-                        ? 'bg-white dark:bg-slate-900 text-[#1E75BB] dark:text-[#2D8AD1] shadow-2xs font-extrabold'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    Pieces
-                  </button>
-                </div>
-
-                {/* Period Dropdown inside Graph Box */}
-                <div className="relative inline-flex items-center shrink-0">
-                  <select
-                    value={period}
-                    onChange={(e) => {
-                      setPeriod(e.target.value as any);
-                      setSelectedDate(null);
-                    }}
-                    className="appearance-none pl-3 pr-8 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] focus:ring-1 focus:ring-[#1E75BB] shadow-2xs cursor-pointer min-h-[32px] leading-tight"
-                  >
-                    <option value="today">{strings.admin.kpiPeriodToday}</option>
-                    <option value="week">{strings.admin.kpiPeriodWeek}</option>
-                    <option value="month">{strings.admin.kpiPeriodMonth}</option>
-                    <option value="all">{strings.admin.kpiPeriodAll}</option>
-                    <option value="custom">{strings.admin.kpiPeriodCustom}</option>
-                  </select>
-                  <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                </div>
-              </div>
+              )}
             </div>
-
-            {/* Custom Range compact pickers: "[date] - [date]" if period === 'custom' */}
-            {period === 'custom' && (
-              <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg p-1.5 text-xs justify-end w-fit ml-auto animate-in fade-in">
-                <input
-                  type="date"
-                  value={customFrom}
-                  onChange={(e) => setCustomFrom(e.target.value)}
-                  className="px-2 py-0.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB]"
-                />
-                <span className="text-slate-400 font-bold px-0.5">-</span>
-                <input
-                  type="date"
-                  value={customTo}
-                  onChange={(e) => setCustomTo(e.target.value)}
-                  className="px-2 py-0.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB]"
-                />
-              </div>
+            {period === 'today' ? (
+              <p className="mt-3 text-[13px] text-slate-500 dark:text-slate-400">{D.todayHint}</p>
+            ) : series.buckets.length === 0 ? (
+              <p className="mt-3 text-[13px] text-slate-500 dark:text-slate-400">{D.noIntake}</p>
+            ) : view === 'chart' ? (
+              <BarChart buckets={series.buckets} metric={metric} avg={stats?.avg || 0} busiestKey={stats?.busiest.key} />
+            ) : (
+              <TrendTable buckets={series.buckets} />
             )}
-
-            {/* The Visual Trend Chart with Y-Axis and Selected Date Inspection */}
-            <div className="pt-2 space-y-2">
-              {!kpis?.dailyTrends || kpis.dailyTrends.length === 0 ? (
-                <div className="h-44 flex flex-col items-center justify-center text-slate-400 text-xs font-medium border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
-                  <span>No cargo intake recorded for this period</span>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {/* Selected Date Metric Inspection Card */}
-                  {selectedTrendItem ? (
-                    <div className="flex items-center justify-between text-xs px-2.5 py-1.5 bg-blue-50/80 dark:bg-blue-950/40 rounded-lg border border-blue-200 dark:border-blue-800 flex-wrap gap-2 animate-in fade-in">
-                      <div className="flex items-center gap-2">
-                        <span className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-1.5">
-                          <Calendar className="w-3.5 h-3.5" />
-                          <span>{selectedTrendItem.displayDate} ({selectedTrendItem.date})</span>
-                        </span>
-                        <span className="text-[10px] font-bold text-slate-400">
-                          (Delivered & Returned tags linked)
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                        <span className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1]">
-                          {selectedTrendItem.weightKg.toFixed(2)} kg
-                        </span>
-                        <span>•</span>
-                        <span className="font-bold">
-                          {selectedTrendItem.lotsCount} lots
-                        </span>
-                        <span>•</span>
-                        <span className="font-bold">
-                          {selectedTrendItem.pieces} pcs
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedDate(null)}
-                          className="ml-1 p-0.5 hover:bg-slate-200 dark:hover:bg-slate-700 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
-                          title="Reset filter to period"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ) : activeTrendItem ? (
-                    <div className="flex items-center justify-between text-xs px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800/60 rounded-lg border border-slate-200/80 dark:border-slate-700/80 flex-wrap gap-2 animate-in fade-in">
-                      <span className="font-extrabold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                        <Calendar className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                        <span>Latest intake: {activeTrendItem.displayDate} ({activeTrendItem.date})</span>
-                      </span>
-                      <div className="flex items-center gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                        <span className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1]">
-                          {activeTrendItem.weightKg.toFixed(2)} kg
-                        </span>
-                        <span>•</span>
-                        <span className="font-bold">
-                          {activeTrendItem.lotsCount} lots
-                        </span>
-                        <span>•</span>
-                        <span className="font-bold">
-                          {activeTrendItem.pieces} pcs
-                        </span>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {/* Chart Stage with Y-Axis on Left */}
-                  <div className="flex items-stretch h-48 pt-3 pb-1">
-                    {/* Y-Axis Column */}
-                    <div className="w-12 sm:w-14 shrink-0 flex flex-col justify-between text-[10px] text-slate-400 dark:text-slate-500 font-mono text-right pr-2 select-none h-[calc(100%-24px)]">
-                      <span>{maxVal} {metricUnit}</span>
-                      <span>{midVal}</span>
-                      <span>0</span>
-                    </div>
-
-                    {/* Bars & Grid Lines Container */}
-                    <div className="relative flex-1 h-full overflow-x-auto scrollbar-thin">
-                      {/* Horizontal Grid Guidelines */}
-                      <div className="absolute inset-x-0 top-0 border-t border-dashed border-slate-200 dark:border-slate-800 pointer-events-none" />
-                      <div className="absolute inset-x-0 top-[calc(50%-12px)] border-t border-dashed border-slate-200 dark:border-slate-800 pointer-events-none" />
-                      <div className="absolute inset-x-0 bottom-[24px] border-b border-slate-300 dark:border-slate-700 pointer-events-none" />
-
-                      {/* Bar Columns */}
-                      <div className="h-full flex items-end justify-start gap-2 sm:gap-3 px-1 min-w-fit">
-                        {kpis.dailyTrends.map((d) => {
-                          const val =
-                            graphMetric === 'weight'
-                              ? d.weightKg
-                              : graphMetric === 'shipments'
-                              ? d.lotsCount
-                              : d.pieces;
-                          const heightPct = Math.max(Math.round((val / maxVal) * 100), val > 0 ? 4 : 0);
-                          const isSelected = selectedDate === d.date;
-
-                          return (
-                            <div
-                              key={d.date}
-                              onClick={() => setSelectedDate((prev) => (prev === d.date ? null : d.date))}
-                              className="flex-1 min-w-[46px] max-w-[80px] h-full flex flex-col justify-end items-center group cursor-pointer"
-                              title={`${d.displayDate}: ${d.weightKg.toFixed(2)} kg, ${d.lotsCount} lots, ${d.pieces} pcs (Click to link Delivered & Returned)`}
-                            >
-                              {/* The Bar (Clean, no text on top) */}
-                              <div className="w-full h-[calc(100%-24px)] flex items-end">
-                                <div
-                                  style={{ height: `${heightPct}%` }}
-                                  className={`w-full rounded-t-lg transition-all duration-200 shadow-2xs ${
-                                    graphMetric === 'weight'
-                                      ? 'bg-gradient-to-t from-[#1E75BB] to-[#38A0EE]'
-                                      : graphMetric === 'shipments'
-                                      ? 'bg-gradient-to-t from-[#ED7D24] to-[#FBA861]'
-                                      : 'bg-gradient-to-t from-emerald-600 to-emerald-400'
-                                  } ${
-                                    isSelected
-                                      ? 'ring-2 ring-[#1E75BB] dark:ring-[#2D8AD1] brightness-110 shadow-md'
-                                      : 'group-hover:brightness-105 opacity-85'
-                                  }`}
-                                />
-                              </div>
-
-                              {/* Date Label on X-Axis (Includes year if multi-year) */}
-                              <div className="h-6 flex items-center justify-center">
-                                <span className={`text-[10px] truncate transition-colors ${
-                                  isSelected
-                                    ? 'font-black text-[#1E75BB] dark:text-[#2D8AD1]'
-                                    : 'font-semibold text-slate-500 dark:text-slate-400 group-hover:text-slate-800'
-                                }`}>
-                                  {d.displayDate}
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
           </div>
-
-          {/* 2-Column Responsive Section: Active Couriers & Top Customers */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
-            {/* Left: Active Courier Shipments (Compact Mobile Layout) */}
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-4 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="font-extrabold text-xs sm:text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <Truck className="w-4 h-4 text-[#ED7D24]" />
-                  <span>{strings.admin.activeTrucksTitle}</span>
-                </h3>
-                <button
-                  onClick={() => navigate('/couriers')}
-                  className="text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] hover:underline flex items-center gap-0.5"
-                >
-                  <span>View All</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {!kpis?.activeCouriers || kpis.activeCouriers.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-400">
-                  {strings.admin.noActiveTrucks}
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {kpis.activeCouriers.map((c) => (
-                    <div
-                      key={c.id}
-                      onClick={() => navigate('/couriers')}
-                      className="p-2.5 sm:p-3 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-blue-200 dark:hover:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40 cursor-pointer transition-colors space-y-1.5"
-                    >
-                      {/* Top Row: Truck No & Status Badge */}
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-extrabold text-xs text-slate-900 dark:text-white break-words">
-                              Truck: {c.truck_no}
-                            </span>
-                            <span className="text-[10px] font-mono font-bold text-slate-500 bg-white dark:bg-slate-900 px-1.5 py-0.2 rounded border border-slate-200 dark:border-slate-700 shrink-0">
-                              {c.courier_code}
-                            </span>
-                          </div>
-                        </div>
-
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase shrink-0 ${
-                            c.status === 'in_ygn'
-                              ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                              : c.status === 'in_transit'
-                              ? 'bg-blue-100 text-[#1E75BB] dark:bg-blue-950/60 dark:text-blue-300'
-                              : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                          }`}
-                        >
-                          {c.status === 'in_ygn'
-                            ? 'In YGN'
-                            : c.status === 'in_transit'
-                            ? 'In Transit'
-                            : 'Loading'}
-                        </span>
-                      </div>
-
-                      {/* Bottom Row: Cargo Summary Pills */}
-                      <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-medium pt-1 border-t border-slate-200/50 dark:border-slate-700/50">
-                        <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                          <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            {c.boxes.length} boxes
-                          </span>
-                          <span>•</span>
-                          <span>{c.total_pieces_count} pcs</span>
-                          <span>•</span>
-                          <span className="font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
-                            {(c.total_weight_kg || 0).toFixed(2)} kg
-                          </span>
-                        </div>
-                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0 ml-1" />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Right: Top 5 Customers with Weight / Shipments Filter */}
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-4 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5">
-                  <h3 className="font-extrabold text-xs sm:text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
-                    <Users className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                    <span>{strings.admin.topCustomersTitle}</span>
-                  </h3>
-                </div>
-
-                {/* Filter Segment: By Weight vs By Shipments */}
-                <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-lg text-[10px] font-bold">
-                  <button
-                    type="button"
-                    onClick={() => setCustomerSort('weight')}
-                    className={`px-2 py-0.8 rounded-md transition-all ${
-                      customerSort === 'weight'
-                        ? 'bg-white dark:bg-slate-900 text-[#1E75BB] dark:text-[#2D8AD1] shadow-2xs font-extrabold'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                    }`}
-                  >
-                    {strings.admin.filterByWeight}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCustomerSort('shipments')}
-                    className={`px-2 py-0.8 rounded-md transition-all ${
-                      customerSort === 'shipments'
-                        ? 'bg-white dark:bg-slate-900 text-[#1E75BB] dark:text-[#2D8AD1] shadow-2xs font-extrabold'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                    }`}
-                  >
-                    {strings.admin.filterByShipments}
-                  </button>
-                </div>
-              </div>
-
-              {!sortedTopCustomers || sortedTopCustomers.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-400">
-                  {strings.admin.noTopCustomers}
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {sortedTopCustomers.map((cust, idx) => (
-                    <div
-                      key={cust.id}
-                      onClick={() => navigate('/customers')}
-                      className="p-2 sm:p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-blue-200 dark:hover:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40 flex items-center justify-between cursor-pointer transition-colors"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-5 h-5 rounded-full bg-slate-200 dark:bg-slate-800 font-black text-[10px] text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0">
-                          #{idx + 1}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-bold text-xs text-slate-900 dark:text-white truncate">
-                            {cust.name}
-                          </div>
-                          <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                            {cust.code} • {cust.parcelsCount} shipments ({cust.piecesCount} pcs)
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="text-right shrink-0">
-                        {customerSort === 'weight' ? (
-                          <div className="font-extrabold text-xs text-[#1E75BB] dark:text-[#2D8AD1]">
-                            {cust.totalWeightKg.toFixed(2)} kg
-                          </div>
-                        ) : (
-                          <div className="font-extrabold text-xs text-[#1E75BB] dark:text-[#2D8AD1]">
-                            {cust.parcelsCount} <span className="text-[10px] text-slate-500">lots</span>
-                          </div>
-                        )}
-                        <div className="text-[10px] text-slate-400 font-medium">
-                          {customerSort === 'weight' ? `${cust.parcelsCount} lots` : `${cust.totalWeightKg.toFixed(2)} kg`}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </>
+        </section>
       )}
+
+      {/* Trucks + customers */}
+      <div className={`mt-3 grid grid-cols-1 lg:grid-cols-2 gap-3 transition-opacity ${isSyncing ? 'opacity-60' : ''}`}>
+        <section aria-labelledby="dash-trucks" className={card}>
+          <div className="flex items-center justify-between gap-2 px-4 h-12 border-b border-slate-200 dark:border-slate-800">
+            <h3 id="dash-trucks" className="text-sm font-semibold text-slate-900 dark:text-white">
+              {D.trucksTitle}
+              {trucks.length > 0 && <span className="ml-1.5 font-normal text-slate-400 tabular-nums">{trucks.length}</span>}
+            </h3>
+            <button type="button" onClick={() => navigate('/couriers')} className="h-8 px-2 -mr-2 rounded-md text-[13px] font-semibold text-[#1E75BB] dark:text-[#5AA7E6] hover:bg-[#E8F1FA] dark:hover:bg-[#1E75BB]/10 flex items-center gap-0.5">
+              {D.viewAll}
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+          {loading && !kpis ? (
+            <div className="h-40 animate-pulse" />
+          ) : trucks.length === 0 ? (
+            <p className="px-4 py-8 text-center text-[13px] text-slate-500 dark:text-slate-400">{D.noTrucks}</p>
+          ) : (
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+              {trucks.slice(0, 6).map((c) => {
+                const st = getCourierStatus(c.status, c.checkpoint);
+                return (
+                  <li key={c.id}>
+                    <button type="button" onClick={() => navigate('/couriers')} className="w-full flex items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                      <span className={`w-[3px] self-stretch rounded-full ${STATUS_STYLE[st.tone].stripe}`} aria-hidden />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">{c.truck_no}</span>
+                          <StatusTag tone={st.tone} label={st.label} className="shrink-0" />
+                        </span>
+                        <span className="block truncate text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {c.courier_code} · {D.boxesN(c.total_boxes_count ?? c.boxes?.length ?? 0)} · {formatPkgs(c.total_pieces_count)}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[13px] font-semibold text-slate-900 dark:text-white tabular-nums">{formatKg(c.total_weight_kg)}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        <section aria-labelledby="dash-customers" className={card}>
+          <div className="flex items-center justify-between gap-2 px-4 h-12 border-b border-slate-200 dark:border-slate-800">
+            <h3 id="dash-customers" className="text-sm font-semibold text-slate-900 dark:text-white">{D.topCustomers}</h3>
+            <span className="text-xs text-slate-500 dark:text-slate-400">{rangeLabel}</span>
+          </div>
+          {loading && !kpis ? (
+            <div className="h-40 animate-pulse" />
+          ) : customers.length === 0 ? (
+            <p className="px-4 py-8 text-center text-[13px] text-slate-500 dark:text-slate-400">{D.noCustomers}</p>
+          ) : (
+            <ol className="px-4 py-2">
+              {customers.map((cu, i) => (
+                <li key={cu.id}>
+                  <button type="button" onClick={() => navigate('/customers')} className="w-full py-2 text-left group">
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className="w-4 shrink-0 text-xs text-slate-400 tabular-nums">{i + 1}</span>
+                      <span className="min-w-0 truncate text-sm font-medium text-slate-900 dark:text-white group-hover:underline" title={cu.name}>
+                        {cu.name}
+                      </span>
+                      {cu.code && (
+                        <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-[#1E75BB] dark:text-[#8CC4F0] text-[11px] font-semibold tabular-nums">
+                          {cu.code}
+                        </span>
+                      )}
+                      <span className="ml-auto shrink-0 text-[13px] font-semibold text-slate-900 dark:text-white tabular-nums">{formatKg(cu.totalWeightKg)}</span>
+                    </span>
+                    <span className="mt-1.5 ml-6 flex items-center gap-2">
+                      <span className="flex-1 h-1.5 rounded-full bg-[#E8F1FA] dark:bg-slate-800 overflow-hidden">
+                        <span
+                          className="block h-full rounded-full bg-[#1E75BB] dark:bg-[#3B8FD6]"
+                          style={{ width: `${maxCustomerKg > 0 ? Math.max(2, (cu.totalWeightKg / maxCustomerKg) * 100) : 0}%` }}
+                        />
+                      </span>
+                      <span className="shrink-0 w-20 text-right text-xs text-slate-500 dark:text-slate-400 tabular-nums">{D.parcelsN(cu.parcelsCount)}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      </div>
     </div>
   );
 };
+
+// ---------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------
+
+const LiveTile: React.FC<{
+  tone: keyof typeof STATUS_STYLE;
+  icon: React.ElementType;
+  label: string;
+  value: string;
+  unit: string;
+  sub: string;
+  onClick: () => void;
+}> = ({ tone, icon: Icon, label, value, unit, sub, onClick }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="relative text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pl-3.5 pr-3 py-3 overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-[0_2px_6px_rgba(16,24,40,0.06)] transition-[box-shadow,border-color] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E75BB]"
+  >
+    <span aria-hidden className={`absolute inset-y-0 left-0 w-[3px] ${STATUS_STYLE[tone].stripe}`} />
+    <span className="flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+      <Icon className="w-3.5 h-3.5" aria-hidden />
+      {label}
+    </span>
+    <span className="mt-1 flex items-baseline gap-1">
+      <span className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">{value}</span>
+      <span className="text-[13px] text-slate-500 dark:text-slate-400">{unit}</span>
+    </span>
+    <span className="mt-0.5 block truncate text-xs text-slate-500 dark:text-slate-400">{sub}</span>
+  </button>
+);
+
+const PLOT_H = 192; // px
+
+const BarChart: React.FC<{ buckets: Bucket[]; metric: Metric; avg: number; busiestKey?: string }> = ({ buckets, metric, avg, busiestKey }) => {
+  const [hover, setHover] = useState<number | null>(null);
+  const plotRef = useRef<HTMLDivElement>(null);
+  const values = buckets.map((b) => valueOf(b, metric));
+  const { top, ticks, cut } = chartScale(values, avg);
+  // When bars are cut, the scale uses the lower 84% of the plot; cut bars rise to 90% with their value above.
+  const scaleH = cut ? 84 : 100;
+  const at = (v: number) => (top > 0 ? Math.min(v / top, 1) * scaleH : 0);
+  const n = buckets.length;
+  const maxLabels = typeof window !== 'undefined' && window.innerWidth < 640 ? 5 : 10;
+  const every = Math.max(1, Math.ceil(n / maxLabels));
+  const avgPct = at(avg);
+  const showAvg = avg > 0;
+  const h = hover !== null ? buckets[hover] : null;
+
+  return (
+    <div className="mt-4">
+      <div className="flex">
+        {/* Y axis */}
+        <div className="relative w-10 shrink-0 mr-2" style={{ height: PLOT_H }} aria-hidden>
+          {ticks.map((t) => (
+            <span key={t} className="absolute right-0 translate-y-1/2 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums" style={{ bottom: `${at(t)}%` }}>
+              {compact(t)}
+            </span>
+          ))}
+        </div>
+
+        {/* Plot */}
+        <div className="relative flex-1 min-w-0" style={{ height: PLOT_H }} ref={plotRef} onMouseLeave={() => setHover(null)}>
+          {ticks.map((t) => (
+            <span key={t} aria-hidden className={`absolute inset-x-0 h-px ${t === 0 ? 'bg-slate-300 dark:bg-slate-700' : 'bg-slate-100 dark:bg-slate-800'}`} style={{ bottom: `${at(t)}%` }} />
+          ))}
+
+          <div className="absolute inset-0 flex items-end">
+            {buckets.map((b, i) => {
+              const v = values[i];
+              const isCut = cut && v > top;
+              const pct = isCut ? 90 : at(v);
+              const isHover = hover === i;
+              return (
+                <button
+                  key={b.key}
+                  type="button"
+                  onMouseEnter={() => setHover(i)}
+                  onFocus={() => setHover(i)}
+                  onBlur={() => setHover(null)}
+                  onClick={() => setHover((x) => (x === i ? null : i))}
+                  aria-label={`${b.longLabel}: ${metricText(Math.round(v * 100) / 100, metric)}`}
+                  className="relative flex-1 h-full flex items-end justify-center px-px focus:outline-none group"
+                >
+                  {isHover && <span aria-hidden className="absolute inset-y-0 inset-x-px bg-slate-500/[0.06] dark:bg-white/[0.04] rounded-sm" />}
+                  {v > 0 && (
+                    <span
+                      className={`relative w-full max-w-[24px] rounded-t-[4px] transition-colors ${
+                        isHover ? 'bg-[#165B94] dark:bg-[#5AA7E6]' : 'bg-[#1E75BB] dark:bg-[#3B8FD6]'
+                      } group-focus-visible:ring-2 group-focus-visible:ring-offset-1 group-focus-visible:ring-[#1E75BB]`}
+                      style={{ height: `${Math.max(pct, 0.8)}%` }}
+                    >
+                      {isCut && (
+                        <span aria-hidden className="absolute -inset-x-1 h-[3px] bg-white dark:bg-slate-900 -skew-y-[20deg]" style={{ bottom: `${(80 / 90) * 100}%` }} />
+                      )}
+                    </span>
+                  )}
+                  {(isCut || (b.key === busiestKey && !cut && n <= 31)) && v > 0 && hover === null && (
+                    <span className="absolute left-1/2 -translate-x-1/2 text-[11px] font-semibold text-slate-700 dark:text-slate-200 tabular-nums whitespace-nowrap" style={{ bottom: `calc(${pct}% + 4px)` }}>
+                      {compact(v)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Average reference line */}
+          {showAvg && (
+            <div aria-hidden className="absolute inset-x-0 pointer-events-none" style={{ bottom: `${avgPct}%` }}>
+              <div className="border-t-[1.5px] border-dashed border-slate-500 dark:border-slate-400" />
+              <span className="absolute left-0 -top-[18px] px-1 rounded bg-white/90 dark:bg-slate-900/90 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                {D.avg} {compact(Math.round(avg * 10) / 10)}
+              </span>
+            </div>
+          )}
+
+          {/* Tooltip */}
+          {h && (
+            <div
+              role="status"
+              className="absolute z-10 -translate-x-1/2 pointer-events-none min-w-[140px] px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-lg text-xs"
+              style={{
+                left: `clamp(72px, ${((hover! + 0.5) / n) * 100}%, calc(100% - 72px))`,
+                bottom: `calc(${Math.min(at(values[hover!]), 70)}% + 12px)`,
+              }}
+            >
+              <div className="text-slate-500 dark:text-slate-400">{h.longLabel}</div>
+              <div className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-white tabular-nums">{metricText(Math.round(valueOf(h, metric) * 100) / 100, metric)}</div>
+              <div className="mt-1 space-y-0.5 text-slate-600 dark:text-slate-300 tabular-nums">
+                {metric !== 'kg' && <div>{formatKg(h.kg)}</div>}
+                {metric !== 'parcels' && <div>{D.parcelsN(h.parcels)}</div>}
+                {metric !== 'pcs' && <div>{formatPkgs(h.pcs)}</div>}
+                <div className="text-slate-500 dark:text-slate-400">
+                  {D.delivered}: {h.deliveredParcels.toLocaleString('en-US')}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* X axis */}
+      <div className="flex ml-12 h-5 mt-1" aria-hidden>
+        {buckets.map((b, i) => (
+          <span key={b.key} className="relative flex-1">
+            {(i % every === 0 || i === n - 1) && (i === n - 1 || n - 1 - i >= every) && (
+              <span className={`absolute top-0 whitespace-nowrap ${n > 8 && i === n - 1 ? 'right-0' : 'left-1/2 -translate-x-1/2'} text-[11px] tabular-nums ${hover === i ? 'text-slate-900 dark:text-white font-semibold' : 'text-slate-500 dark:text-slate-400'}`}>
+                {b.label}
+              </span>
+            )}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const TrendTable: React.FC<{ buckets: Bucket[] }> = ({ buckets }) => (
+  <div className="mt-3 max-h-80 overflow-auto rounded-md border border-slate-200 dark:border-slate-800">
+    <table className="w-full text-[13px] tabular-nums">
+      <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 text-xs text-slate-500 dark:text-slate-400">
+        <tr>
+          <th className="text-left font-medium px-3 max-sm:px-2 h-8">{D.colDate}</th>
+          <th className="text-right font-medium px-3 max-sm:px-2">{D.colReceived}</th>
+          <th className="text-right font-medium px-3 max-sm:px-2">{D.colParcels}</th>
+          <th className="text-right font-medium px-3 max-sm:px-2 hidden sm:table-cell">{D.colPcs}</th>
+          <th className="text-right font-medium px-3 max-sm:px-2">{D.colDelivered}</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+        {[...buckets].reverse().map((b) => (
+          <tr key={b.key} className={b.parcels === 0 ? 'text-slate-400 dark:text-slate-500' : 'text-slate-700 dark:text-slate-300'}>
+            <td className="px-3 max-sm:px-2 h-8 whitespace-nowrap">{b.longLabel}</td>
+            <td className="px-3 max-sm:px-2 text-right font-semibold whitespace-nowrap text-slate-900 dark:text-white">{formatKg(b.kg)}</td>
+            <td className="px-3 max-sm:px-2 text-right">{b.parcels.toLocaleString('en-US')}</td>
+            <td className="px-3 max-sm:px-2 text-right hidden sm:table-cell">{b.pcs.toLocaleString('en-US')}</td>
+            <td className="px-3 max-sm:px-2 text-right">{b.deliveredParcels.toLocaleString('en-US')}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+);

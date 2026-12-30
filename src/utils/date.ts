@@ -1,3 +1,6 @@
+import { getLang } from '../i18n';
+import { monthName, withWeekday } from './format';
+
 export function getTodayIsoDate(): string {
   const now = new Date();
   const year = now.getFullYear();
@@ -41,12 +44,8 @@ export function formatDisplayDate(isoDate: string): string {
   if (!isoDate || isoDate === 'all') return '';
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(y, m - 1, d);
-  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const weekday = days[dt.getDay()];
-  const dd = String(d).padStart(2, '0');
-  const mmm = months[m - 1];
-  return `${weekday}, ${dd} ${mmm} ${y}`;
+  const dd = getLang() === 'my' ? String(d) : String(d).padStart(2, '0');
+  return withWeekday(dt, `${dd} ${monthName(m - 1)} ${y}`);
 }
 
 export function formatDateDisplay(isoDateOrString: string): string {

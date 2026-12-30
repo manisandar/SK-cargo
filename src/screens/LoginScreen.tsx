@@ -2,7 +2,23 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { strings } from '../strings';
-import { Mail, KeyRound, ArrowRight, Eye, EyeOff, Loader2 } from 'lucide-react';
+import { Eye, EyeOff, Loader2, AlertCircle } from 'lucide-react';
+
+const A = strings.auth;
+
+// Phone inputs stay at 16px so iOS does not zoom in.
+const input =
+  'w-full h-11 px-3.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 shadow-[0_1px_2px_rgba(15,23,42,0.04)] focus:outline-none focus:border-[#1E75BB] focus:ring-[3px] focus:ring-[#1E75BB]/15 aria-[invalid=true]:border-red-400 dark:aria-[invalid=true]:border-red-500/70 transition-[border-color,box-shadow]';
+const label = 'block text-[13px] font-medium text-slate-700 dark:text-slate-300 mb-1.5';
+
+/** Faint grid behind the card, fading out towards the edges. */
+const gridBg: React.CSSProperties = {
+  backgroundImage:
+    'linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px)',
+  backgroundSize: '40px 40px',
+  maskImage: 'radial-gradient(ellipse 60% 55% at 50% 45%, #000 30%, transparent 100%)',
+  WebkitMaskImage: 'radial-gradient(ellipse 60% 55% at 50% 45%, #000 30%, transparent 100%)',
+};
 
 export const LoginScreen: React.FC = () => {
   const { login, user } = useAuth();
@@ -14,6 +30,7 @@ export const LoginScreen: React.FC = () => {
   const [stayLoggedIn, setStayLoggedIn] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [capsOn, setCapsOn] = useState(false);
 
   useEffect(() => {
     if (user) {
@@ -39,120 +56,124 @@ export const LoginScreen: React.FC = () => {
         navigate('/parcels');
       }
     } catch {
-      setError(strings.auth.invalidCredentials);
+      setError(A.wrong);
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  return (
-    <div className="min-h-screen bg-[#FAF9F6] dark:bg-slate-950 flex flex-col items-center justify-center p-4 safe-top safe-bottom transition-colors">
-      {/* Mobile container constraint 390px */}
-      <div className="w-full max-w-[390px] bg-white dark:bg-slate-900 rounded-2xl shadow-xl overflow-hidden border border-slate-200 dark:border-slate-800">
-        {/* Navy Header with Official Logo */}
-        <div className="bg-[#1E75BB] px-6 py-6 text-white text-center">
-          <div className="inline-flex items-center justify-center w-20 h-20 rounded-2xl bg-white p-2 shadow-md mb-2 overflow-hidden">
-            <img src="/sk-logo.jpg" alt="SK Cargo" className="w-full h-full object-contain" />
-          </div>
-          <h1 className="text-2xl font-black tracking-wide text-white">
-            {strings.app.title}
-          </h1>
-          <p className="text-xs text-amber-200 font-bold uppercase tracking-widest mt-1">
-            Thai ⇄ Myanmar Cargo
-          </p>
-          <p className="text-[11px] text-blue-100 mt-0.5 font-medium">
-            {strings.app.tagline}
-          </p>
-        </div>
+  const onPwKey = (e: React.KeyboardEvent<HTMLInputElement>) => setCapsOn(e.getModifierState?.('CapsLock') ?? false);
 
-        {/* Form Body */}
-        <div className="p-6">
-          <form onSubmit={handleSubmit} className="space-y-4">
+  return (
+    <div className="relative min-h-screen min-h-[100dvh] flex items-center justify-center px-4 py-10 safe-top safe-bottom font-ui bg-[#F5F6F8] dark:bg-slate-950 text-slate-800 dark:text-slate-100 overflow-hidden [--grid:rgba(15,23,42,0.05)] dark:[--grid:rgba(255,255,255,0.04)]">
+      <div aria-hidden className="absolute inset-0 pointer-events-none" style={gridBg} />
+
+      <div className="relative w-full max-w-[400px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04),0_12px_32px_-12px_rgba(15,23,42,0.18)] dark:shadow-[0_12px_32px_-12px_rgba(0,0,0,0.6)] overflow-hidden">
+        {/* SK blue top edge, same accent as the app's cards */}
+        <div aria-hidden className="h-[3px] bg-[#1E75BB]" />
+
+        <div className="px-6 pt-8 pb-7 sm:px-8 sm:pt-9 sm:pb-8">
+          <div className="flex flex-col items-center text-center">
+            <span className="h-14 w-14 rounded-xl bg-white ring-1 ring-slate-200 dark:ring-slate-700 shadow-sm flex items-center justify-center overflow-hidden">
+              <img src="/sk-logo.jpg" alt={strings.app.title} className="w-full h-full object-contain" />
+            </span>
+            <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-slate-900 dark:text-white">{A.signInTitle}</h1>
+          </div>
+
+          <form onSubmit={handleSubmit} className="mt-7 space-y-5" noValidate>
             {error && (
-              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-400 text-xs rounded-xl font-medium">
-                {error}
+              <div role="alert" className="flex items-start gap-2 px-3 py-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-100 dark:border-red-900/40 text-[13px] text-red-700 dark:text-red-300">
+                <AlertCircle className="w-4 h-4 mt-px shrink-0" aria-hidden />
+                <span>{error}</span>
               </div>
             )}
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                {strings.auth.emailLabel}
+              <label htmlFor="login-email" className={label}>
+                {A.email}
               </label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                  <Mail className="w-4 h-4" />
-                </div>
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder={strings.auth.emailPlaceholder}
-                  autoComplete="email"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  className="w-full pl-10 pr-4 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#1E75BB] focus:bg-white dark:focus:bg-slate-800 min-h-[44px]"
-                  required
-                />
-              </div>
+              <input
+                id="login-email"
+                type="email"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (error) setError(null);
+                }}
+                placeholder={A.emailPh}
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                inputMode="email"
+                className={input}
+                aria-invalid={!!error}
+                required
+              />
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">
-                {strings.auth.passwordLabel}
+              <label htmlFor="login-password" className={label}>
+                {A.password}
               </label>
               <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                  <KeyRound className="w-4 h-4" />
-                </div>
                 <input
+                  id="login-password"
                   type={showPassword ? 'text' : 'password'}
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={strings.auth.passwordPlaceholder}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  onKeyDown={onPwKey}
+                  onKeyUp={onPwKey}
+                  onBlur={() => setCapsOn(false)}
+                  placeholder={A.passwordPh}
                   autoComplete="current-password"
-                  className="w-full pl-10 pr-11 py-3 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#1E75BB] focus:bg-white dark:focus:bg-slate-800 min-h-[44px]"
+                  className={`${input} pr-11`}
+                  aria-invalid={!!error}
+                  aria-describedby={capsOn ? 'login-caps' : undefined}
                   required
                 />
                 <button
                   type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute inset-y-0 right-0 w-11 flex items-center justify-center rounded-r-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E75BB]/40"
+                  aria-label={showPassword ? A.hidePw : A.showPw}
+                  aria-pressed={showPassword}
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+              {capsOn && (
+                <p id="login-caps" className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">
+                  {A.capsLock}
+                </p>
+              )}
             </div>
 
-            {/* Stay logged in option */}
-            <div className="flex items-center justify-between pt-0.5">
-              <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-slate-700 dark:text-slate-300 font-medium">
-                <input
-                  type="checkbox"
-                  checked={stayLoggedIn}
-                  onChange={(e) => setStayLoggedIn(e.target.checked)}
-                  className="w-4 h-4 rounded text-[#1E75BB] focus:ring-[#1E75BB] border-slate-300 dark:border-slate-700 dark:bg-slate-800 cursor-pointer"
-                />
-                <span>{strings.auth.rememberMeLabel}</span>
-              </label>
-            </div>
+            <label className="flex items-center gap-2.5 cursor-pointer select-none text-[13px] text-slate-700 dark:text-slate-300 w-fit">
+              <input
+                type="checkbox"
+                checked={stayLoggedIn}
+                onChange={(e) => setStayLoggedIn(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 dark:bg-slate-800 text-[#1E75BB] focus:ring-[#1E75BB] cursor-pointer"
+              />
+              <span>{A.stay}</span>
+            </label>
 
             <button
               type="submit"
               disabled={isSubmitting || !email.trim() || !password}
-              className="w-full mt-2 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-xl shadow-md flex items-center justify-center gap-2 text-sm min-h-[44px] transition-colors"
+              className="w-full h-11 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:bg-[#1E75BB]/45 dark:disabled:bg-[#1E75BB]/30 dark:disabled:text-white/60 disabled:cursor-not-allowed text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-[0_1px_2px_rgba(15,23,42,0.12)] transition-colors"
             >
               {isSubmitting ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Signing In...</span>
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden />
+                  <span>{A.submitting}</span>
                 </>
               ) : (
-                <>
-                  <span>{strings.auth.loginButton}</span>
-                  <ArrowRight className="w-4 h-4" />
-                </>
+                <span>{A.submit}</span>
               )}
             </button>
           </form>

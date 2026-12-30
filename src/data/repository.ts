@@ -10,6 +10,7 @@ import {
   StatusHistory,
   ParcelStatus,
   CourierStatus,
+  CourierCheckpoint,
   StaffUser,
   CreateStaffUserInput,
   UpdateStaffUserInput,
@@ -17,6 +18,14 @@ import {
   AdminKPIData,
   CustomerMergeResult,
 } from '../types';
+
+/** One item line typed into a package (Receive form / parcel pop-up). */
+export interface CreatePackageContentInput {
+  id?: string; // keep when editing an existing line
+  name: string;
+  qty: number;
+  weight_per_piece_kg: number | null;
+}
 
 export interface CreatePackageItemInput {
   item_name?: string;
@@ -28,7 +37,11 @@ export interface CreatePackageItemInput {
   length_cm: number;
   width_cm: number;
   height_cm: number;
+  size_note?: string | null;
   photos?: Blob[];
+  /** Per photo: id of the item line it shows (a line id from `contents`), or null for the whole package. */
+  photo_content_ids?: (string | null)[];
+  contents?: CreatePackageContentInput[];
 }
 
 export interface CreateParcelInput {
@@ -126,7 +139,7 @@ export interface IRepository {
   findSimilarCustomers(query: string): Promise<Customer[]>;
   createCustomer(data: CreateCustomerInput): Promise<Customer>;
   updateCustomer(id: string, data: UpdateCustomerInput): Promise<Customer>;
-  deleteCustomer(id: string): Promise<void>;
+  deleteCustomer(id: string, userId?: string): Promise<void>;
   getNextCustomerCode(): Promise<string>;
   mergeCustomers(sourceCustomerId: string, targetCustomerId: string, userId: string): Promise<CustomerMergeResult>;
 
@@ -142,9 +155,11 @@ export interface IRepository {
   createParcel(input: CreateParcelInput, userId: string): Promise<ParcelWithDetails>;
   createParcelBatch(inputs: CreateParcelInput[], userId: string): Promise<ParcelWithDetails[]>;
   addPackageItemToParcel(parcelId: string, item: CreatePackageItemInput, userId: string): Promise<ParcelWithDetails>;
+  /** Remove one package nothing was moved from (the parcel keeps at least one). Logged in the audit log. */
+  removePackage(itemId: string, userId: string): Promise<ParcelWithDetails>;
   updateParcelStatus(parcelId: string, toStatus: ParcelStatus, userId: string, note?: string): Promise<ParcelWithDetails>;
   markParcelAsReturned(parcelId: string, userId: string, note?: string): Promise<ParcelWithDetails>;
-  deleteParcel(parcelId: string, deleteCustomerIfUnused?: boolean): Promise<{ parcelDeleted: boolean; customerDeleted: boolean }>;
+  deleteParcel(parcelId: string, deleteCustomerIfUnused?: boolean, userId?: string): Promise<{ parcelDeleted: boolean; customerDeleted: boolean }>;
   updateParcelDetails(
     parcelId: string,
     data: {
@@ -166,7 +181,10 @@ export interface IRepository {
       length_cm?: number;
       width_cm?: number;
       height_cm?: number;
+      size_note?: string | null;
       new_photos?: Blob[];
+      contents?: CreatePackageContentInput[];
+      reweigh_kg?: number | null;
     },
     userId: string
   ): Promise<ParcelWithDetails>;
@@ -176,6 +194,8 @@ export interface IRepository {
   getPhotosByParcelId(parcelId: string): Promise<ParcelPhoto[]>;
   addParcelPhoto(parcelId: string, parcelItemId: string | null, blob: Blob): Promise<ParcelPhoto>;
   deleteParcelPhoto(photoId: string): Promise<void>;
+  /** Say which item line of the package a photo shows (null = the whole package). */
+  setParcelPhotoContent(photoId: string, contentId: string | null): Promise<void>;
 
   // Boxes (Repacking)
   getBoxes(): Promise<BoxWithDetails[]>;
@@ -183,7 +203,10 @@ export interface IRepository {
   getBoxById(id: string): Promise<BoxWithDetails | null>;
   getBoxByCode(code: string): Promise<BoxWithDetails | null>;
   createBox(userId: string): Promise<BoxWithDetails>;
-  addParcelItemPiecesToBox(boxId: string, parcelId: string, parcelItemId: string, qty: number, userId: string): Promise<void>;
+  /** contentId null/omitted = the whole package (qty 1); else `qty` pieces of that item line. */
+  addParcelItemPiecesToBox(boxId: string, parcelId: string, parcelItemId: string, qty: number, userId: string, contentId?: string | null): Promise<void>;
+  /** Box weight and size are optional; null clears them. */
+  updateBoxDetails(boxId: string, data: { weight_kg?: number | null; length_cm?: number | null; width_cm?: number | null; height_cm?: number | null; size_note?: string | null }, userId: string): Promise<BoxWithDetails>;
   removeParcelItemPiecesFromBox(boxId: string, boxItemId: string, userId: string): Promise<void>;
   deleteBox(boxId: string, userId: string): Promise<void>;
   getNextBoxCode(): Promise<string>;
@@ -199,7 +222,7 @@ export interface IRepository {
   deleteCourier(courierId: string, userId: string): Promise<void>;
   addBoxToCourier(courierId: string, boxId: string, userId: string): Promise<void>;
   removeBoxFromCourier(courierId: string, boxId: string, userId: string): Promise<void>;
-  addLooseParcelItemPiecesToCourier(courierId: string, parcelId: string, parcelItemId: string, qty: number, userId: string): Promise<void>;
+  addLooseParcelItemPiecesToCourier(courierId: string, parcelId: string, parcelItemId: string, qty: number, userId: string, contentId?: string | null): Promise<void>;
   removeLooseParcelItemPiecesFromCourier(courierId: string, itemId: string, userId: string): Promise<void>;
   updateCourierStatus(
     courierId: string,
@@ -208,6 +231,8 @@ export interface IRepository {
     note?: string,
     dispatchDate?: string
   ): Promise<CourierWithDetails>;
+  /** In-transit truck reached a border town (null = not yet). Staff and admin. */
+  setCourierCheckpoint(courierId: string, checkpoint: CourierCheckpoint | null, userId: string): Promise<CourierWithDetails>;
   getNextCourierCode(): Promise<string>;
   addCourierPhotos(courierId: string, photos: Blob[], userId?: string): Promise<CourierWithDetails>;
   deleteCourierPhoto(photoId: string): Promise<void>;

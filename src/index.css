@@ -55,6 +55,11 @@ dialog::backdrop {
   backdrop-filter: blur(3px);
 }
 
+/* Dark mode: the page behind is already dark, so dim it much more or the pop-up blends in */
+.dark dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.8);
+}
+
 /* iOS Add-to-Home-Screen (Standalone PWA) Safe Area Support */
 .safe-top {
   padding-top: env(safe-area-inset-top, 0px);
@@ -101,3 +106,17 @@ dialog::backdrop {
   }
 }
 
+
+/* Number inputs without browser spin arrows (Receive form uses its own +/- buttons) */
+.no-spin::-webkit-outer-spin-button,
+.no-spin::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.no-spin { -moz-appearance: textfield; appearance: textfield; }
+
+/* Burmese marks sit above/below the line (့ ု ္ stacked letters). Text cut with "…" hides
+   anything outside its box, so give it room above and below without moving the layout.
+   Only plain text elements: buttons and table cells have their own padding, so they keep their size. */
+:where(span, p, div, label, a, h1, h2, h3, h4, h5, h6).truncate { padding-block: 0.28em; margin-block: -0.28em; }
+
+/* Horizontal strips (photo thumbnails) scroll without a visible bar */
+.scrollbar-none { scrollbar-width: none; }
+.scrollbar-none::-webkit-scrollbar { display: none; }

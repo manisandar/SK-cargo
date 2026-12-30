@@ -3,6 +3,7 @@ import {
   IRepository,
   CreateParcelInput,
   CreatePackageItemInput,
+  CreatePackageContentInput,
   ParcelFilters,
   PaginatedResult,
   PaginatedParcelsResult,
@@ -33,6 +34,8 @@ import {
   CourierLooseItemWithParcel,
   CourierPhotoWithUrl,
   StatusHistory,
+  CourierCheckpoint,
+  COURIER_CHECKPOINTS,
   ParcelStatus,
   CourierStatus,
   StaffUser,
@@ -43,7 +46,11 @@ import {
   CustomerMergeResult,
   ParcelStatusBreakdown,
   ParcelStatusLocation,
+  BoxItem,
+  CourierLooseItem,
+  PackageContentWithDetails,
 } from '../types';
+import { checkPackageEdit, contentWeight, contentsWeight, isLegacyItem, migrateLegacyItem, migrateLegacyLink, normalizeContents, packageState, RETURN_STATES } from './packageModel';
 import {
   SEED_USERS,
   SEED_CUSTOMERS,
@@ -51,6 +58,8 @@ import {
   SEED_BOXES,
   SEED_COURIERS,
   SEED_PARCELS,
+  ITEMS, LINKS, LOOSE, HISTORY,
+  PHOTO_PLAN, BOX_PHOTO_PLAN, COURIER_PHOTO_PLAN, DEMO_SEED_VERSION,
 } from './seedData';
 import { getTodayIsoDate, formatLocalDate } from '../utils/date';
 
@@ -80,6 +89,108 @@ const safeStorage = {
     }
   },
 };
+
+const CHECKPOINT_NAME: Record<CourierCheckpoint, string> = { ranong: 'Ranong', mae_sot: 'Mae Sot', payathonzu: 'Payathonzu' };
+
+/** Audit row for something deleted. Call inside a transaction that includes db.status_history. */
+async function logDeleted(type: StatusHistory['entity_type'], id: string, label: string, note: string, userId?: string) {
+  await db.status_history.add({
+    id: crypto.randomUUID(),
+    entity_type: type,
+    entity_id: id,
+    from_status: null,
+    to_status: 'deleted',
+    note,
+    entity_label: label,
+    changed_by: userId || 'system',
+    changed_at: new Date().toISOString(),
+  });
+}
+
+/** Weight of everything of this parcel that sits at a place with one of these statuses. */
+function locationsWeight(p: ParcelWithDetails, statuses: ParcelStatusLocation['status'][]): number {
+  return p.breakdown.locations.filter((l) => statuses.includes(l.status)).reduce((sum, l) => sum + (l.weight_kg || 0), 0);
+}
+
+/** What a box / truck entry weighs: the rest of the package, or `qty` pieces of one item line. */
+function linkWeight(item: ParcelItemWithDetails, link: { content_id?: string | null; qty: number }) {
+  const content = link.content_id ? (item.contents.find((c) => c.id === link.content_id) ?? null) : null;
+  if (!content) return { content: null, weight_kg: item.remaining_weight_kg, known: true };
+  const kg = contentWeight(content, link.qty);
+  return { content, weight_kg: kg ?? 0, known: kg != null };
+}
+
+/** Throws if the package / item pieces are not in the warehouse. Returns a short note for the log. */
+function checkMovable(item: ParcelItemWithDetails, contentId: string | null, qty: number): string {
+  const pkg = item.item_name?.trim() || `Package ${item.item_index}`;
+  if (!contentId) {
+    if (item.stored_qty < 1) throw new Error(`${pkg} is no longer in the warehouse.`);
+    return `package ${pkg}`;
+  }
+  const line = item.contents.find((c) => c.id === contentId);
+  if (!line) throw new Error('Item not found in this package');
+  if (qty < 1 || qty > line.stored_qty) throw new Error(`Only ${line.stored_qty} pcs of ${line.name || pkg} left in the warehouse.`);
+  return `${qty} × ${line.name || 'items'} from ${pkg}`;
+}
+
+/**
+ * Keep one entry per package where possible, after something of `item` was put in a box / on a truck:
+ * - a whole-package entry already means "everything of the package not elsewhere", so item lines of the
+ *   same package in the same box / truck are folded into it;
+ * - if every item line of the package is now fully in this one box / truck and nothing of the package is
+ *   anywhere else, the lines become one whole-package entry.
+ * Returns true if anything was merged.
+ */
+async function consolidatePackage(
+  kind: 'box' | 'courier',
+  containerId: string,
+  item: Pick<ParcelItem, 'id' | 'contents'>
+): Promise<boolean> {
+  const boxLinks = await db.box_items.where('parcel_item_id').equals(item.id).toArray();
+  const looseLinks = await db.courier_loose_items.where('parcel_item_id').equals(item.id).toArray();
+  const here = kind === 'box' ? boxLinks.filter((l) => l.box_id === containerId) : looseLinks.filter((l) => l.courier_id === containerId);
+  const elsewhere = boxLinks.length + looseLinks.length - here.length;
+  const table = kind === 'box' ? db.box_items : db.courier_loose_items;
+
+  const whole = here.find((l) => !l.content_id);
+  const lines = here.filter((l) => l.content_id);
+  if (whole) {
+    if (lines.length === 0) return false;
+    await table.bulkDelete(lines.map((l) => l.id));
+    return true;
+  }
+
+  const contents = item.contents || [];
+  if (elsewhere > 0 || contents.length === 0 || lines.length === 0) return false;
+  const inHere = new Map<string, number>();
+  for (const l of lines) inHere.set(l.content_id!, (inHere.get(l.content_id!) || 0) + l.qty);
+  if (!contents.every((c) => (inHere.get(c.id) || 0) >= c.qty)) return false;
+
+  const [keep, ...rest] = lines;
+  await table.update(keep.id, { content_id: null, qty: 1 });
+  if (rest.length) await table.bulkDelete(rest.map((l) => l.id));
+  return true;
+}
+
+/** A new package record from the Receive / Add package form. */
+function buildPackage(input: CreatePackageItemInput, base: Pick<ParcelItem, 'id' | 'parcel_id' | 'item_index' | 'created_at'>): ParcelItem {
+  const weight = Number((Number(input.weight_kg) || 0).toFixed(2));
+  return {
+    ...base,
+    item_name: input.item_name?.trim() || '',
+    sub_name_id: input.sub_name_id,
+    name_on_parcel: input.name_on_parcel.trim(),
+    qty: 1,
+    weight_per_piece_kg: weight,
+    weight_kg: weight,
+    length_cm: Number(input.length_cm) || 0,
+    width_cm: Number(input.width_cm) || 0,
+    height_cm: Number(input.height_cm) || 0,
+    size_note: input.size_note?.trim() || null,
+    contents: normalizeContents(input.contents, undefined, true),
+    reweigh_kg: null,
+  };
+}
 
 export class LocalRepository implements IRepository {
   private currentUserId: string | null = null;
@@ -286,7 +397,11 @@ export class LocalRepository implements IRepository {
       throw new Error('Action blocked: Cannot delete the last remaining active Administrator.');
     }
 
-    await db.staff_users.delete(id);
+    await db.transaction('rw', [db.staff_users, db.status_history], async () => {
+      await db.staff_users.delete(id);
+      const roleName = user.role === 'admin' ? 'admin' : 'staff';
+      await logDeleted('staff', id, user.name, `Deleted ${roleName} account ${user.name}${user.email ? ` (${user.email})` : ''}`, this.currentUserId || undefined);
+    });
   }
 
   // ----------------------------------------------------
@@ -409,14 +524,16 @@ export class LocalRepository implements IRepository {
     return updated;
   }
 
-  async deleteCustomer(id: string): Promise<void> {
+  async deleteCustomer(id: string, userId?: string): Promise<void> {
     const parcels = await db.parcels.where('customer_id').equals(id).toArray();
     if (parcels.length > 0) {
       throw new Error('Cannot delete customer with active parcel shipments');
     }
-    await db.transaction('rw', [db.customers, db.customer_sub_names], async () => {
+    const customer = await db.customers.get(id);
+    await db.transaction('rw', [db.customers, db.customer_sub_names, db.status_history], async () => {
       await db.customer_sub_names.where('customer_id').equals(id).delete();
       await db.customers.delete(id);
+      if (customer) await logDeleted('customer', id, `${customer.name} (${customer.code})`, `Deleted customer ${customer.name} (${customer.code})`, userId);
     });
   }
 
@@ -534,6 +651,27 @@ export class LocalRepository implements IRepository {
   // ----------------------------------------------------
   // Parcels Enrichment Helper
   // ----------------------------------------------------
+  /** Convert packages saved the old way (and their box / truck links) to the new shape, once. */
+  private async ensureItemsMigrated(items: ParcelItem[]): Promise<ParcelItem[]> {
+    if (!items.some(isLegacyItem)) return items;
+    const out: ParcelItem[] = [];
+    for (const it of items) {
+      if (!isLegacyItem(it)) {
+        out.push(it);
+        continue;
+      }
+      const oldQty = Math.max(1, it.qty || 1);
+      const migrated = migrateLegacyItem(it);
+      await db.parcel_items.put(migrated);
+      for (const table of [db.box_items, db.courier_loose_items] as const) {
+        const links = await (table as typeof db.box_items).where('parcel_item_id').equals(it.id).toArray();
+        for (const l of links) await (table as typeof db.box_items).put(migrateLegacyLink(l, oldQty, migrated));
+      }
+      out.push(migrated);
+    }
+    return out;
+  }
+
   private async enrichParcel(
     p: Parcel,
     options: { includePhotos?: boolean } = {}
@@ -594,6 +732,11 @@ export class LocalRepository implements IRepository {
     let totalInTransit = 0;
     let totalDelivered = 0;
 
+    // Older records (qty × kg per piece) are converted the first time they are read.
+    rawItems = await this.ensureItemsMigrated(rawItems);
+
+    const isReturnedState = p.status === 'to_be_returned' || p.status === 'returned';
+
     for (const it of rawItems) {
       let subName: CustomerSubName | null = null;
       if (it.sub_name_id) {
@@ -606,6 +749,7 @@ export class LocalRepository implements IRepository {
             const fullUrl = URL.createObjectURL(ph.blob);
             return {
               id: ph.id,
+              content_id: ph.content_id ?? null,
               url: fullUrl,
               thumbnail_url: ph.thumbnail_blob ? URL.createObjectURL(ph.thumbnail_blob) : fullUrl,
             };
@@ -614,99 +758,111 @@ export class LocalRepository implements IRepository {
       const photoUrls = photoObjects.map((po) => po.url);
       const thumbnailUrls = photoObjects.map((po) => po.thumbnail_url || po.url);
 
-      // Calculate locations and pieces for this specific item
-      const boxItems = await db.box_items
-        .where('parcel_id')
-        .equals(p.id)
-        .filter((bi) => !bi.parcel_item_id || bi.parcel_item_id === it.id)
-        .toArray();
+      const contents = it.contents || [];
+      const packageName = it.item_name || it.name_on_parcel;
 
-      const courierLooseItems = await db.courier_loose_items
-        .where('parcel_id')
-        .equals(p.id)
-        .filter((cli) => !cli.parcel_item_id || cli.parcel_item_id === it.id)
-        .toArray();
+      // Where this package (or some of its items) went
+      const links: { link: BoxItem | CourierLooseItem; type: 'box' | 'courier' }[] = [
+        ...(await db.box_items.where('parcel_id').equals(p.id).filter((bi) => !bi.parcel_item_id || bi.parcel_item_id === it.id).toArray()).map(
+          (link) => ({ link, type: 'box' as const })
+        ),
+        ...(await db.courier_loose_items.where('parcel_id').equals(p.id).filter((cli) => !cli.parcel_item_id || cli.parcel_item_id === it.id).toArray()).map(
+          (link) => ({ link, type: 'courier' as const })
+        ),
+      ];
 
-      let itemPacked = 0;
-      let itemInTransit = 0;
-      let itemDelivered = 0;
+      let wholeMoved = false;
+      let anyPacked = false;
+      let anyInTransit = false;
+      let anyDelivered = false;
+      let movedKg = 0;
+      const movedByLine = new Map<string, number>();
+      const lineLocations = new Map<string, ParcelStatusLocation[]>();
       const itemLocations: ParcelStatusLocation[] = [];
 
-      for (const bi of boxItems) {
-        const box = await db.boxes.get(bi.box_id);
-        if (!box) continue;
-
+      for (const { link, type } of links) {
         let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
-        let courierLabel = '';
-
-        if (box.courier_id) {
-          const courier = await db.couriers.get(box.courier_id);
-          if (courier) {
-            courierLabel = ` • Truck: ${courier.truck_no}`;
-            if (courier.status === 'in_transit') status = 'in_transit';
-            else if (courier.status === 'in_ygn') status = 'in_ygn';
-            else if (courier.status === 'delivered') status = 'delivered';
-          }
-        } else if (box.status === 'in_transit') {
-          status = 'in_transit';
-        } else if (box.status === 'in_ygn') {
-          status = 'in_ygn';
-        } else if (box.status === 'delivered') {
-          status = 'delivered';
+        let code = '';
+        let label = '';
+        let locId = '';
+        if (type === 'box') {
+          const box = await db.boxes.get((link as BoxItem).box_id);
+          if (!box) continue;
+          let courierLabel = '';
+          if (box.courier_id) {
+            const courier = await db.couriers.get(box.courier_id);
+            if (courier) {
+              courierLabel = ` • Truck: ${courier.truck_no}`;
+              if (courier.status === 'in_transit') status = 'in_transit';
+              else if (courier.status === 'in_ygn') status = 'in_ygn';
+              else if (courier.status === 'delivered') status = 'delivered';
+            }
+          } else if (box.status === 'in_transit') status = 'in_transit';
+          else if (box.status === 'in_ygn') status = 'in_ygn';
+          else if (box.status === 'delivered') status = 'delivered';
+          code = box.box_code;
+          label = `${box.box_code}${courierLabel}`;
+          locId = box.id;
+        } else {
+          const courier = await db.couriers.get((link as CourierLooseItem).courier_id);
+          if (!courier) continue;
+          if (courier.status === 'in_transit') status = 'in_transit';
+          else if (courier.status === 'in_ygn') status = 'in_ygn';
+          else if (courier.status === 'delivered') status = 'delivered';
+          code = courier.courier_code;
+          label = `Truck: ${courier.truck_no}`;
+          locId = courier.id;
         }
 
-        if (status === 'packed') itemPacked += bi.qty;
-        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += bi.qty;
-        else if (status === 'delivered') itemDelivered += bi.qty;
+        if (status === 'packed') anyPacked = true;
+        else if (status === 'delivered') anyDelivered = true;
+        else anyInTransit = true;
 
+        const line = link.content_id ? contents.find((c) => c.id === link.content_id) : undefined;
         const locEntry: ParcelStatusLocation = {
-          type: 'box',
-          id: box.id,
-          code: box.box_code,
-          label: `${box.box_code}${courierLabel}`,
-          item_name: it.item_name || it.name_on_parcel,
-          qty: bi.qty,
+          type,
+          id: locId,
+          code,
+          label,
+          item_name: packageName,
+          content_name: line ? line.name : undefined,
+          qty: line ? link.qty : 1,
+          weight_kg: line ? (contentWeight(line, link.qty) ?? 0) : undefined,
           status,
         };
+        if (line) {
+          movedByLine.set(line.id, (movedByLine.get(line.id) || 0) + link.qty);
+          movedKg += contentWeight(line, link.qty) ?? 0;
+          lineLocations.set(line.id, [...(lineLocations.get(line.id) || []), locEntry]);
+        } else {
+          wholeMoved = true;
+        }
         locations.push(locEntry);
         itemLocations.push(locEntry);
       }
 
-      for (const cli of courierLooseItems) {
-        const courier = await db.couriers.get(cli.courier_id);
-        if (!courier) continue;
+      const enrichedContents: PackageContentWithDetails[] = contents.map((c) => ({
+        ...c,
+        stored_qty: wholeMoved || isReturnedState ? 0 : Math.max(0, c.qty - (movedByLine.get(c.id) || 0)),
+        locations: lineLocations.get(c.id) || [],
+      }));
+      const allLinesOut = contents.length > 0 && enrichedContents.every((c) => c.stored_qty === 0) && movedByLine.size > 0;
+      const opened = movedByLine.size > 0;
 
-        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
-        if (courier.status === 'in_transit') status = 'in_transit';
-        else if (courier.status === 'in_ygn') status = 'in_ygn';
-        else if (courier.status === 'delivered') status = 'delivered';
-
-        if (status === 'packed') itemPacked += cli.qty;
-        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += cli.qty;
-        else if (status === 'delivered') itemDelivered += cli.qty;
-
-        const locEntry: ParcelStatusLocation = {
-          type: 'courier',
-          id: courier.id,
-          code: courier.courier_code,
-          label: `Truck: ${courier.truck_no}`,
-          item_name: it.item_name || it.name_on_parcel,
-          qty: cli.qty,
-          status,
-        };
-        locations.push(locEntry);
-        itemLocations.push(locEntry);
-      }
-
-      const isReturnedState = p.status === 'to_be_returned' || p.status === 'returned';
-      const itemStored = isReturnedState
-        ? 0
-        : Math.max(0, (it.qty || 1) - (itemPacked + itemInTransit + itemDelivered));
+      // Counts are in packages: a package is "stored" while it (or what is left of it) is in the warehouse.
+      const itemStored = isReturnedState || wholeMoved || allLinesOut ? 0 : 1;
+      const itemPacked = anyPacked ? 1 : 0;
+      const itemInTransit = anyInTransit ? 1 : 0;
+      const itemDelivered = anyDelivered ? 1 : 0;
 
       totalStored += itemStored;
       totalPacked += itemPacked;
       totalInTransit += itemInTransit;
       totalDelivered += itemDelivered;
+
+      // The received weight is the truth: a re-weigh is only a note, so the stages always add up to intake.
+      const remaining = Math.max(0, (it.weight_kg || 0) - movedKg);
+      for (const loc of itemLocations) if (loc.weight_kg === undefined) loc.weight_kg = Number(remaining.toFixed(2));
 
       enrichedItems.push({
         ...it,
@@ -721,11 +877,16 @@ export class LocalRepository implements IRepository {
         in_transit_qty: itemInTransit,
         delivered_qty: itemDelivered,
         locations: itemLocations,
+        contents: enrichedContents,
+        contents_weight_kg: contentsWeight(contents),
+        opened,
+        remaining_weight_kg: Number(remaining.toFixed(2)),
       });
     }
 
-    const calculatedTotalQty = p.total_qty ?? rawItems.reduce((sum, it) => sum + (it.qty || 0), 0);
-    const calculatedTotalWeight = p.total_weight_kg ?? rawItems.reduce((sum, it) => sum + (it.weight_kg || 0), 0);
+    // Totals: number of packages and their measured weights
+    const calculatedTotalQty = rawItems.length;
+    const calculatedTotalWeight = rawItems.reduce((sum, it) => sum + (it.weight_kg || 0), 0);
 
     const breakdown: ParcelStatusBreakdown = {
       stored_qty: totalStored,
@@ -737,9 +898,9 @@ export class LocalRepository implements IRepository {
 
     // Primary status representation
     let primaryStatus: ParcelStatus = p.status || 'stored';
-    if (p.status === 'to_be_returned' || p.status === 'returned') {
+    if (isReturnedState) {
       primaryStatus = p.status;
-    } else if (breakdown.delivered_qty === calculatedTotalQty && calculatedTotalQty > 0) {
+    } else if (totalStored === 0 && totalPacked === 0 && totalInTransit === 0 && totalDelivered > 0) {
       primaryStatus = 'delivered';
     } else if (breakdown.in_transit_qty > 0) {
       primaryStatus = 'in_transit';
@@ -991,8 +1152,8 @@ export class LocalRepository implements IRepository {
     let totalWeight = 0;
 
     for (const item of input.items) {
-      totalQty += Math.max(1, Number(item.qty) || 1);
-      totalWeight += Number(item.weight_kg) || (Number(item.qty) * Number(item.weight_per_piece_kg));
+      totalQty += 1;
+      totalWeight += Number(item.weight_kg) || 0;
     }
 
     const parcel: Parcel = {
@@ -1013,34 +1174,19 @@ export class LocalRepository implements IRepository {
       let itemIndex = 1;
       for (const itemInput of input.items) {
         const itemId = crypto.randomUUID();
-        const qty = Math.max(1, Number(itemInput.qty) || 1);
-        const weightPerPiece = Number(itemInput.weight_per_piece_kg) || 0;
-        const weightKg = Number((qty * weightPerPiece).toFixed(2));
-
-        const parcelItem: ParcelItem = {
-          id: itemId,
-          parcel_id: parcelId,
-          item_index: itemIndex++,
-          item_name: itemInput.item_name?.trim() || '',
-          sub_name_id: itemInput.sub_name_id,
-          name_on_parcel: itemInput.name_on_parcel.trim(),
-          qty,
-          weight_per_piece_kg: weightPerPiece,
-          weight_kg: weightKg,
-          length_cm: Number(itemInput.length_cm) || 0,
-          width_cm: Number(itemInput.width_cm) || 0,
-          height_cm: Number(itemInput.height_cm) || 0,
-          created_at: now,
-        };
+        const parcelItem = buildPackage(itemInput, { id: itemId, parcel_id: parcelId, item_index: itemIndex++, created_at: now });
 
         await db.parcel_items.add(parcelItem);
 
         if (itemInput.photos && itemInput.photos.length > 0) {
-          for (const photoBlob of itemInput.photos) {
+          const lineIds = new Set((parcelItem.contents || []).map((c) => c.id));
+          for (const [k, photoBlob] of itemInput.photos.entries()) {
+            const tag = itemInput.photo_content_ids?.[k];
             await db.parcel_photos.add({
               id: crypto.randomUUID(),
               parcel_id: parcelId,
               parcel_item_id: itemId,
+              content_id: tag && lineIds.has(tag) ? tag : null,
               blob: photoBlob,
               created_at: now,
             });
@@ -1054,7 +1200,7 @@ export class LocalRepository implements IRepository {
         entity_id: parcelId,
         from_status: null,
         to_status: 'stored',
-        note: `Received ${input.items.length} package lot (${totalQty} pcs total)`,
+        note: `Received ${input.items.length} package(s), ${Number(totalWeight.toFixed(2))} kg`,
         changed_by: userId,
         changed_at: now,
       });
@@ -1079,41 +1225,28 @@ export class LocalRepository implements IRepository {
   ): Promise<ParcelWithDetails> {
     const parcel = await db.parcels.get(parcelId);
     if (!parcel) throw new Error('Parcel not found');
+    const status = (await this.enrichParcel(parcel)).status;
+    if (status === 'delivered' || RETURN_STATES.includes(status)) throw new Error('Packages can no longer be added to this parcel.');
 
     const existingItems = await db.parcel_items.where('parcel_id').equals(parcelId).toArray();
     const nextItemIndex = existingItems.length > 0 ? Math.max(...existingItems.map((i) => i.item_index)) + 1 : 1;
 
     const itemId = crypto.randomUUID();
     const now = new Date().toISOString();
-    const qty = Math.max(1, Number(itemInput.qty) || 1);
-    const weightPerPiece = Number(itemInput.weight_per_piece_kg) || 0;
-    const weightKg = Number((qty * weightPerPiece).toFixed(2));
-
-    const parcelItem: ParcelItem = {
-      id: itemId,
-      parcel_id: parcelId,
-      item_index: nextItemIndex,
-      item_name: itemInput.item_name?.trim() || '',
-      sub_name_id: itemInput.sub_name_id,
-      name_on_parcel: itemInput.name_on_parcel.trim(),
-      qty,
-      weight_per_piece_kg: weightPerPiece,
-      weight_kg: weightKg,
-      length_cm: Number(itemInput.length_cm) || 0,
-      width_cm: Number(itemInput.width_cm) || 0,
-      height_cm: Number(itemInput.height_cm) || 0,
-      created_at: now,
-    };
+    const parcelItem = buildPackage(itemInput, { id: itemId, parcel_id: parcelId, item_index: nextItemIndex, created_at: now });
 
     await db.transaction('rw', [db.parcels, db.parcel_items, db.parcel_photos, db.status_history], async () => {
       await db.parcel_items.add(parcelItem);
 
       if (itemInput.photos && itemInput.photos.length > 0) {
-        for (const photoBlob of itemInput.photos) {
+        const lineIds = new Set((parcelItem.contents || []).map((c) => c.id));
+        for (const [k, photoBlob] of itemInput.photos.entries()) {
+          const tag = itemInput.photo_content_ids?.[k];
           await db.parcel_photos.add({
             id: crypto.randomUUID(),
             parcel_id: parcelId,
             parcel_item_id: itemId,
+            content_id: tag && lineIds.has(tag) ? tag : null,
             blob: photoBlob,
             created_at: now,
           });
@@ -1125,7 +1258,7 @@ export class LocalRepository implements IRepository {
       let totalQty = 0;
       let totalWeight = 0;
       for (const it of allItems) {
-        totalQty += it.qty;
+        totalQty += 1;
         totalWeight += it.weight_kg;
       }
 
@@ -1278,29 +1411,40 @@ export class LocalRepository implements IRepository {
       length_cm?: number;
       width_cm?: number;
       height_cm?: number;
+      size_note?: string | null;
       new_photos?: Blob[];
+      contents?: CreatePackageContentInput[];
+      reweigh_kg?: number | null;
     },
     userId: string
   ): Promise<ParcelWithDetails> {
     const item = await db.parcel_items.get(itemId);
     if (!item) throw new Error('Parcel item not found');
+    {
+      const parcel = await db.parcels.get(item.parcel_id);
+      const enriched = parcel ? await this.enrichParcel(parcel) : null;
+      const current = enriched?.items.find((x) => x.id === itemId);
+      const role = (await db.staff_users.get(userId))?.role;
+      if (enriched && RETURN_STATES.includes(enriched.status) && role !== 'admin') throw new Error('This parcel is flagged for return and is locked.');
+      if (enriched && current) checkPackageEdit(current, enriched.status, role, data);
+    }
 
     const updates: Partial<ParcelItem> = {};
     if (data.item_name !== undefined) updates.item_name = data.item_name.trim();
     if (data.sub_name_id !== undefined) updates.sub_name_id = data.sub_name_id;
     if (data.name_on_parcel !== undefined) updates.name_on_parcel = data.name_on_parcel.trim();
-    if (data.qty !== undefined) updates.qty = Number(data.qty);
-    if (data.weight_per_piece_kg !== undefined) updates.weight_per_piece_kg = Number(data.weight_per_piece_kg);
+    // One package = one carton: its weight is the scale reading
     if (data.weight_kg !== undefined) {
       updates.weight_kg = Number(data.weight_kg);
-    } else if (data.qty !== undefined || data.weight_per_piece_kg !== undefined) {
-      const q = updates.qty ?? item.qty;
-      const w = updates.weight_per_piece_kg ?? item.weight_per_piece_kg;
-      updates.weight_kg = Number((q * w).toFixed(2));
+      updates.weight_per_piece_kg = updates.weight_kg;
+      updates.qty = 1;
     }
+    if (data.contents !== undefined) updates.contents = normalizeContents(data.contents, item.contents);
+    if (data.reweigh_kg !== undefined) updates.reweigh_kg = data.reweigh_kg;
     if (data.length_cm !== undefined) updates.length_cm = Number(data.length_cm);
     if (data.width_cm !== undefined) updates.width_cm = Number(data.width_cm);
     if (data.height_cm !== undefined) updates.height_cm = Number(data.height_cm);
+    if (data.size_note !== undefined) updates.size_note = data.size_note?.trim() || null;
 
     const now = new Date().toISOString();
 
@@ -1327,7 +1471,7 @@ export class LocalRepository implements IRepository {
         let totalQty = 0;
         let totalWeight = 0;
         for (const it of allItems) {
-          totalQty += it.qty;
+          totalQty += 1;
           totalWeight += it.weight_kg;
         }
 
@@ -1353,16 +1497,55 @@ export class LocalRepository implements IRepository {
     return this.enrichParcel(updatedParcel!);
   }
 
+  async removePackage(itemId: string, userId: string): Promise<ParcelWithDetails> {
+    const item = await db.parcel_items.get(itemId);
+    if (!item) throw new Error('Package not found');
+    const parcel = await db.parcels.get(item.parcel_id);
+    if (!parcel) throw new Error('Parcel not found');
+    const enriched = await this.enrichParcel(parcel);
+    const current = enriched.items.find((x) => x.id === itemId);
+    const role = (await db.staff_users.get(userId))?.role;
+    if (RETURN_STATES.includes(enriched.status) && role !== 'admin') throw new Error('This parcel is flagged for return and is locked.');
+    if (enriched.items.length < 2) throw new Error('A parcel needs at least one package. Delete the parcel instead.');
+    if (!current || packageState(current) !== 'untouched') throw new Error('Only a package nothing was moved from can be removed.');
+    const pkg = current.item_name?.trim() || `Package ${current.item_index}`;
+
+    await db.transaction('rw', [db.parcels, db.parcel_items, db.parcel_photos, db.status_history], async () => {
+      await db.parcel_photos.where('parcel_item_id').equals(itemId).delete();
+      await db.parcel_items.delete(itemId);
+      // Renumber so the packages stay Package 1, 2, 3 …
+      const rest = (await db.parcel_items.where('parcel_id').equals(parcel.id).toArray()).sort((a, b) => a.item_index - b.item_index);
+      for (const [i, it] of rest.entries()) if (it.item_index !== i + 1) await db.parcel_items.update(it.id, { item_index: i + 1 });
+      await db.parcels.update(parcel.id, {
+        total_qty: rest.length,
+        total_weight_kg: Number(rest.reduce((n, it) => n + (it.weight_kg || 0), 0).toFixed(2)),
+      });
+      await db.status_history.add({
+        id: crypto.randomUUID(),
+        entity_type: 'parcel',
+        entity_id: parcel.id,
+        from_status: null,
+        to_status: 'package_removed',
+        note: `Removed ${pkg} (${current.weight_kg.toFixed(2)} kg) from ${parcel.parcel_code}`,
+        changed_by: userId,
+        changed_at: new Date().toISOString(),
+      });
+    });
+    return this.enrichParcel((await db.parcels.get(parcel.id))!);
+  }
+
   async deleteParcel(
     parcelId: string,
-    deleteCustomerIfUnused: boolean = false
+    deleteCustomerIfUnused: boolean = false,
+    userId?: string
   ): Promise<{ parcelDeleted: boolean; customerDeleted: boolean }> {
     const parcel = await db.parcels.get(parcelId);
     if (!parcel) throw new Error('Parcel not found');
 
     const enriched = await this.enrichParcel(parcel);
-    if (enriched.breakdown.packed_qty > 0 || enriched.breakdown.in_transit_qty > 0) {
-      throw new Error('Cannot delete parcel while pieces are packed in big boxes or dispatched on trucks.');
+    // Anything packed, on a truck or delivered keeps the parcel: box and truck records point to it
+    if (enriched.breakdown.locations.length > 0 || enriched.breakdown.delivered_qty > 0 || enriched.status === 'delivered') {
+      throw new Error('Cannot delete a parcel once anything from it is packed, on a truck or delivered.');
     }
 
     const customerId = parcel.customer_id;
@@ -1385,15 +1568,16 @@ export class LocalRepository implements IRepository {
         // Delete all package items
         await db.parcel_items.where('parcel_id').equals(parcelId).delete();
 
-        // Delete status history entries
-        await db.status_history
-          .where('entity_type')
-          .equals('parcel')
-          .filter((sh) => sh.entity_id === parcelId)
-          .delete();
-
-        // Delete the parcel lot itself
+        // Keep its history for the audit log, and add a row saying who deleted it
         await db.parcels.delete(parcelId);
+        const who = enriched.customer ? ` · ${enriched.customer.name} (${enriched.customer.code})` : '';
+        await logDeleted(
+          'parcel',
+          parcelId,
+          parcel.parcel_code,
+          `Deleted parcel ${parcel.parcel_code}${who} · ${enriched.total_qty} pkg · ${enriched.total_weight_kg.toFixed(2)} kg`,
+          userId
+        );
 
         // Optional: delete customer if unused
         if (deleteCustomerIfUnused && customerId) {
@@ -1402,9 +1586,11 @@ export class LocalRepository implements IRepository {
             .equals(customerId)
             .count();
           if (remainingParcels === 0) {
+            const cust = await db.customers.get(customerId);
             await db.customer_sub_names.where('customer_id').equals(customerId).delete();
             await db.customers.delete(customerId);
             customerDeleted = true;
+            if (cust) await logDeleted('customer', customerId, `${cust.name} (${cust.code})`, `Deleted customer ${cust.name} (${cust.code}) with its last parcel`, userId);
           }
         }
       }
@@ -1464,6 +1650,17 @@ export class LocalRepository implements IRepository {
       await this.assertParcelPhotoEditable(existing.parcel_id);
     }
     await db.parcel_photos.delete(photoId);
+  }
+
+  async setParcelPhotoContent(photoId: string, contentId: string | null): Promise<void> {
+    const photo = await db.parcel_photos.get(photoId);
+    if (!photo) throw new Error('Photo not found.');
+    if (contentId) {
+      const item = photo.parcel_item_id ? await db.parcel_items.get(photo.parcel_item_id) : undefined;
+      if (!item?.contents?.some((c) => c.id === contentId)) throw new Error('Item not found in this package.');
+    }
+    // Only a label: allowed at any time, also after some items have left the warehouse
+    await db.parcel_photos.update(photoId, { content_id: contentId });
   }
 
   // ----------------------------------------------------
@@ -1550,6 +1747,7 @@ export class LocalRepository implements IRepository {
 
     const items: BoxItemWithParcel[] = [];
     let totalPieces = 0;
+    let contentPieces = 0;
     let totalWeight = 0;
 
     for (const bi of boxItems) {
@@ -1560,9 +1758,10 @@ export class LocalRepository implements IRepository {
         enrichedParcel.items.find((it) => it.id === bi.parcel_item_id) || enrichedParcel.items[0];
       if (!specificItem) continue;
 
-      const itemWeight = Number((bi.qty * specificItem.weight_per_piece_kg).toFixed(2));
-      totalPieces += bi.qty;
-      totalWeight += itemWeight;
+      const w = linkWeight(specificItem, bi);
+      if (w.content) contentPieces += bi.qty;
+      else totalPieces += 1;
+      totalWeight += w.weight_kg;
 
       items.push({
         id: bi.id,
@@ -1570,8 +1769,10 @@ export class LocalRepository implements IRepository {
         parcel_item_id: bi.parcel_item_id,
         parcel: enrichedParcel,
         item: specificItem,
+        content: w.content,
         qty: bi.qty,
-        weight_kg: itemWeight,
+        weight_kg: w.weight_kg,
+        weight_known: w.known,
       });
     }
 
@@ -1582,11 +1783,14 @@ export class LocalRepository implements IRepository {
     }));
     const photo_urls = photosWithUrls.map((p) => p.url);
 
+    const contentsKg = Number(totalWeight.toFixed(2));
     return {
       ...b,
       parcels_count: items.length,
       total_pieces: totalPieces,
-      total_weight_kg: Number(totalWeight.toFixed(2)),
+      content_pieces: contentPieces,
+      contents_weight_kg: contentsKg,
+      total_weight_kg: b.weight_kg != null && b.weight_kg > 0 ? b.weight_kg : contentsKg,
       courier: courier || null,
       items,
       photos: photosWithUrls,
@@ -1614,7 +1818,8 @@ export class LocalRepository implements IRepository {
     parcelId: string,
     parcelItemId: string,
     qty: number,
-    userId: string
+    userId: string,
+    contentId: string | null = null
   ): Promise<void> {
     const box = await db.boxes.get(boxId);
     if (!box) throw new Error('Box not found');
@@ -1628,19 +1833,19 @@ export class LocalRepository implements IRepository {
     const enrichedParcel = await this.enrichParcel(parcel);
     const item = enrichedParcel.items.find((it) => it.id === parcelItemId);
     if (!item) throw new Error('Parcel item not found');
-
-    if (qty > item.stored_qty) {
-      throw new Error(`Only ${item.stored_qty} pcs available in warehouse storage for ${item.name_on_parcel}`);
-    }
+    const what = checkMovable(item, contentId, qty);
+    if (!contentId) qty = 1;
 
     const now = new Date().toISOString();
 
-    await db.transaction('rw', [db.box_items, db.status_history], async () => {
-      // Check if this parcel item is already in this box: if so, increment qty
+    await db.transaction('rw', [db.boxes, db.box_items, db.courier_loose_items, db.parcel_items, db.status_history], async () => {
+      // Contents change: the old scale reading no longer fits, so the box counts its items' kg until weighed again
+      if (box.weight_kg != null) await db.boxes.update(boxId, { weight_kg: null });
+      // Same package / same item line already in this box: add to it
       const existingItem = await db.box_items
         .where('box_id')
         .equals(boxId)
-        .filter((bi) => bi.parcel_item_id === parcelItemId)
+        .filter((bi) => bi.parcel_item_id === parcelItemId && (bi.content_id || null) === contentId)
         .first();
 
       if (existingItem) {
@@ -1653,10 +1858,12 @@ export class LocalRepository implements IRepository {
           box_id: boxId,
           parcel_id: parcelId,
           parcel_item_id: parcelItemId,
+          content_id: contentId,
           qty,
           created_at: now,
         });
       }
+      await consolidatePackage('box', boxId, item);
 
       await db.status_history.add({
         id: crypto.randomUUID(),
@@ -1664,7 +1871,7 @@ export class LocalRepository implements IRepository {
         entity_id: boxId,
         from_status: null,
         to_status: 'packed',
-        note: `Packed ${qty} pcs of ${parcel.parcel_code} (${item.name_on_parcel})`,
+        note: `Packed ${what} of ${parcel.parcel_code}`,
         changed_by: userId,
         changed_at: now,
       });
@@ -1683,8 +1890,9 @@ export class LocalRepository implements IRepository {
     const item = await db.box_items.get(boxItemId);
     if (!item) return;
 
-    await db.transaction('rw', [db.box_items, db.status_history], async () => {
+    await db.transaction('rw', [db.boxes, db.box_items, db.status_history], async () => {
       await db.box_items.delete(boxItemId);
+      if (box?.weight_kg != null) await db.boxes.update(boxId, { weight_kg: null });
 
       await db.status_history.add({
         id: crypto.randomUUID(),
@@ -1692,11 +1900,40 @@ export class LocalRepository implements IRepository {
         entity_id: boxId,
         from_status: 'packed',
         to_status: 'stored',
-        note: `Removed ${item.qty} pcs from box`,
+        note: item.content_id ? `Removed ${item.qty} pcs from box` : 'Removed a package from box',
         changed_by: userId,
         changed_at: new Date().toISOString(),
       });
     });
+  }
+
+  async updateBoxDetails(
+    boxId: string,
+    data: { weight_kg?: number | null; length_cm?: number | null; width_cm?: number | null; height_cm?: number | null; size_note?: string | null },
+    userId: string
+  ): Promise<BoxWithDetails> {
+    const box = await db.boxes.get(boxId);
+    if (!box) throw new Error('Box not found');
+    const clean = (v: number | null | undefined) => (v == null || Number.isNaN(Number(v)) || Number(v) <= 0 ? null : Number(v));
+    const updates: Partial<Box> = {};
+    for (const k of ['weight_kg', 'length_cm', 'width_cm', 'height_cm'] as const) {
+      if (data[k] !== undefined) updates[k] = clean(data[k]);
+    }
+    if (data.size_note !== undefined) updates.size_note = data.size_note?.trim() || null;
+    await db.transaction('rw', [db.boxes, db.status_history], async () => {
+      await db.boxes.update(boxId, updates);
+      await db.status_history.add({
+        id: crypto.randomUUID(),
+        entity_type: 'box',
+        entity_id: boxId,
+        from_status: null,
+        to_status: 'updated',
+        note: updates.weight_kg != null ? `Box weighed: ${updates.weight_kg} kg` : 'Box weight / size updated',
+        changed_by: userId,
+        changed_at: new Date().toISOString(),
+      });
+    });
+    return this.enrichBox((await db.boxes.get(boxId))!);
   }
 
   async deleteBox(boxId: string, userId: string): Promise<void> {
@@ -1716,7 +1953,8 @@ export class LocalRepository implements IRepository {
         entity_id: boxId,
         from_status: null,
         to_status: 'deleted',
-        note: 'Box deleted by staff',
+        note: `Deleted box ${box.box_code}`,
+        entity_label: box.box_code,
         changed_by: userId,
         changed_at: new Date().toISOString(),
       });
@@ -1902,6 +2140,7 @@ export class LocalRepository implements IRepository {
     let totalPieces = 0;
     let totalWeight = 0;
 
+    // A weighed box counts its scale reading (carton included), otherwise its items' kg
     for (const b of enrichedBoxes) {
       totalPieces += b.total_pieces;
       totalWeight += b.total_weight_kg;
@@ -1915,9 +2154,9 @@ export class LocalRepository implements IRepository {
         enrichedParcel.items.find((it) => it.id === li.parcel_item_id) || enrichedParcel.items[0];
       if (!specificItem) continue;
 
-      const itemWeight = Number((li.qty * specificItem.weight_per_piece_kg).toFixed(2));
-      totalPieces += li.qty;
-      totalWeight += itemWeight;
+      const w = linkWeight(specificItem, li);
+      if (!w.content) totalPieces += 1;
+      totalWeight += w.weight_kg;
 
       enrichedLooseItems.push({
         id: li.id,
@@ -1925,8 +2164,10 @@ export class LocalRepository implements IRepository {
         parcel_item_id: li.parcel_item_id,
         parcel: enrichedParcel,
         item: specificItem,
+        content: w.content,
         qty: li.qty,
-        weight_kg: itemWeight,
+        weight_kg: w.weight_kg,
+        weight_known: w.known,
       });
     }
 
@@ -2031,6 +2272,7 @@ export class LocalRepository implements IRepository {
           from_status: courier.status,
           to_status: 'deleted',
           note: `Deleted courier truck ${courier.truck_no} (${courier.courier_code})`,
+          entity_label: `Truck ${courier.truck_no} (${courier.courier_code})`,
           changed_by: userId,
           changed_at: new Date().toISOString(),
         });
@@ -2075,7 +2317,8 @@ export class LocalRepository implements IRepository {
     parcelId: string,
     parcelItemId: string,
     qty: number,
-    userId: string
+    userId: string,
+    contentId: string | null = null
   ): Promise<void> {
     const parcel = await db.parcels.get(parcelId);
     if (!parcel) throw new Error('Parcel not found');
@@ -2083,18 +2326,16 @@ export class LocalRepository implements IRepository {
     const enrichedParcel = await this.enrichParcel(parcel);
     const item = enrichedParcel.items.find((it) => it.id === parcelItemId);
     if (!item) throw new Error('Parcel item not found');
-
-    if (qty > item.stored_qty) {
-      throw new Error(`Only ${item.stored_qty} pcs available in warehouse storage for ${item.name_on_parcel}`);
-    }
+    const what = checkMovable(item, contentId, qty);
+    if (!contentId) qty = 1;
 
     const now = new Date().toISOString();
 
-    await db.transaction('rw', [db.courier_loose_items, db.status_history], async () => {
+    await db.transaction('rw', [db.courier_loose_items, db.box_items, db.parcel_items, db.status_history], async () => {
       const existing = await db.courier_loose_items
         .where('courier_id')
         .equals(courierId)
-        .filter((cli) => cli.parcel_item_id === parcelItemId)
+        .filter((cli) => cli.parcel_item_id === parcelItemId && (cli.content_id || null) === contentId)
         .first();
 
       if (existing) {
@@ -2107,10 +2348,12 @@ export class LocalRepository implements IRepository {
           courier_id: courierId,
           parcel_id: parcelId,
           parcel_item_id: parcelItemId,
+          content_id: contentId,
           qty,
           created_at: now,
         });
       }
+      await consolidatePackage('courier', courierId, item);
 
       await db.status_history.add({
         id: crypto.randomUUID(),
@@ -2118,7 +2361,7 @@ export class LocalRepository implements IRepository {
         entity_id: courierId,
         from_status: null,
         to_status: 'loading',
-        note: `Loaded ${qty} loose pcs of ${parcel.parcel_code} (${item.name_on_parcel})`,
+        note: `Loaded ${what} of ${parcel.parcel_code} (loose)`,
         changed_by: userId,
         changed_at: now,
       });
@@ -2174,6 +2417,11 @@ export class LocalRepository implements IRepository {
 
     await db.transaction('rw', [db.couriers, db.boxes, db.status_history], async () => {
       const updates: Partial<Courier> = { status: toStatus };
+      // Back to loading: the trip starts over
+      if (toStatus === 'draft') {
+        updates.checkpoint = null;
+        updates.checkpoint_at = null;
+      }
       if (toStatus === 'in_transit') {
         if (dispatchDate && dispatchDate.trim()) {
           updates.dispatch_date = dispatchDate.trim();
@@ -2250,6 +2498,29 @@ export class LocalRepository implements IRepository {
     return this.enrichCourier(updated!);
   }
 
+  async setCourierCheckpoint(courierId: string, checkpoint: CourierCheckpoint | null, userId: string): Promise<CourierWithDetails> {
+    const courier = await db.couriers.get(courierId);
+    if (!courier) throw new Error('Courier not found');
+    if (courier.status !== 'in_transit') throw new Error('Only a truck in transit can reach a border town.');
+    if (checkpoint && !COURIER_CHECKPOINTS.includes(checkpoint)) throw new Error('Unknown border town.');
+    if ((courier.checkpoint || null) === checkpoint) return this.enrichCourier(courier);
+
+    await db.transaction('rw', [db.couriers, db.status_history], async () => {
+      await db.couriers.update(courierId, { checkpoint, checkpoint_at: checkpoint ? new Date().toISOString() : null });
+      await db.status_history.add({
+        id: crypto.randomUUID(),
+        entity_type: 'courier',
+        entity_id: courierId,
+        from_status: courier.checkpoint || 'in_transit',
+        to_status: checkpoint || 'in_transit',
+        note: checkpoint ? `Reached ${CHECKPOINT_NAME[checkpoint]}` : 'Border town cleared',
+        changed_by: userId,
+        changed_at: new Date().toISOString(),
+      });
+    });
+    return this.enrichCourier((await db.couriers.get(courierId))!);
+  }
+
   async getNextCourierCode(): Promise<string> {
     const currentYearShort = String(new Date().getFullYear()).slice(-2);
     const couriers = await db.couriers.toArray();
@@ -2275,7 +2546,7 @@ export class LocalRepository implements IRepository {
         }
       }
     }
-    return `SK${String(max + 1).padStart(4, '0')}/${currentYearShort}`;
+    return `SK${String(max + 1).padStart(3, '0')}/${currentYearShort}`;
   }
 
   async addCourierPhotos(courierId: string, photos: Blob[], _userId?: string): Promise<CourierWithDetails> {
@@ -2354,9 +2625,13 @@ export class LocalRepository implements IRepository {
     const users = await db.staff_users.toArray();
     const userMap = new Map<string, string>(users.map((u) => [u.id, u.name]));
 
+    // Codes saved on delete rows name everything that is gone
+    const savedLabels = new Map<string, string>();
+    for (const h of history) if (h.entity_label) savedLabels.set(h.entity_id, h.entity_label);
+
     const enriched: EnrichedStatusHistory[] = [];
     for (const h of sliced) {
-      let entityLabel = h.entity_id;
+      let entityLabel = savedLabels.get(h.entity_id) || h.entity_id;
       if (h.entity_type === 'parcel') {
         const p = await db.parcels.get(h.entity_id);
         if (p) entityLabel = p.parcel_code;
@@ -2369,6 +2644,9 @@ export class LocalRepository implements IRepository {
       } else if (h.entity_type === 'customer') {
         const cust = await db.customers.get(h.entity_id);
         if (cust) entityLabel = `${cust.name} (${cust.code})`;
+      } else if (h.entity_type === 'staff') {
+        const su = await db.staff_users.get(h.entity_id);
+        if (su) entityLabel = su.name;
       }
 
       enriched.push({
@@ -2431,34 +2709,14 @@ export class LocalRepository implements IRepository {
         if (p.breakdown.stored_qty > 0) {
           storedParcelsCount++;
           storedPieces += p.breakdown.stored_qty;
-          let weight = 0;
-          if (p.items && p.items.length > 0) {
-            for (const it of p.items) {
-              const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
-              weight += (it.stored_qty || 0) * unitW;
-            }
-          }
-          if (weight === 0 && p.total_qty > 0) {
-            weight = p.total_weight_kg * (p.breakdown.stored_qty / p.total_qty);
-          }
-          storedWeightKg += weight;
+          // Packages still here (an opened package counts with what is left in it)
+          storedWeightKg += p.items.reduce((sum, it) => sum + (it.stored_qty ? it.remaining_weight_kg : 0), 0);
         }
 
         // In Transit: Count pieces currently on a truck in transit right now
         if (p.breakdown.in_transit_qty > 0 || p.status === 'in_transit') {
           inTransitParcelsCount++;
-          let weight = 0;
-          if (p.items && p.items.length > 0) {
-            for (const it of p.items) {
-              const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
-              weight += (it.in_transit_qty || 0) * unitW;
-            }
-          }
-          if (weight === 0 && p.total_qty > 0) {
-            const inTransitQty = p.breakdown.in_transit_qty || p.total_qty;
-            weight = p.total_weight_kg * (inTransitQty / p.total_qty);
-          }
-          inTransitWeightKg += weight;
+          inTransitWeightKg += locationsWeight(p, ['in_transit', 'in_ygn']);
         }
       }
 
@@ -2500,8 +2758,7 @@ export class LocalRepository implements IRepository {
     >();
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-    for (const p of intakeParcels) {
-      const d = p.received_at ? p.received_at.split('T')[0] : getTodayIsoDate();
+    const dayOf = (d: string) => {
       const prev = dailyMap.get(d) || {
         pieces: 0,
         weight: 0,
@@ -2513,6 +2770,13 @@ export class LocalRepository implements IRepository {
         returnedWeightKg: 0,
         returnedCount: 0,
       };
+      dailyMap.set(d, prev);
+      return prev;
+    };
+    const inRange = (d: string) => (!dateRange?.from || d >= dateRange.from) && (!dateRange?.to || d <= dateRange.to);
+
+    for (const p of intakeParcels) {
+      const prev = dayOf(p.received_at ? p.received_at.split('T')[0] : getTodayIsoDate());
 
       prev.pieces += p.total_qty || 0;
       prev.weight += p.total_weight_kg || 0;
@@ -2532,32 +2796,52 @@ export class LocalRepository implements IRepository {
         prev.returnedPieces += p.total_qty;
         prev.returnedWeightKg += p.total_weight_kg;
         prev.returnedCount += 1;
-      } else {
-        // Delivered: Count pieces delivered
-        if (p.breakdown.delivered_qty > 0 || p.status === 'delivered') {
-          deliveredParcelsCount++;
-          const dQty = p.breakdown.delivered_qty || p.total_qty;
-          deliveredPieces += dQty;
-          let weight = 0;
-          if (p.items && p.items.length > 0) {
-            for (const it of p.items) {
-              const unitW = it.weight_per_piece_kg || (it.qty > 0 ? it.weight_kg / it.qty : 0);
-              weight += (it.delivered_qty || 0) * unitW;
-            }
-          }
-          if (weight === 0 && p.total_qty > 0) {
-            weight = p.total_weight_kg * (dQty / p.total_qty);
-          }
-          deliveredWeightKg += weight;
-
-          prev.deliveredPieces += dQty;
-          prev.deliveredWeightKg += weight;
-          prev.deliveredLotsCount += 1;
-        }
       }
-
-      dailyMap.set(d, prev);
     }
+
+    // Delivered counts on the day the truck was marked Delivered (not the day the parcel was received)
+    const deliveredOn = new Map<string, string>(); // courier id -> YYYY-MM-DD (latest Delivered mark)
+    (await db.status_history.toArray())
+      .filter((h) => h.entity_type === 'courier' && h.to_status === 'delivered')
+      .sort((a, b) => a.changed_at.localeCompare(b.changed_at))
+      .forEach((h) => deliveredOn.set(h.entity_id, h.changed_at.split('T')[0]));
+    const boxTruck = new Map(allBoxes.map((b) => [b.id, b.courier_id || '']));
+    for (const p of allParcels) {
+      if (p.status === 'to_be_returned' || p.status === 'returned') continue;
+      const byDay = new Map<string, { qty: number; kg: number }>();
+      for (const l of p.breakdown.locations) {
+        if (l.status !== 'delivered') continue;
+        const truckId = l.type === 'box' ? boxTruck.get(l.id) || '' : l.id;
+        const d = deliveredOn.get(truckId) || (p.received_at || '').split('T')[0];
+        const e = byDay.get(d) || { qty: 0, kg: 0 };
+        e.qty += l.qty;
+        e.kg += l.weight_kg || 0;
+        byDay.set(d, e);
+      }
+      let counted = false;
+      for (const [d, e] of byDay) {
+        if (!inRange(d)) continue;
+        if (!counted) deliveredParcelsCount++;
+        counted = true;
+        deliveredPieces += e.qty;
+        deliveredWeightKg += e.kg;
+        const day = dayOf(d);
+        day.deliveredPieces += e.qty;
+        day.deliveredWeightKg += e.kg;
+        day.deliveredLotsCount += 1;
+      }
+    }
+
+    // Boxes still in the warehouse count in stock at their box weight (scale reading if weighed, else items' kg)
+    const warehouseBoxes = allBoxes.filter((b) => !b.courier_id);
+    storedWeightKg += warehouseBoxes.reduce((n, b) => n + b.total_weight_kg, 0);
+    // Live trucks carry the same box weights, so In transit matches the truck pages
+    inTransitWeightKg = allCouriers.filter((c) => c.status === 'in_transit' || c.status === 'in_ygn').reduce((n, c) => n + c.total_weight_kg, 0);
+    // Carton kg on top of the items, for weighed boxes that are still live (warehouse or a truck not yet delivered)
+    const liveTruckIds = new Set(allCouriers.filter((c) => c.status !== 'delivered').map((c) => c.id));
+    const packingWeightKg = allBoxes
+      .filter((b) => b.weight_kg != null && b.weight_kg > 0 && (!b.courier_id || liveTruckIds.has(b.courier_id)))
+      .reduce((n, b) => n + (b.total_weight_kg - b.contents_weight_kg), 0);
 
     const inTransitBoxesCount = allBoxes.filter((b) => b.status === 'in_transit' || b.status === 'in_ygn').length;
     const activeCouriers = allCouriers.filter(
@@ -2618,6 +2902,8 @@ export class LocalRepository implements IRepository {
       storedParcelsCount,
       storedPieces,
       storedWeightKg: Number(storedWeightKg.toFixed(2)),
+      storedBoxesCount: warehouseBoxes.filter((b) => b.items.length > 0).length,
+      packingWeightKg: Number(packingWeightKg.toFixed(2)),
       inTransitParcelsCount,
       inTransitBoxesCount,
       inTransitWeightKg: Number(inTransitWeightKg.toFixed(2)),
@@ -2640,53 +2926,81 @@ export class LocalRepository implements IRepository {
   // ----------------------------------------------------
   // Database Seeding & Reset
   // ----------------------------------------------------
-  async seedInitialData(force = false): Promise<void> {
-    const userCount = await db.staff_users.count();
-    if (userCount > 0 && !force) {
-      return;
-    }
-
-    await db.transaction(
-      'rw',
-      [
-        db.customers,
-        db.customer_sub_names,
-        db.parcels,
-        db.parcel_items,
-        db.parcel_photos,
-        db.boxes,
-        db.box_items,
-        db.couriers,
-        db.courier_loose_items,
-        db.status_history,
-        db.staff_users,
-      ],
-      async () => {
-        if (force) {
-          await db.customers.clear();
-          await db.customer_sub_names.clear();
-          await db.parcels.clear();
-          await db.parcel_items.clear();
-          await db.parcel_photos.clear();
-          await db.boxes.clear();
-          await db.box_items.clear();
-          await db.couriers.clear();
-          await db.courier_loose_items.clear();
-          await db.status_history.clear();
-          await db.staff_users.clear();
+  /**
+   * LOCAL DEMO ONLY: attach the photos named in seedData (files in /public/demo-photos/items).
+   * Each photo shows the item the package holds. Runs once, after the demo data is loaded.
+   */
+  private async seedDemoPhotos(): Promise<void> {
+    if (typeof window === 'undefined' || typeof fetch === 'undefined') return;
+    const names = new Set<string>([
+      ...PHOTO_PLAN.flatMap((p) => p.photos),
+      ...BOX_PHOTO_PLAN.flatMap((p) => p.photos),
+      ...COURIER_PHOTO_PLAN.flatMap((p) => p.photos),
+    ]);
+    const files = new Map<string, { blob: Blob; thumb: Blob }>();
+    await Promise.all(
+      [...names].map(async (name) => {
+        try {
+          const [full, thumb] = await Promise.all(
+            [`/demo-photos/items/${name}.jpg`, `/demo-photos/items/${name}-thumb.jpg`].map(async (url) => {
+              const r = await fetch(url);
+              if (!r.ok) throw new Error(url);
+              return r.blob();
+            })
+          );
+          files.set(name, { blob: full, thumb });
+        } catch {
+          // A missing demo photo is skipped
         }
-
-        // Only seed necessary staff users for auth
-        await db.staff_users.bulkAdd(SEED_USERS);
-
-        // Seed other items (clean empty arrays)
-        if (SEED_CUSTOMERS.length > 0) await db.customers.bulkAdd(SEED_CUSTOMERS);
-        if (SEED_SUB_NAMES.length > 0) await db.customer_sub_names.bulkAdd(SEED_SUB_NAMES);
-        if (SEED_BOXES.length > 0) await db.boxes.bulkAdd(SEED_BOXES);
-        if (SEED_COURIERS.length > 0) await db.couriers.bulkAdd(SEED_COURIERS);
-        if (SEED_PARCELS.length > 0) await db.parcels.bulkAdd(SEED_PARCELS);
-      }
+      })
     );
+    const pick = (name: string) => files.get(name);
+    const parcelRows: ParcelPhoto[] = [];
+    for (const plan of PHOTO_PLAN) {
+      plan.photos.forEach((name, k) => {
+        const f = pick(name);
+        if (f) parcelRows.push({ id: crypto.randomUUID(), parcel_id: plan.parcel_id, parcel_item_id: plan.parcel_item_id, content_id: plan.content_ids[k] ?? null, blob: f.blob, thumbnail_blob: f.thumb, created_at: plan.at });
+      });
+    }
+    const boxRows = BOX_PHOTO_PLAN.flatMap((plan) =>
+      plan.photos.map(pick).filter(Boolean).map((f) => ({ id: crypto.randomUUID(), box_id: plan.box_id, blob: f!.blob, created_at: plan.at }))
+    );
+    const courierRows = COURIER_PHOTO_PLAN.flatMap((plan) =>
+      plan.photos.map(pick).filter(Boolean).map((f) => ({ id: crypto.randomUUID(), courier_id: plan.courier_id, blob: f!.blob, created_at: plan.at }))
+    );
+    await db.parcel_photos.bulkAdd(parcelRows);
+    await db.box_photos.bulkAdd(boxRows);
+    await db.courier_photos.bulkAdd(courierRows);
+  }
+
+  /**
+   * LOCAL DEMO ONLY: load the demo data on first start, and again whenever DEMO_SEED_VERSION
+   * changes (so everyone testing sees the same, current set). `force` reloads it now.
+   */
+  async seedInitialData(force = false): Promise<void> {
+    const VERSION_KEY = 'sk_cargo_demo_seed_version';
+    const stored = typeof window !== 'undefined' ? window.localStorage?.getItem(VERSION_KEY) : DEMO_SEED_VERSION;
+    if (!force && stored === DEMO_SEED_VERSION && (await db.staff_users.count()) > 0) return;
+
+    const tables = [
+      db.customers, db.customer_sub_names, db.parcels, db.parcel_items, db.parcel_photos, db.boxes, db.box_items,
+      db.box_photos, db.couriers, db.courier_loose_items, db.courier_photos, db.status_history, db.staff_users,
+    ];
+    await db.transaction('rw', tables, async () => {
+      for (const t of tables) await t.clear();
+      await db.staff_users.bulkAdd(SEED_USERS);
+      await db.customers.bulkAdd(SEED_CUSTOMERS);
+      await db.customer_sub_names.bulkAdd(SEED_SUB_NAMES);
+      await db.couriers.bulkAdd(SEED_COURIERS);
+      await db.boxes.bulkAdd(SEED_BOXES);
+      await db.parcels.bulkAdd(SEED_PARCELS);
+      await db.parcel_items.bulkAdd(ITEMS);
+      await db.box_items.bulkAdd(LINKS);
+      await db.courier_loose_items.bulkAdd(LOOSE);
+      await db.status_history.bulkAdd(HISTORY);
+    });
+    await this.seedDemoPhotos();
+    if (typeof window !== 'undefined') window.localStorage?.setItem(VERSION_KEY, DEMO_SEED_VERSION);
   }
 
   async resetDatabase(): Promise<void> {

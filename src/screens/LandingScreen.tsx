@@ -16,6 +16,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { landingStrings } from '../strings/landingStrings';
 import '../styles/landing.css';
+import { setLang as setAppLang } from '../i18n';
 
 // Reusable 3D Stage with SK Cargo Truck & Orbiting Parcels
 const Hero3DStage: React.FC<{
@@ -115,6 +116,7 @@ export const LandingScreen: React.FC = () => {
   // Update HTML lang attribute and localStorage
   const handleLangChange = (newLang: 'en' | 'my') => {
     setLang(newLang);
+    setAppLang(newLang); // the staff app follows the same choice
     try {
       localStorage.setItem('sk_landing_lang', newLang);
     } catch { }

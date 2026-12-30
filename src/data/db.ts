@@ -14,6 +14,7 @@ import {
   StatusHistory,
   StaffUser,
 } from '../types';
+import { migrateLegacyItem, migrateLegacyLink } from './packageModel';
 
 export class SKCargoDatabase extends Dexie {
   customers!: EntityTable<Customer, 'id'>;
@@ -31,7 +32,7 @@ export class SKCargoDatabase extends Dexie {
   staff_users!: EntityTable<StaffUser, 'id'>;
 
   constructor() {
-    super('SKCargoDB');
+    super('SKCargoUIDemoDB-v3');
 
     this.version(4).stores({
       customers: 'id, code, name, phone, created_at',
@@ -51,6 +52,33 @@ export class SKCargoDatabase extends Dexie {
       box_photos: 'id, box_id, created_at',
       courier_photos: 'id, courier_id, created_at',
     });
+
+    // v6: packages hold optional item lines; boxes/trucks can hold part of an item line.
+    // Converts data saved the old way (qty × kg per piece) in place.
+    this.version(6)
+      .stores({})
+      .upgrade(async (tx) => {
+        const items = (await tx.table('parcel_items').toArray()) as ParcelItem[];
+        const byId = new Map<string, { oldQty: number; item: ParcelItem }>();
+        for (const it of items) {
+          const migrated = migrateLegacyItem(it);
+          byId.set(it.id, { oldQty: Math.max(1, it.qty || 1), item: migrated });
+          if (migrated !== it) await tx.table('parcel_items').put(migrated);
+        }
+        for (const name of ['box_items', 'courier_loose_items'] as const) {
+          await tx.table(name).toCollection().modify((link: BoxItem) => {
+            const m = byId.get(link.parcel_item_id);
+            if (!m) return;
+            Object.assign(link, migrateLegacyLink(link, m.oldQty, m.item));
+          });
+        }
+        await tx.table('parcels').toCollection().modify((p: Parcel) => {
+          const own = items.filter((it) => it.parcel_id === p.id);
+          if (!own.length) return;
+          p.total_qty = own.length;
+          p.total_weight_kg = Math.round(own.reduce((s, it) => s + (byId.get(it.id)?.item.weight_kg || 0), 0) * 100) / 100;
+        });
+      });
   }
 }
 

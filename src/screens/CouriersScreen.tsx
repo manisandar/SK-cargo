@@ -1,18 +1,21 @@
 import { logDevError } from '../utils/logger';
+import { linkPhotos } from '../utils/linkPhotos';
+import { PhotoInput, type PhotoInputHandle } from '../components/PhotoInput';
 import {
+  AlertCircle,
   ArrowLeft,
   Boxes,
-  Calendar,
   Camera,
   Check,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  Edit2,
-  Layers,
+  ImageOff,
   Loader2,
+  ChevronRight,
+  ChevronUp,
+  FileText,
+  Lock,
   MapPin,
-  PackageSearch,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -21,20 +24,27 @@ import {
   Truck,
   X,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
-import { LoadMoreBar } from '../components/LoadMoreBar';
+import { DateNavigator } from '../components/DateNavigator';
+import { CheckButton, PackagePickRows, availablePackages, usePackPicker } from '../components/PickList';
+import { StatusTag, STATUS_STYLE, getCourierStatus, checkpointName } from '../components/StatusTag';
+import { fieldBorder, fieldInput, fieldLabel, RequiredMark } from '../components/PackageCard';
 import { useAuth } from '../context/AuthContext';
 import { useDialog } from '../context/DialogContext';
 import { useDateFilter } from '../context/DateFilterContext';
-import { BoxWithDetails, CourierTabCounts, CourierWithDetails, PaginatedCouriersResult, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
+import { BoxWithDetails, CourierTabCounts, CourierWithDetails, PaginatedCouriersResult, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
-import { CourierStatus } from '../types';
-import { formatDisplayDate, formatLocalDate } from '../utils/date';
+import { CourierStatus, CourierCheckpoint, COURIER_CHECKPOINTS } from '../types';
+import { formatDisplayDate } from '../utils/date';
+import { formatKg, formatPkgs, formatPkgsAndItems, formatShortDate, packageLabel } from '../utils/format';
 import { compressPhoto } from '../utils/imageCompression';
 import { dataQueryCache, getCouriersPageCacheKey } from '../utils/inMemoryCache';
 
+const C = strings.couriers;
 const PAGE_SIZE = 15;
+const MAX_TRUCK_PHOTOS = 10;
 
 const EMPTY_COURIER_COUNTS: CourierTabCounts = {
   all: 0,
@@ -51,7 +61,7 @@ export const CouriersScreen: React.FC = () => {
   const isAdmin = user?.role === 'admin';
 
   // Sticky Date Bar from Context
-  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
+  const { selectedDate, setSelectedDate, todayIso } = useDateFilter();
 
   // Seed initial state synchronously from SWR cache (0ms instant tab return!)
   const initialPeek = dataQueryCache.peek<PaginatedCouriersResult>(
@@ -69,7 +79,6 @@ export const CouriersScreen: React.FC = () => {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | CourierStatus>('all');
 
-  const dateInputRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
   const loadedCountRef = useRef(0);
   loadedCountRef.current = couriers.length;
@@ -108,6 +117,8 @@ export const CouriersScreen: React.FC = () => {
   const [selectedDispatchDate, setSelectedDispatchDate] = useState<string>(todayIso);
   const [isDispatching, setIsDispatching] = useState(false);
   const [updatingStatusTarget, setUpdatingStatusTarget] = useState<CourierStatus | null>(null);
+  const [savingCheckpoint, setSavingCheckpoint] = useState(false);
+  const [borderMenuOpen, setBorderMenuOpen] = useState(false);
 
   // Manage Modal View State: 'details' | 'load_box' | 'load_parcel'
   const [modalView, setModalView] = useState<'details' | 'load_box' | 'load_parcel'>('details');
@@ -132,36 +143,54 @@ export const CouriersScreen: React.FC = () => {
   const [parcelPickerOffset, setParcelPickerOffset] = useState(0);
   const [parcelPickerSearch, setParcelPickerSearch] = useState('');
   const parcelPickerReqIdRef = useRef(0);
-  const [looseQtyMap, setLooseQtyMap] = useState<Record<string, string>>({});
   const [loadingCargoId, setLoadingCargoId] = useState<string | null>(null);
   const [unloadingCargoId, setUnloadingCargoId] = useState<string | null>(null);
-  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flash = (msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 2500);
+  };
+  // Ticked items in the load pickers (kept while searching)
+  const [selectedBoxIds, setSelectedBoxIds] = useState<Record<string, BoxWithDetails>>({});
+  const loosePicker = usePackPicker();
+  const [loadProgress, setLoadProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Courier / Truck Photos upload (ONLY editable while truck is in Loading / draft status)
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
-  const courierFileInputRef = useRef<HTMLInputElement>(null);
+  const courierFileInputRef = useRef<PhotoInputHandle>(null);
   const isCourierPhotoEditable = Boolean(activeCourier && activeCourier.status === 'draft');
 
   const handleUploadCourierPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      await showAlert('Photos can only be added while the courier truck is in Loading (draft) status.', {
-        title: 'Photos Locked',
+      await showAlert(C.photosLocked, {
+        title: C.photosLockedTitle,
         tone: 'warning',
       });
+      if (courierFileInputRef.current) courierFileInputRef.current.value = '';
+      return;
+    }
+    const room = MAX_TRUCK_PHOTOS - (activeCourier.photos || []).length;
+    if (room <= 0) {
+      await showAlert(C.truckPhotoLimit(MAX_TRUCK_PHOTOS), { title: C.truckPhotos, tone: 'warning' });
       if (courierFileInputRef.current) courierFileInputRef.current.value = '';
       return;
     }
     try {
       setIsUploadingPhoto(true);
       const blobs: Blob[] = [];
-      for (let i = 0; i < files.length; i++) {
+      for (let i = 0; i < Math.min(files.length, room); i++) {
         const compressed = await compressPhoto(files[i]);
         blobs.push(compressed);
       }
       const updated = await repository.addCourierPhotos(activeCourier.id, blobs);
       setActiveCourier(updated);
+      if (files.length > room) {
+        void showAlert(C.truckPhotoLimit(MAX_TRUCK_PHOTOS), { title: C.truckPhotos, tone: 'warning' });
+      }
       setCouriers((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
       dataQueryCache.patchEntries<PaginatedCouriersResult>('couriers', (cached) =>
         cached && Array.isArray(cached.items)
@@ -170,8 +199,8 @@ export const CouriersScreen: React.FC = () => {
       );
     } catch (err: unknown) {
       logDevError('Failed to upload truck photo:', err);
-      const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
-      await showAlert(msg, { title: 'Photo Upload Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setIsUploadingPhoto(false);
       if (courierFileInputRef.current) courierFileInputRef.current.value = '';
@@ -181,8 +210,8 @@ export const CouriersScreen: React.FC = () => {
   const handleDeleteCourierPhoto = async (photoId: string) => {
     if (!activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      await showAlert('Photos can only be deleted while the courier truck is in Loading (draft) status.', {
-        title: 'Photos Locked',
+      await showAlert(C.photosLocked, {
+        title: C.photosLockedTitle,
         tone: 'warning',
       });
       return;
@@ -202,8 +231,8 @@ export const CouriersScreen: React.FC = () => {
       );
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
-      const msg = err instanceof Error ? err.message : 'Failed to delete photo.';
-      await showAlert(msg, { title: 'Delete Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     }
   };
 
@@ -343,7 +372,7 @@ export const CouriersScreen: React.FC = () => {
   const handleCreateCourier = async () => {
     const trimmedTruck = newTruckNo.trim();
     if (!trimmedTruck) {
-      setCreateError('Please enter a truck number or vehicle identifier.');
+      setCreateError(C.truckRequired);
       return;
     }
 
@@ -383,7 +412,7 @@ export const CouriersScreen: React.FC = () => {
     if (!activeCourier) return;
     const trimmed = editedTruckNo.trim();
     if (!trimmed) {
-      await showAlert('Please enter a valid truck number.', { title: 'Invalid Truck Number', tone: 'warning' });
+      await showAlert(C.truckRequired, { title: C.truckNo, tone: 'warning' });
       return;
     }
     setIsSavingTruckNo(true);
@@ -393,11 +422,10 @@ export const CouriersScreen: React.FC = () => {
       setActiveCourier((prev) => (prev ? { ...prev, truck_no: trimmed } : prev));
       setCouriers((prev) => prev.map((c) => (c.id === activeCourier.id ? { ...c, truck_no: trimmed } : c)));
       setIsEditingTruckNo(false);
-      setActionSuccess(`Updated truck number to "${trimmed}"`);
-      setTimeout(() => setActionSuccess(null), 3000);
+      flash(C.toastTruckSaved);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update truck number';
-      await showAlert(msg, { title: 'Update Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setIsSavingTruckNo(false);
     }
@@ -407,16 +435,13 @@ export const CouriersScreen: React.FC = () => {
   const handleDeleteCourierRun = async () => {
     if (!activeCourier) return;
     if (activeCourier.status !== 'draft') {
-      await showAlert('Cannot delete courier while in transit, in YGN, or delivered.', {
-        title: 'Cannot Delete Courier',
+      await showAlert(C.cannotDelete, {
+        title: C.cannotDeleteTitle,
         tone: 'warning',
       });
       return;
     }
-    const confirmed = await showConfirm(
-      `Are you sure you want to delete courier truck "${activeCourier.truck_no}"? Any loaded boxes and loose cargo will return to warehouse storage.`,
-      { title: 'Delete Truck Run', tone: 'danger', confirmText: 'Delete' }
-    );
+    const confirmed = await showConfirm(C.deleteMsg, { title: C.deleteTitle, tone: 'danger', confirmText: C.deleteTruck });
     if (!confirmed) {
       return;
     }
@@ -426,11 +451,10 @@ export const CouriersScreen: React.FC = () => {
       await repository.deleteCourier(activeCourier.id, userId);
       setSelectedCourierId(null);
       await loadCouriers();
-      setActionSuccess(`Deleted truck run "${deletedTruckNo}"`);
-      setTimeout(() => setActionSuccess(null), 3000);
+      flash(C.toastDeleted(deletedTruckNo));
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete courier';
-      await showAlert(msg, { title: 'Delete Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     }
   };
 
@@ -481,23 +505,39 @@ export const CouriersScreen: React.FC = () => {
   // Switch to Load Boxes View
   const handleOpenLoadBoxView = () => {
     setBoxPickerSearch('');
+    setSelectedBoxIds({});
     setModalView('load_box');
   };
 
-  // Execute loading box
-  const handleLoadBox = async (boxId: string) => {
-    if (!activeCourier || loadingCargoId) return;
-    setLoadingCargoId(boxId);
+  // Load every ticked box, one after another
+  const handleLoadSelectedBoxes = async () => {
+    const list = Object.values(selectedBoxIds);
+    if (!activeCourier || loadProgress || list.length === 0) return;
+    const userId = user?.id || crypto.randomUUID();
+    let done = 0;
+    setLoadProgress({ done, total: list.length });
     try {
-      const userId = user?.id || crypto.randomUUID();
-      await repository.addBoxToCourier(activeCourier.id, boxId, userId);
+      for (const b of list) {
+        setLoadingCargoId(b.id);
+        await repository.addBoxToCourier(activeCourier.id, b.id, userId);
+        done += 1;
+        setLoadProgress({ done, total: list.length });
+        setSelectedBoxIds((prev) => {
+          const next = { ...prev };
+          delete next[b.id];
+          return next;
+        });
+      }
       await loadCourierDetails(activeCourier.id);
       setModalView('details');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to load box';
-      await showAlert(msg, { title: 'Load Box Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await loadCourierDetails(activeCourier.id);
+      void fetchAvailableBoxes({ offset: 0, append: false, query: boxPickerSearch });
+      await showAlert(done > 0 ? `${C.loadedSome(done, list.length)} ${msg}` : msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setLoadingCargoId(null);
+      setLoadProgress(null);
     }
   };
 
@@ -510,8 +550,8 @@ export const CouriersScreen: React.FC = () => {
       await repository.removeBoxFromCourier(activeCourier.id, boxId, userId);
       await loadCourierDetails(activeCourier.id);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to remove box';
-      await showAlert(msg, { title: 'Unload Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setUnloadingCargoId(null);
     }
@@ -542,17 +582,6 @@ export const CouriersScreen: React.FC = () => {
         setParcelPickerTotal(res.total);
         setParcelPickerOffset(offset + res.items.length);
 
-        setLooseQtyMap((prev) => {
-          const next = append ? { ...prev } : {};
-          available.forEach((p) => {
-            p.items.forEach((it) => {
-              if (it.stored_qty > 0 && next[it.id] === undefined) {
-                next[it.id] = String(it.stored_qty);
-              }
-            });
-          });
-          return next;
-        });
       } catch (err) {
         logDevError('Failed to load loose parcels:', err);
       } finally {
@@ -576,34 +605,40 @@ export const CouriersScreen: React.FC = () => {
   // Switch to Load Loose Parcels View
   const handleOpenLoadParcelView = () => {
     setParcelPickerSearch('');
+    loosePicker.clear();
     setModalView('load_parcel');
   };
 
-  // Execute load loose parcel item
-  const handleLoadLooseParcel = async (parcel: ParcelWithDetails, item: ParcelItemWithDetails) => {
-    if (!activeCourier || loadingCargoId) return;
-    const rawQty = looseQtyMap[item.id];
-    const parsedQty = rawQty === undefined || rawQty.trim() === '' ? item.stored_qty : parseInt(rawQty, 10);
-    const qtyToLoad = Number.isNaN(parsedQty) ? 0 : parsedQty;
-    if (qtyToLoad <= 0 || qtyToLoad > item.stored_qty) {
-      await showAlert(`Please enter a quantity between 1 and ${item.stored_qty}.`, {
-        title: 'Invalid Quantity',
-        tone: 'warning',
-      });
+  // Load every ticked package, one after another
+  const handleLoadSelectedLoose = async () => {
+    const list = loosePicker.list;
+    if (!activeCourier || loadProgress || list.length === 0) return;
+    const bad = loosePicker.firstInvalid;
+    if (bad) {
+      await showAlert(C.invalidQty(loosePicker.maxFor(bad)), { title: C.invalidQtyTitle, tone: 'warning' });
       return;
     }
-
-    setLoadingCargoId(item.id);
+    const userId = user?.id || crypto.randomUUID();
+    let done = 0;
+    setLoadProgress({ done, total: list.length });
     try {
-      const userId = user?.id || crypto.randomUUID();
-      await repository.addLooseParcelItemPiecesToCourier(activeCourier.id, parcel.id, item.id, qtyToLoad, userId);
+      for (const sel of list) {
+        setLoadingCargoId(sel.item.id);
+        await repository.addLooseParcelItemPiecesToCourier(activeCourier.id, sel.parcel.id, sel.item.id, loosePicker.qtyFor(sel), userId, sel.contentId);
+        done += 1;
+        setLoadProgress({ done, total: list.length });
+        loosePicker.remove(sel.key);
+      }
       await loadCourierDetails(activeCourier.id);
       setModalView('details');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to load parcel';
-      await showAlert(msg, { title: 'Load Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await loadCourierDetails(activeCourier.id);
+      void fetchAvailableParcels({ offset: 0, append: false, query: parcelPickerSearch });
+      await showAlert(done > 0 ? `${C.loadedSome(done, list.length)} ${msg}` : msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setLoadingCargoId(null);
+      setLoadProgress(null);
     }
   };
 
@@ -616,8 +651,8 @@ export const CouriersScreen: React.FC = () => {
       await repository.removeLooseParcelItemPiecesFromCourier(activeCourier.id, itemId, userId);
       await loadCourierDetails(activeCourier.id);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to remove parcel';
-      await showAlert(msg, { title: 'Unload Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setUnloadingCargoId(null);
     }
@@ -652,12 +687,11 @@ export const CouriersScreen: React.FC = () => {
       }
       setCouriers((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       setDispatchTargetCourier(null);
-      setActionSuccess(`Truck ${targetTruckNo} dispatched (${formatLocalDate(chosenDate)})`);
-      setTimeout(() => setActionSuccess(null), 3000);
+      flash(C.toastDispatched(targetTruckNo));
       void loadCouriers();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to dispatch truck';
-      await showAlert(msg, { title: 'Dispatch Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setIsDispatching(false);
     }
@@ -683,49 +717,21 @@ export const CouriersScreen: React.FC = () => {
           : toStatus === 'in_ygn'
           ? strings.couriers.onlyAdminCanInYgn
           : strings.couriers.onlyAdminCanRevertAdminStatus;
-      await showAlert(msg, { title: 'Admin Required', tone: 'warning' });
+      await showAlert(msg, { title: C.adminRequiredTitle, tone: 'warning' });
       return;
     }
 
-    if (toStatus === 'in_ygn' && fromStatus === 'in_transit') {
-      const confirmMsg = `Mark truck ${activeCourier.truck_no} (${activeCourier.courier_code}) as IN YGN?\n\nCargo has arrived at the Yangon hub and is ready for final delivery.`;
-      const confirmed = await showConfirm(confirmMsg, {
-        title: 'Mark Arrived in YGN',
-        tone: 'info',
-        confirmText: 'Mark In YGN',
-      });
-      if (!confirmed) return;
-    } else if (toStatus === 'in_ygn' && fromStatus === 'delivered') {
-      const confirmMsg = `Revert truck ${activeCourier.truck_no} back to IN YGN?\n\nThis will change all cargo contents from Delivered back to In YGN.`;
-      const confirmed = await showConfirm(confirmMsg, {
-        title: 'Revert to In YGN',
-        tone: 'warning',
-        confirmText: 'Revert to In YGN',
-      });
-      if (!confirmed) return;
-    } else if (toStatus === 'delivered') {
-      const confirmMsg = `Mark truck ${activeCourier.truck_no} (${activeCourier.courier_code}) as DELIVERED?\n\nThis will mark all ${activeCourier.total_pieces_count || 0} cargo pieces on this truck as Delivered.`;
-      const confirmed = await showConfirm(confirmMsg, {
-        title: 'Mark Truck Delivered',
-        tone: 'info',
-        confirmText: 'Mark Delivered',
-      });
-      if (!confirmed) return;
-    } else if (toStatus === 'in_transit' && (fromStatus === 'in_ygn' || fromStatus === 'delivered')) {
-      const confirmMsg = `Revert truck ${activeCourier.truck_no} back to IN TRANSIT?\n\nThis will restore the truck and cargo back to In Transit status.`;
-      const confirmed = await showConfirm(confirmMsg, {
-        title: 'Revert to In Transit',
-        tone: 'warning',
-        confirmText: 'Revert',
-      });
-      if (!confirmed) return;
-    } else if (toStatus === 'draft') {
-      const confirmMsg = `Revert truck ${activeCourier.truck_no} back to LOADING (Draft)?\n\nThis will allow adding or removing cargo again.`;
-      const confirmed = await showConfirm(confirmMsg, {
-        title: 'Revert to Loading',
-        tone: 'warning',
-        confirmText: 'Revert to Loading',
-      });
+    const confirmFor: Partial<Record<string, [string, string, 'info' | 'warning', string]>> = {
+      'in_transit>in_ygn': [C.confirmInYgnTitle, C.confirmInYgnMsg(activeCourier.truck_no), 'info', C.markInYgn],
+      'in_ygn>delivered': [C.confirmDeliveredTitle, C.confirmDeliveredMsg(activeCourier.total_pieces_count || 0), 'info', C.markDelivered],
+      'delivered>in_ygn': [C.confirmBackTitle, C.confirmBackToYgn, 'warning', C.backToInYgn],
+      'in_ygn>in_transit': [C.confirmBackTitle, C.confirmBackToTransit, 'warning', C.backToTransit],
+      'delivered>in_transit': [C.confirmBackTitle, C.confirmBackToTransit, 'warning', C.backToTransit],
+      'in_transit>draft': [C.confirmBackTitle, C.confirmBackToLoading, 'warning', C.backToLoading],
+    };
+    const ask = confirmFor[`${fromStatus}>${toStatus}`];
+    if (ask) {
+      const confirmed = await showConfirm(ask[1], { title: ask[0], tone: ask[2], confirmText: ask[3] });
       if (!confirmed) return;
     }
 
@@ -735,1248 +741,889 @@ export const CouriersScreen: React.FC = () => {
       const updated = await repository.updateCourierStatus(activeCourier.id, toStatus, userId);
       setActiveCourier(updated);
       setCouriers((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-      setActionSuccess(`Courier status updated to ${strings.statuses[toStatus] || toStatus}`);
-      setTimeout(() => setActionSuccess(null), 3000);
+      flash(C.toastStatus(getCourierStatus(toStatus).label));
       void loadCouriers();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to update courier status';
-      await showAlert(msg, { title: 'Status Update Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : C.failedGeneric;
+      await showAlert(msg, { title: C.failedTitle, tone: 'danger' });
     } finally {
       setUpdatingStatusTarget(null);
     }
   };
 
-  const getStatusBadge = (status: CourierStatus) => {
-    switch (status) {
-      case 'draft':
-        return 'bg-amber-50 text-[#ED7D24] border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-900/50';
-      case 'in_transit':
-        return 'bg-blue-50 text-[#1E75BB] border-blue-200 dark:bg-blue-950/40 dark:text-blue-400 dark:border-blue-900/50';
-      case 'in_ygn':
-        return 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900/50';
-      case 'delivered':
-        return 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900/50';
-      default:
-        return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+  /** In-transit truck reached a border town (staff and admin). */
+  const handleSetCheckpoint = async (cp: CourierCheckpoint | null) => {
+    if (!activeCourier || savingCheckpoint) return;
+    setSavingCheckpoint(true);
+    try {
+      const updated = await repository.setCourierCheckpoint(activeCourier.id, cp, user?.id || crypto.randomUUID());
+      setActiveCourier(updated);
+      setCouriers((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      if (cp) flash(C.toastReached(checkpointName(cp)));
+    } catch (err: unknown) {
+      await showAlert(err instanceof Error ? err.message : C.failedGeneric, { title: C.failedTitle, tone: 'danger' });
+    } finally {
+      setSavingCheckpoint(false);
     }
   };
 
-  return (
-    <div className="p-3 sm:p-5 lg:p-8 space-y-2.5 sm:space-y-3.5 max-w-7xl mx-auto w-full">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <h2 className="text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-2">
-            <Truck className="w-6 h-6 text-[#1E75BB] dark:text-[#2D8AD1]" />
-            <span>{strings.couriers.title}</span>
-            {isSyncing && (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 dark:text-slate-500" aria-label="Syncing" />
+  // ---------------------------------------------------------------------------
+  // Render helpers
+  // ---------------------------------------------------------------------------
+
+  const isAllDates = selectedDate === 'all';
+  const status = activeCourier ? getCourierStatus(activeCourier.status, activeCourier.checkpoint) : null;
+  const isDraft = activeCourier?.status === 'draft';
+  const photoCount = (activeCourier?.photos || []).length;
+
+  // Every photo of the open truck: truck photos (deletable while loading), then box and loose cargo photos.
+  const activePhotos: LightboxPhoto[] = useMemo(() => {
+    if (!activeCourier) return [];
+    const truck = activeCourier.truck_no || activeCourier.courier_code;
+    return [
+      ...(activeCourier.photos || []).map((cp, i) => ({
+        id: isCourierPhotoEditable ? cp.id : undefined,
+        url: cp.url,
+        title: truck,
+        subtitle: `${C.truckPhotos} · ${i + 1}`,
+      })),
+      ...(activeCourier.boxes || []).flatMap((b) =>
+        (b.photos || []).map((bp, i) => ({ id: undefined, url: bp.url, title: b.box_code, subtitle: `${truck} · ${i + 1}` }))
+      ),
+      ...(activeCourier.loose_items || []).flatMap((li) => {
+        const { photos } = linkPhotos(li.item, li.content?.id);
+        return photos.map((ph) => ({
+          id: undefined,
+          url: ph.url,
+          title: li.parcel?.customer?.name || li.parcel?.parcel_code || truck,
+          subtitle: `${li.parcel?.parcel_code} · ${packageLabel(li.item)}`,
+        }));
+      }),
+    ];
+  }, [activeCourier, isCourierPhotoEditable]);
+
+  const closeSheet = () => {
+    setSelectedCourierId(null);
+    setIsEditingTruckNo(false);
+  };
+
+  // Esc: closes the top-most layer
+  useEffect(() => {
+    if (isLightboxOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      // a confirm/alert (native <dialog>) on top handles its own Esc
+      if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+      if (dispatchTargetCourier) return !isDispatching && setDispatchTargetCourier(null);
+      if (isCreateModalOpen) return !isCreating && setIsCreateModalOpen(false);
+      if (!selectedCourierId) return;
+      if (isEditingTruckNo) return setIsEditingTruckNo(false);
+      if (modalView !== 'details') return setModalView('details');
+      closeSheet();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  });
+
+  // Infinite scroll
+  const loadMoreRef = useRef(handleLoadMore);
+  loadMoreRef.current = handleLoadMore;
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const sentinelRef = useCallback((el: HTMLDivElement | null) => {
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+    if (!el) return;
+    observerRef.current = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadMoreRef.current();
+    }, { rootMargin: '400px 0px' });
+    observerRef.current.observe(el);
+  }, []);
+  useEffect(() => () => observerRef.current?.disconnect(), []);
+
+  const statusTabs: { id: 'all' | CourierStatus; label: string }[] = [
+    { id: 'all', label: C.tabAll },
+    { id: 'draft', label: C.tabLoading },
+    { id: 'in_transit', label: C.tabInTransit },
+    { id: 'in_ygn', label: C.tabInYgn },
+    { id: 'delivered', label: C.tabDelivered },
+  ];
+
+  const searchBox = (
+    <div className="relative flex-1 md:max-w-md">
+      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+      <input
+        type="search"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        placeholder={C.search}
+        aria-label={C.search}
+        className="w-full h-10 pl-9 pr-9 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-base md:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 [&::-webkit-search-cancel-button]:hidden"
+      />
+      {searchQuery && (
+        <button
+          type="button"
+          onClick={() => setSearchQuery('')}
+          aria-label={C.clearSearch}
+          className="absolute right-1 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      )}
+    </div>
+  );
+
+  const iconBtn =
+    'w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-white transition-colors';
+  const ghostBtn =
+    'h-10 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-[13px] font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-60';
+  const primaryBtn =
+    'ml-auto h-10 px-4 whitespace-nowrap rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-60 text-white text-[13px] font-semibold flex items-center gap-1.5 transition-colors';
+  const sheetFooter =
+    'shrink-0 flex items-center gap-2 px-3 md:px-4 py-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-[max(0.625rem,env(safe-area-inset-bottom))]';
+
+  /** Footer buttons for the truck sheet, by status and role (same rules as before). */
+  const renderActions = () => {
+    if (!activeCourier) return null;
+    const busy = Boolean(updatingStatusTarget);
+    const spin = (s: CourierStatus, Icon: React.ElementType) =>
+      updatingStatusTarget === s ? <Loader2 className="w-4 h-4 animate-spin" /> : <Icon className="w-4 h-4" />;
+    switch (activeCourier.status) {
+      case 'draft':
+        return (
+          <div className={sheetFooter}>
+            <button
+              type="button"
+              onClick={handleDeleteCourierRun}
+              className="h-10 px-3 rounded-lg text-[13px] font-semibold text-red-600 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-950/60 dark:text-red-400 flex items-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-4 h-4" />
+              {C.deleteTruck}
+            </button>
+            <button type="button" onClick={() => handleOpenDispatchModal(activeCourier)} className={primaryBtn}>
+              <Send className="w-4 h-4" />
+              {C.dispatch}
+            </button>
+          </div>
+        );
+      case 'in_transit': {
+        const cp = activeCourier.checkpoint || null;
+        return (
+          <div className={sheetFooter}>
+            {/* Back: from a border town to In Transit, else to Loading */}
+            {cp ? (
+              <button type="button" onClick={() => handleSetCheckpoint(null)} disabled={busy || savingCheckpoint} aria-label={C.backToTransit} className={ghostBtn}>
+                {savingCheckpoint ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
+                <span className="max-sm:sr-only">{C.backToTransit}</span>
+              </button>
+            ) : (
+              <button type="button" onClick={() => handleUpdateStatus('draft')} disabled={busy} aria-label={C.backToLoading} className={ghostBtn}>
+                {spin('draft', RotateCcw)}
+                <span className="max-sm:sr-only">{C.backToLoading}</span>
+              </button>
             )}
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
-            {strings.couriers.subtitle}
+            {cp ? (
+              isAdmin && (
+                <button type="button" onClick={() => handleUpdateStatus('in_ygn')} disabled={busy} className={primaryBtn}>
+                  {spin('in_ygn', MapPin)}
+                  {C.markInYgn}
+                </button>
+              )
+            ) : (
+              // Next step: one of three border towns (any order); Mark In YGN comes after
+              <div className="relative ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setBorderMenuOpen((o) => !o)}
+                  disabled={busy || savingCheckpoint}
+                  aria-haspopup="menu"
+                  aria-expanded={borderMenuOpen}
+                  className={primaryBtn}
+                >
+                  {savingCheckpoint ? <Loader2 className="w-4 h-4 animate-spin" /> : <MapPin className="w-4 h-4" />}
+                  {C.markIn}
+                  <ChevronUp className={`w-4 h-4 transition-transform ${borderMenuOpen ? '' : 'rotate-180'}`} aria-hidden />
+                </button>
+                {borderMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-10" onClick={() => setBorderMenuOpen(false)} aria-hidden />
+                    <div role="menu" className="absolute right-0 bottom-full mb-2 z-20 min-w-[180px] py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg">
+                      {COURIER_CHECKPOINTS.map((place) => (
+                        <button key={place} type="button" role="menuitem" onClick={() => { setBorderMenuOpen(false); void handleSetCheckpoint(place); }}
+                          className="w-full h-11 px-3 text-left text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800">
+                          {checkpointName(place)}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      }
+      case 'in_ygn':
+        return isAdmin ? (
+          <div className={sheetFooter}>
+            <button type="button" onClick={() => handleUpdateStatus('in_transit')} disabled={busy} aria-label={C.backToTransit} className={ghostBtn}>
+              {spin('in_transit', RotateCcw)}
+              <span className="max-sm:sr-only">{C.backToTransit}</span>
+            </button>
+            <button type="button" onClick={() => handleUpdateStatus('delivered')} disabled={busy} className={primaryBtn}>
+              {spin('delivered', CheckCircle2)}
+              {C.markDelivered}
+            </button>
+          </div>
+        ) : null;
+      case 'delivered':
+        return isAdmin ? (
+          <div className={sheetFooter}>
+            <button type="button" onClick={() => handleUpdateStatus('in_ygn')} disabled={busy} className={ghostBtn}>
+              {spin('in_ygn', RotateCcw)}
+              {C.backToInYgn}
+            </button>
+          </div>
+        ) : null;
+      default:
+        return null;
+    }
+  };
+
+  const pickerHeader = (title: string, value: string, setValue: (v: string) => void, placeholder: string) => (
+    <div className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+      <div className="md:hidden mx-auto mt-1.5 h-1 w-8 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden />
+      <div className="flex items-center gap-1 px-1.5 h-12">
+        <button type="button" onClick={() => setModalView('details')} aria-label={C.back} className={`${iconBtn} text-slate-500`}>
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <h2 id="courier-sheet-title" className="flex-1 min-w-0 truncate text-[15px] font-semibold text-slate-900 dark:text-white">
+          {title}
+        </h2>
+        <button type="button" onClick={closeSheet} aria-label={C.close} className={iconBtn}>
+          <X className="w-5 h-5" />
+        </button>
+      </div>
+      <div className="relative px-3 md:px-4 pb-3">
+        <Search className="w-4 h-4 text-slate-400 absolute left-6 md:left-7 top-5 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="search"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={placeholder}
+          aria-label={placeholder}
+          autoFocus
+          className="w-full h-10 pl-9 pr-9 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-base md:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 [&::-webkit-search-cancel-button]:hidden"
+        />
+        {value && (
+          <button
+            type="button"
+            onClick={() => setValue('')}
+            aria-label={C.clearSearch}
+            className="absolute right-4 md:right-5 top-5 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  const pickerFooter = (opts: { count: number; detail: string; hint: string; onClear: () => void; onLoad: () => void }) => (
+    <div className={`${sheetFooter} gap-3`}>
+      <div className="min-w-0 flex-1 text-[13px] tabular-nums">
+        {opts.count === 0 ? (
+          <span className="text-slate-500 dark:text-slate-400">{opts.hint}</span>
+        ) : (
+          <>
+            <div className="font-semibold text-slate-900 dark:text-white">{opts.detail}</div>
+            <button
+              type="button"
+              onClick={opts.onClear}
+              disabled={Boolean(loadProgress)}
+              className="text-xs font-medium text-[#1E75BB] dark:text-[#5AA7E6] hover:underline disabled:opacity-50"
+            >
+              {C.clearSelection}
+            </button>
+          </>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={opts.onLoad}
+        disabled={opts.count === 0 || Boolean(loadProgress)}
+        className="shrink-0 h-10 px-4 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white text-[13px] font-semibold flex items-center gap-1.5 transition-colors"
+      >
+        {loadProgress ? <Loader2 className="w-4 h-4 animate-spin" /> : <Truck className="w-4 h-4" />}
+        {loadProgress ? C.loading(loadProgress.done, loadProgress.total) : C.loadN}
+      </button>
+    </div>
+  );
+
+  const selectedBoxList = Object.values(selectedBoxIds);
+  const selectedLooseList = loosePicker.list;
+
+  return (
+    <div className="font-ui px-3 sm:px-5 lg:px-8 pt-3 lg:pt-6 pb-4 max-w-7xl mx-auto w-full">
+      {/* Page header */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
+            {strings.couriers.title}
+            {isSyncing && <Loader2 className="w-4 h-4 animate-spin text-slate-400" aria-label={strings.ui.syncing} />}
+          </h1>
+          <p className="text-[13px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+            {loading ? '\u00A0' : C.countLabel(totalCount)}
           </p>
         </div>
-
         <button
-          onClick={() => setIsCreateModalOpen(true)}
-          className="px-3.5 py-2 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 min-h-[38px]"
+          type="button"
+          onClick={() => {
+            setCreateError(null);
+            setNewTruckNo('');
+            setIsCreateModalOpen(true);
+          }}
+          className="h-9 px-3.5 shrink-0 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white rounded-lg text-[13px] font-semibold flex items-center gap-1.5 transition-colors"
         >
           <Plus className="w-4 h-4" />
-          <span>{strings.couriers.createCourierButton}</span>
+          {C.newLong}
         </button>
       </div>
 
-      {actionSuccess && (
-        <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 rounded-xl text-xs font-bold flex items-center gap-2 animate-in fade-in">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{actionSuccess}</span>
-        </div>
-      )}
-
-      {/* Sticky Date Navigation Bar - Fixed at top when scrolling */}
-      <div className="sticky top-0 z-20 bg-[#FAF9F6]/95 dark:bg-slate-950/95 backdrop-blur-xs py-1 -mx-3 px-3 sm:-mx-5 sm:px-5 lg:-mx-8 lg:px-8">
-        <div className="bg-white dark:bg-slate-900 p-1 sm:p-1.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs flex items-center justify-between gap-1 w-full select-none transition-colors">
-          <div className="flex items-center gap-1 flex-1 min-w-0">
-            <button
-              type="button"
-              onClick={() => stepDate(-1)}
-              title="Previous Day"
-              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center shrink-0 min-h-[34px] min-w-[34px]"
-            >
-              <ChevronLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            </button>
-
-            <div className="relative flex-1 min-w-0">
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    dateInputRef.current?.showPicker?.();
-                  } catch {
-                    dateInputRef.current?.focus();
-                  }
-                }}
-                title="Click to choose a date"
-                className="w-full px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] sm:text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] flex items-center justify-center gap-1 min-h-[34px] truncate transition-colors"
-              >
-                <Calendar className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
-                <span className="truncate">
-                  {selectedDate === 'all' ? (
-                    strings.parcelsList.allDates
-                  ) : (
-                    <>
-                      <span>{formatDisplayDate(selectedDate)}</span>
-                      {selectedDate === todayIso && (
-                        <span className="ml-1 text-[9px] sm:text-[10px] font-extrabold text-[#ED7D24] bg-amber-50 dark:bg-amber-950/40 px-1 py-0.5 rounded border border-amber-200 dark:border-amber-900/50 shrink-0">
-                          Today
-                        </span>
-                      )}
-                    </>
-                  )}
-                </span>
-              </button>
-
-              <input
-                ref={dateInputRef}
-                type="date"
-                value={selectedDate === 'all' ? '' : selectedDate}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setSelectedDate(e.target.value);
-                  }
-                }}
-                className="sr-only"
-                tabIndex={-1}
-                aria-hidden="true"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => stepDate(1)}
-              title="Next Day"
-              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center shrink-0 min-h-[34px] min-w-[34px]"
-            >
-              <ChevronRight className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setSelectedDate(selectedDate === 'all' ? todayIso : 'all')}
-            className={`px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold border transition-colors shrink-0 min-h-[34px] ${selectedDate === 'all'
-              ? 'bg-[#1E75BB] text-white border-[#1E75BB]'
-              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
-              }`}
-          >
-            {strings.parcelsList.allDates}
-          </button>
-        </div>
+      {/* Phone: date bar pinned; search scrolls away */}
+      <div className="md:hidden sticky top-0 z-20 -mx-3 sm:-mx-5 px-1.5 sm:px-3 mt-3 bg-[#FAF9F6]/95 dark:bg-slate-950/95 backdrop-blur-sm border-b border-slate-200/70 dark:border-slate-800">
+        <DateNavigator />
       </div>
+      <div className="md:hidden mt-3">{searchBox}</div>
 
-      {/* Search Bar & Desktop Status Filter Tabs */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl p-2.5 sm:p-3 border border-slate-200 dark:border-slate-800 shadow-xs space-y-2 transition-colors">
-        <div className="relative">
-          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={strings.couriers.searchPlaceholder}
-            className="w-full pl-9 pr-9 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium text-slate-800 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-[#1E75BB] shadow-xs min-h-[40px] transition-colors"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
+      {/* Desktop: search + date, then status tabs */}
+      <div className="hidden md:block mt-5">
+        <div className="flex items-center justify-between gap-4">
+          {searchBox}
+          <DateNavigator />
         </div>
-
-        {/* Status Filter Tabs (Desktop / Web view only - Hidden on mobile) */}
-        <div className="hidden md:flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5 text-xs select-none">
-          {[
-            { id: 'all', label: strings.couriers.filterAll },
-            { id: 'draft', label: strings.couriers.filterLoading },
-            { id: 'in_transit', label: strings.couriers.filterInTransit },
-            { id: 'in_ygn', label: strings.couriers.filterInYgn },
-            { id: 'delivered', label: strings.couriers.filterDelivered },
-          ].map((tab) => {
+        <div role="tablist" aria-label={strings.ui.filterByStatus} className="flex gap-6 mt-3 border-b border-slate-200 dark:border-slate-800">
+          {statusTabs.map((tab) => {
             const active = statusFilter === tab.id;
             const count = tabCounts[tab.id as keyof CourierTabCounts] ?? 0;
             return (
               <button
                 key={tab.id}
-                onClick={() => setStatusFilter(tab.id as 'all' | CourierStatus)}
-                className={`px-3 py-1.5 rounded-xl font-bold whitespace-nowrap transition-all text-xs flex items-center gap-1.5 ${active
-                  ? 'bg-[#1E75BB] text-white shadow-xs'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                  }`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setStatusFilter(tab.id)}
+                className={`-mb-px py-2 border-b-2 text-[13px] whitespace-nowrap transition-colors ${
+                  active
+                    ? 'border-[#1E75BB] text-[#1E75BB] dark:text-[#5AA7E6] dark:border-[#5AA7E6] font-semibold'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-medium'
+                }`}
               >
-                <span>{tab.label}</span>
-                <span
-                  className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                    active
-                      ? 'bg-white/20 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {count}
-                </span>
+                {tab.label}
+                <span className={`ml-1.5 tabular-nums ${active ? '' : 'text-slate-400 dark:text-slate-500'}`}>{count}</span>
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* Couriers List - Responsive Grid on Laptop */}
-      {loading ? (
-        <div className="p-16 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
-          <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
-          <span>{strings.common.loading}</span>
+      {/* Truck cards */}
+      <div className="mt-2.5 md:mt-3">
+        {loading ? (
+          <CourierCardSkeleton />
+        ) : couriers.length === 0 ? (
+          <div className="px-6 py-16 text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[10px]">
+            <Truck className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
+            <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+              {debouncedSearch
+                ? C.emptySearch(debouncedSearch)
+                : statusFilter !== 'all'
+                ? C.emptyStatus
+                : isAllDates
+                ? C.emptyAllDates
+                : C.emptyForDay(formatDisplayDate(selectedDate))}
+            </p>
+            <div className="mt-4 flex items-center justify-center gap-2">
+              {debouncedSearch ? (
+                <button type="button" onClick={() => setSearchQuery('')} className="h-10 px-4 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800">
+                  {C.clearSearch}
+                </button>
+              ) : (
+                !isAllDates && (
+                  <button type="button" onClick={() => setSelectedDate('all')} className="h-10 px-4 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800">
+                    {C.showAllDates}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+        ) : (
+          <ul className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {couriers.map((c) => (
+              <li key={c.id} className="min-w-0">
+                <CourierCard courier={c} showDate={isAllDates || !!debouncedSearch} onOpen={() => handleOpenCourier(c)} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {!loading && couriers.length > 0 && (
+        <div className="py-5 text-center text-sm text-slate-500 dark:text-slate-400">
+          {hasMore ? (
+            <>
+              <div ref={sentinelRef} />
+              {loadingMore ? (
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {C.loadingMore}
+                </span>
+              ) : (
+                <button type="button" onClick={handleLoadMore} className="h-10 px-4 rounded-lg font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800">
+                  {C.loadMore} ({couriers.length} / {totalCount})
+                </button>
+              )}
+            </>
+          ) : (
+            totalCount > PAGE_SIZE && C.allShown(totalCount)
+          )}
         </div>
-      ) : couriers.length === 0 ? (
-        <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3 transition-colors">
-          <Truck className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto" />
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium max-w-sm mx-auto">
-            {strings.couriers.emptyCouriers}
-          </p>
-          <button
-            onClick={() => setIsCreateModalOpen(true)}
-            className="px-4 py-2 bg-[#1E75BB] text-white rounded-xl text-xs font-bold shadow-xs hover:bg-[#165B94]"
+      )}
+
+      {/* ---------- New truck ---------- */}
+      {isCreateModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 font-ui">
+          <div className="absolute inset-0 bg-slate-950/50 dark:bg-black/80 backdrop-blur-[2px] motion-safe:animate-fade-in" onClick={() => !isCreating && setIsCreateModalOpen(false)} aria-hidden />
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-truck-title"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleCreateCourier();
+            }}
+            className="relative z-10 w-full max-w-sm bg-white dark:bg-slate-900 rounded-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden motion-safe:animate-sheet-up"
           >
-            {strings.couriers.createCourierButton}
-          </button>
+            <div className="flex items-center justify-between h-12 pl-4 pr-1.5 border-b border-slate-200 dark:border-slate-800">
+              <h2 id="new-truck-title" className="text-[15px] font-semibold text-slate-900 dark:text-white">{C.newTitle}</h2>
+              <button type="button" onClick={() => setIsCreateModalOpen(false)} disabled={isCreating} aria-label={C.close} className={iconBtn}>
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="px-4 py-4">
+              <label htmlFor="new-truck-no" className={fieldLabel}>
+                {C.truckNo}
+                <RequiredMark />
+              </label>
+              <input
+                id="new-truck-no"
+                type="text"
+                value={newTruckNo}
+                onChange={(e) => {
+                  setNewTruckNo(e.target.value);
+                  if (createError) setCreateError(null);
+                }}
+                placeholder={C.truckNoHint}
+                autoFocus
+                autoComplete="off"
+                aria-invalid={Boolean(createError)}
+                className={`${fieldInput} ${fieldBorder(Boolean(createError))}`}
+              />
+              {createError && (
+                <p role="alert" className="mt-1 flex items-start gap-1 text-xs text-red-600 dark:text-red-400">
+                  <AlertCircle className="w-3.5 h-3.5 mt-px shrink-0" aria-hidden />
+                  {createError}
+                </p>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 px-4 py-2.5 border-t border-slate-200 dark:border-slate-800">
+              <button type="button" onClick={() => setIsCreateModalOpen(false)} disabled={isCreating} className="h-10 px-4 rounded-lg text-[13px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
+                {C.cancel}
+              </button>
+              <button type="submit" disabled={isCreating} className="h-10 px-5 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white text-[13px] font-semibold flex items-center gap-1.5">
+                {isCreating && <Loader2 className="w-4 h-4 animate-spin" />}
+                {C.create}
+              </button>
+            </div>
+          </form>
         </div>
-      ) : (
-        <>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
-            {couriers.map((c) => {
-            const courierPhotos: LightboxPhoto[] = [];
-            // 1. Truck Run / Courier's own photos first (read-only preview on list card)
-            (c.photos || []).forEach((cp, pi) => {
-              courierPhotos.push({
-                url: cp.url,
-                title: `${c.truck_no || c.courier_code} • Truck Photo`,
-                subtitle: `Truck Photo ${pi + 1}`,
-              });
-            });
-            // 2. Big box photos and box contents photos (read-only)
-            (c.boxes || []).forEach((b) => {
-              (b.photos || []).forEach((bp, pi) => {
-                courierPhotos.push({
-                  url: bp.url,
-                  title: `${c.courier_code} • Box ${b.box_code} • Master Carton`,
-                  subtitle: `Box Photo ${pi + 1}`,
-                });
-              });
-              (b.items || []).forEach((bi) => {
-                (bi.item?.photo_urls || []).forEach((u, pi) => {
-                  courierPhotos.push({
-                    url: u,
-                    title: `${c.courier_code} • ${b.box_code} • ${bi.parcel?.customer?.name || 'Customer'}`,
-                    subtitle: `${bi.item?.item_name || bi.item?.name_on_parcel || 'Package'} #${bi.item?.item_index || pi + 1}`,
-                  });
-                });
-              });
-            });
-            // 3. Loose cargo items photos
-            (c.loose_items || []).forEach((li) => {
-              (li.item?.photo_urls || []).forEach((u, pi) => {
-                courierPhotos.push({
-                  url: u,
-                  title: `${c.courier_code} • Loose Cargo • ${li.parcel?.customer?.name || 'Customer'}`,
-                  subtitle: `${li.item?.item_name || li.item?.name_on_parcel || 'Package'} #${li.item?.item_index || pi + 1}`,
-                });
-              });
-            });
+      )}
 
-            return (
-              <div
-                key={c.id}
-                onClick={() => handleOpenCourier(c)}
-                className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs space-y-2.5 hover:border-[#1E75BB] dark:hover:border-[#2D8AD1] transition-all cursor-pointer flex flex-col justify-between group"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <span className="font-black text-base text-slate-900 dark:text-white group-hover:text-[#1E75BB] dark:group-hover:text-[#2D8AD1] transition-colors">
-                        {c.courier_code}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${getStatusBadge(
-                          c.status
-                        )}`}
-                      >
-                        {strings.statuses[c.status] || c.status}
-                      </span>
+      {/* ---------- Truck sheet ---------- */}
+      {selectedCourierId && (
+        <div className="fixed inset-0 z-50 flex flex-col justify-end md:justify-center md:items-center md:p-6 font-ui">
+          <div className="absolute inset-0 bg-slate-950/50 dark:bg-black/80 backdrop-blur-[2px] motion-safe:animate-fade-in" onClick={closeSheet} aria-hidden />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="courier-sheet-title"
+            className={`relative z-10 w-full md:max-w-[600px] ${
+              modalView !== 'details' && activeCourier ? 'h-[94dvh] md:h-[88vh]' : 'max-h-[94dvh] md:max-h-[88vh]'
+            } flex flex-col bg-[#F4F5F7] dark:bg-slate-950 rounded-t-2xl md:rounded-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden text-slate-800 dark:text-slate-100 motion-safe:animate-sheet-up`}
+          >
+            {!activeCourier ? (
+              <div className="flex-1 py-20 flex items-center justify-center">
+                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" aria-label={strings.common.loading} />
+              </div>
+            ) : modalView === 'details' ? (
+              <>
+                {/* Header */}
+                <div className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+                  <div className="md:hidden mx-auto mt-1.5 h-1 w-8 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden />
+                  <div className="flex items-start gap-2 pl-4 pr-1.5 pt-2.5">
+                    <div className="min-w-0 flex-1">
+                      {isEditingTruckNo ? (
+                        <form
+                          className="flex items-center gap-1 -ml-1"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleSaveTruckNo();
+                          }}
+                        >
+                          <input
+                            type="text"
+                            value={editedTruckNo}
+                            onChange={(e) => setEditedTruckNo(e.target.value)}
+                            aria-label={C.truckNo}
+                            autoFocus
+                            className="h-9 w-44 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-base md:text-[15px] font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/20 focus:border-[#1E75BB]"
+                          />
+                          <button type="submit" disabled={isSavingTruckNo} aria-label={C.saveTruck} className="w-9 h-9 rounded-md bg-[#1E75BB] hover:bg-[#165B94] text-white flex items-center justify-center">
+                            {isSavingTruckNo ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                          </button>
+                          <button type="button" onClick={() => setIsEditingTruckNo(false)} aria-label={C.cancel} className={iconBtn}>
+                            <X className="w-4 h-4" />
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="flex items-center gap-2 min-w-0">
+                          <h2 id="courier-sheet-title" className="min-w-0 truncate text-[17px] font-semibold text-slate-900 dark:text-white">
+                            {activeCourier.truck_no}
+                          </h2>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditedTruckNo(activeCourier.truck_no);
+                              setIsEditingTruckNo(true);
+                            }}
+                            aria-label={C.editTruck}
+                            className="-ml-1 w-8 h-8 shrink-0 rounded-md flex items-center justify-center text-[#1E75BB] dark:text-[#5BA3DC] hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          {status && <StatusTag tone={status.tone} label={status.label} className="shrink-0" />}
+                          {loadingCourierDetails && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 shrink-0" aria-hidden />}
+                        </div>
+                      )}
+                      <div className="mt-0.5 text-[13px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {activeCourier.courier_code} ·{' '}
+                        {!isDraft && activeCourier.dispatch_date
+                          ? C.dispatchedOn(formatShortDate(activeCourier.dispatch_date))
+                          : C.startedOn(formatShortDate(activeCourier.created_at))}
+                      </div>
                     </div>
-
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleOpenCourier(c);
-                      }}
-                      className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[36px]"
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                      <span>{strings.common.view}</span>
+                    <button type="button" onClick={closeSheet} aria-label={C.close} className={iconBtn}>
+                      <X className="w-5 h-5" />
                     </button>
                   </div>
 
-                  {/* Truck Info */}
-                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                    <Truck className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                    <span>{c.truck_no}</span>
-                  </div>
+                  {/* Progress */}
+                  <StatusSteps status={activeCourier.status} checkpoint={activeCourier.checkpoint || null} />
 
-                  {/* Cargo Summary Bar */}
-                  <div className="bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                    <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-slate-100">
-                      <span className="flex items-center gap-1">
-                        <Boxes className="w-3.5 h-3.5 text-[#ED7D24]" />
-                        <span>{c.total_boxes_count} boxes</span>
+                  {/* Totals */}
+                  <dl className="grid grid-cols-4 mx-4 mt-2.5 mb-3 rounded-lg border border-slate-200 dark:border-slate-800 divide-x divide-slate-200 dark:divide-slate-800">
+                    {[
+                      [C.statBoxes, (activeCourier.total_boxes_count || 0).toLocaleString('en-US')],
+                      [C.statLoose, (activeCourier.loose_items || []).length.toLocaleString('en-US')],
+                      [C.statPieces, (activeCourier.total_pieces_count || 0).toLocaleString('en-US')],
+                      [C.statWeight, formatKg(activeCourier.total_weight_kg)],
+                    ].map(([label, value]) => (
+                      <div key={label} className="px-2.5 py-1.5 min-w-0">
+                        <dt className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{label}</dt>
+                        <dd className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums truncate">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+
+                {/* Body */}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 md:px-4 space-y-3">
+                  {!isDraft && (
+                    <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-slate-200/60 dark:bg-slate-800 text-[13px] text-slate-700 dark:text-slate-300">
+                      <Lock className="w-4 h-4 mt-px shrink-0" aria-hidden />
+                      <span>
+                        {C.lockedNote}
+                        {!isAdmin && (activeCourier.status === 'in_ygn' || activeCourier.status === 'delivered') && ` ${C.adminOnlyNote}`}
                       </span>
-                      <span className="text-slate-300 dark:text-slate-600">•</span>
-                      <span className="flex items-center gap-1">
-                        <Layers className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                        <span>{c.total_pieces_count} pieces</span>
-                      </span>
-                    </div>
-
-                    <div className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1]">
-                      {(c.total_weight_kg || 0).toFixed(2)} kg total
-                    </div>
-                  </div>
-
-                  {/* Photo Thumbnails */}
-                  {courierPhotos.length > 0 && (
-                    <div
-                      className="flex items-center gap-1.5 pt-0.5 overflow-hidden"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {(() => {
-                        const signedCourierPhotos = courierPhotos.filter((p) => Boolean(p.url));
-                        return signedCourierPhotos.slice(0, 3).map((ph, pi) => {
-                          const isTruckPhoto = pi < (c.photos || []).length;
-                          const isOverflowTile = pi === 2 && courierPhotos.length > 3;
-                          return (
-                            <div
-                              key={pi}
-                              onClick={() =>
-                                isOverflowTile
-                                  ? handleOpenCourier(c)
-                                  : handleOpenLightbox(signedCourierPhotos, pi)
-                              }
-                              className={`relative w-11 h-11 rounded-lg border overflow-hidden bg-slate-50 dark:bg-slate-800 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs ${isTruckPhoto ? 'border-[#1E75BB] ring-1 ring-[#1E75BB]/30' : 'border-slate-200 dark:border-slate-700'
-                                }`}
-                              title={isTruckPhoto ? 'Truck Photo' : 'Cargo Photo'}
-                            >
-                              <img
-                                src={ph.thumbnailUrl || ph.url}
-                                alt={ph.title || `Courier photo ${pi + 1}`}
-                                loading="lazy"
-                                decoding="async"
-                                className="w-full h-full object-cover"
-                              />
-                              {isTruckPhoto && (
-                                <span className="absolute bottom-0 inset-x-0 bg-[#1E75BB]/90 text-[7px] text-white font-black text-center py-0.5 tracking-tighter uppercase leading-none">
-                                  Truck
-                                </span>
-                              )}
-                              {isOverflowTile && (
-                                <div className="absolute inset-0 bg-black/60 text-white font-black text-[10px] flex items-center justify-center">
-                                  +{courierPhotos.length - 3}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        });
-                      })()}
                     </div>
                   )}
-                </div>
 
-                <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <span>
-                    {c.status !== 'draft' && c.dispatch_date
-                      ? `Dispatched ${formatLocalDate(c.dispatch_date)}`
-                      : 'Status: Loading'}
-                  </span>
-                  <span>Created {formatLocalDate(c.created_at)}</span>
-                </div>
-              </div>
-            );
-          })}
-          </div>
-
-          <LoadMoreBar
-            loadedCount={couriers.length}
-            totalCount={totalCount}
-            hasMore={hasMore}
-            loadingMore={loadingMore}
-            onLoadMore={handleLoadMore}
-            itemLabel="couriers"
-            pageSize={PAGE_SIZE}
-          />
-        </>
-      )}
-
-      {/* Create Courier Modal - Prompt only Truck Number */}
-      {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden p-5 space-y-4 animate-in zoom-in-95">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <Truck className="w-5 h-5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                <h3 className="font-extrabold text-sm text-slate-900 dark:text-white">
-                  {strings.couriers.createCourierButton}
-                </h3>
-              </div>
-              <button
-                onClick={() => setIsCreateModalOpen(false)}
-                className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {createError && (
-              <div className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300 text-xs rounded-xl font-medium">
-                {createError}
-              </div>
-            )}
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-700 dark:text-slate-300 font-bold mb-1">
-                  {strings.couriers.truckNoLabel}
-                </label>
-                <input
-                  type="text"
-                  value={newTruckNo}
-                  onChange={(e) => setNewTruckNo(e.target.value)}
-                  placeholder={strings.couriers.truckNoPlaceholder}
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 min-h-[44px]"
-                  autoFocus
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setIsCreateModalOpen(false)}
-                className="px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
-              >
-                {strings.common.cancel}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCreateCourier}
-                disabled={isCreating}
-                className="px-4 py-2 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-xl text-xs font-bold shadow-sm transition-all min-h-[44px] flex items-center gap-1.5"
-              >
-                {isCreating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{strings.couriers.saveCourierButton}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Manage Courier Details Modal */}
-      {selectedCourierId && (
-        <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="w-full max-w-xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden space-y-4 p-5 max-h-[92vh] flex flex-col animate-in zoom-in-95">
-            {!activeCourier ? (
-              <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2.5">
-                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" />
-                <span>Loading courier details...</span>
-              </div>
-            ) : (
-            /* View 1: Main Courier Manifest View */
-            modalView === 'details' ? (
-              <>
-                {/* Modal Header */}
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-black text-base text-slate-900 dark:text-white">
-                      {activeCourier.courier_code}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${getStatusBadge(
-                        activeCourier.status
-                      )}`}
+                  {!isDraft && (
+                    <Link
+                      to={`/couriers/${activeCourier.id}/sheet`}
+                      className="flex items-center gap-3 px-3 h-12 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium text-slate-900 dark:text-white"
                     >
-                      {strings.statuses[activeCourier.status]}
-                    </span>
-                    {loadingCourierDetails && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1E75BB]" />
-                    )}
-                  </div>
-                  <button
-                    onClick={() => {
-                      setSelectedCourierId(null);
-                      setIsEditingTruckNo(false);
-                    }}
-                    className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
+                      <FileText className="w-4 h-4 text-[#1E75BB] dark:text-[#5BA3DC] shrink-0" aria-hidden />
+                      <span className="flex-1 min-w-0 truncate">{C.loadingSheet}</span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{C.sheetPrint}</span>
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" aria-hidden />
+                    </Link>
+                  )}
 
-                {/* Truck Info Banner with Edit Truck Number (All stages) */}
-                <div className="p-3 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-slate-200 dark:border-slate-700 text-xs flex items-center justify-between shrink-0">
-                  <div className="flex-1 min-w-0 mr-2">
-                    {isEditingTruckNo ? (
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <input
-                          type="text"
-                          value={editedTruckNo}
-                          onChange={(e) => setEditedTruckNo(e.target.value)}
-                          placeholder="Truck No"
-                          className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1E75BB] w-40"
-                          autoFocus
-                        />
-                        <button
-                          type="button"
-                          onClick={handleSaveTruckNo}
-                          disabled={isSavingTruckNo}
-                          className="px-2.5 py-1 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-lg text-xs font-bold flex items-center gap-1 min-h-[30px]"
-                        >
-                          {isSavingTruckNo ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Check className="w-3 h-3" />
+                  {/* Truck photos */}
+                  {(isDraft || photoCount > 0) && (
+                    <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                          {C.truckPhotos}
+                          {photoCount > 0 && (
+                            <span className={`ml-1 tabular-nums ${photoCount >= MAX_TRUCK_PHOTOS ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}`}>
+                              {isCourierPhotoEditable ? `${photoCount}/${MAX_TRUCK_PHOTOS}` : photoCount}
+                            </span>
                           )}
-                          <span>Save</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setIsEditingTruckNo(false)}
-                          className="px-2 py-1 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 text-slate-700 dark:text-slate-300 rounded-lg text-xs font-semibold min-h-[30px]"
-                        >
-                          Cancel
-                        </button>
+                        </h3>
+                        {isCourierPhotoEditable && photoCount === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => courierFileInputRef.current?.click()}
+                            disabled={isUploadingPhoto}
+                            className="-my-1 h-8 px-2.5 rounded-md border border-dashed border-slate-300 dark:border-slate-700 text-[13px] font-medium text-slate-600 dark:text-slate-300 hover:border-[#1E75BB] hover:text-[#1E75BB] flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                          >
+                            {isUploadingPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
+                            {C.addPhoto}
+                          </button>
+                        )}
                       </div>
-                    ) : (
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-black text-sm text-slate-900 dark:text-white truncate">
-                          {activeCourier.truck_no}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsEditingTruckNo(true);
-                            setEditedTruckNo(activeCourier.truck_no);
-                          }}
-                          className="p-1 text-slate-400 hover:text-[#1E75BB] dark:hover:text-[#2D8AD1] transition-colors rounded"
-                          title="Edit Truck Number"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    )}
-
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      {activeCourier.status !== 'draft' && activeCourier.dispatch_date ? (
-                        <span>Dispatch Date: {formatLocalDate(activeCourier.dispatch_date)}</span>
-                      ) : (
-                        <span className="italic">Status: Loading</span>
+                      {isCourierPhotoEditable && (
+                        <PhotoInput ref={courierFileInputRef} onChange={handleUploadCourierPhoto} />
                       )}
-                    </div>
-                  </div>
-
-                  <div className="text-right shrink-0">
-                    <div className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1]">
-                      {activeCourier.total_pieces_count || 0} pieces ({(activeCourier.total_weight_kg || 0).toFixed(2)} kg)
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {activeCourier.total_boxes_count || 0} boxes • {(activeCourier.loose_items || []).length} parcels
-                    </div>
-                  </div>
-                </div>
-
-                {/* Truck Photos Section */}
-                <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2 shrink-0">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-1.5">
-                      <Camera className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                      <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                        Truck Photos ({(activeCourier.photos || []).length})
-                      </span>
-                    </div>
-                    {isCourierPhotoEditable && (
-                      <div>
-                        <input
-                          ref={courierFileInputRef}
-                          type="file"
-                          accept="image/*"
-                          capture="environment"
-                          multiple
-                          className="hidden"
-                          onChange={handleUploadCourierPhoto}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => courierFileInputRef.current?.click()}
-                          disabled={isUploadingPhoto}
-                          className="px-2.5 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-600 text-[#1E75BB] dark:text-[#2D8AD1] rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[32px] shadow-2xs"
-                        >
-                          {isUploadingPhoto ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Plus className="w-3.5 h-3.5" />
-                          )}
-                          <span>Add Photo</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {(activeCourier.photos || []).length === 0 ? (
-                    <p className="text-[11px] text-slate-400 dark:text-slate-500 italic">
-                      {isCourierPhotoEditable
-                        ? 'Tap "+ Add Photo" to upload vehicle photos.'
-                        : 'Photos are locked once the truck is In Transit or Delivered.'}
-                    </p>
-                  ) : (
-                    <div className="flex items-center gap-2 overflow-x-auto py-1">
-                      {(activeCourier.photos || []).map((p, pIdx) => (
-                        <div
-                          key={p.id}
-                          className="relative w-16 h-16 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden shrink-0 group bg-white dark:bg-slate-800 shadow-2xs"
-                        >
-                          <img
-                            src={p.thumbnail_url || p.url}
-                            alt="Truck photo"
-                            loading="lazy"
-                            className="w-full h-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
-                            onClick={() => {
-                              const allPhotos: LightboxPhoto[] = [
-                                ...(activeCourier.photos || []).map((cp, i) => ({
-                                  id: isCourierPhotoEditable ? cp.id : undefined,
-                                  url: cp.url,
-                                  title: `${activeCourier.truck_no || activeCourier.courier_code} • Truck Run`,
-                                  subtitle: `Truck Photo ${i + 1}`,
-                                })),
-                                ...((activeCourier.boxes || []).flatMap((b) =>
-                                  (b.photos || []).map((bp, i) => ({
-                                    id: undefined,
-                                    url: bp.url,
-                                    title: `${activeCourier.courier_code} • Box ${b.box_code}`,
-                                    subtitle: `Master Box Photo ${i + 1}`,
-                                  }))
-                                )),
-                                ...((activeCourier.loose_items || []).flatMap((li) =>
-                                  (li.item?.photo_urls || []).map((u, i) => ({
-                                    id: undefined,
-                                    url: u,
-                                    title: `${activeCourier.courier_code} • Loose Cargo • ${li.parcel?.customer?.name || 'Customer'}`,
-                                    subtitle: `${li.item?.item_name || li.item?.name_on_parcel || 'Package'} #${li.item?.item_index || i + 1}`,
-                                  }))
-                                )),
-                              ];
-                              handleOpenLightbox(allPhotos, pIdx);
-                            }}
-                          />
-                          {isCourierPhotoEditable && (
+                      {photoCount > 0 && (
+                        <div className="mt-2 flex gap-2 overflow-x-auto scrollbar-none -mx-1 px-1 pt-1.5">
+                          {isCourierPhotoEditable && photoCount < MAX_TRUCK_PHOTOS && (
                             <button
                               type="button"
-                              onClick={async (e) => {
-                                e.stopPropagation();
-                                const confirmed = await showConfirm('Delete this photo of the truck run?', {
-                                  title: 'Delete Truck Photo',
-                                  tone: 'danger',
-                                  confirmText: 'Delete',
-                                });
-                                if (confirmed) {
-                                  void handleDeleteCourierPhoto(p.id);
-                                }
-                              }}
-                              className="absolute top-1 right-1 p-1 bg-black/70 hover:bg-red-600 text-white rounded-md transition-colors"
-                              title="Delete photo"
+                              onClick={() => courierFileInputRef.current?.click()}
+                              disabled={isUploadingPhoto}
+                              className="w-16 h-16 shrink-0 rounded-md border border-dashed border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-[#1E75BB] hover:text-[#1E75BB] hover:bg-[#E8F1FA]/60 dark:hover:bg-[#1E75BB]/10 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors disabled:opacity-60"
                             >
-                              <Trash2 className="w-3 h-3" />
+                              {isUploadingPhoto ? <Loader2 className="w-4 h-4 animate-spin" /> : <Camera className="w-4 h-4" />}
+                              {C.addPhoto}
                             </button>
                           )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Status Transition Actions & Delete Truck Run */}
-                <div className="shrink-0 flex items-center gap-2">
-                  {activeCourier.status === 'draft' && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenDispatchModal(activeCourier)}
-                        className="flex-1 py-2.5 bg-[#1E75BB] hover:bg-[#165B94] text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px]"
-                      >
-                        <Send className="w-4 h-4" />
-                        <span>{strings.couriers.dispatchButton}</span>
-                      </button>
-
-                      {/* Delete Truck Run - Allowed ONLY when in draft / loading */}
-                      <button
-                        type="button"
-                        onClick={handleDeleteCourierRun}
-                        className="px-3.5 py-2.5 border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5"
-                        title="Delete Truck Run"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                        <span>{strings.couriers.deleteTruckButton}</span>
-                      </button>
-                    </>
-                  )}
-
-                  {activeCourier.status === 'in_transit' && (
-                    <>
-                      {isAdmin ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateStatus('in_ygn')}
-                            disabled={Boolean(updatingStatusTarget)}
-                            className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
-                            title="Mark truck run as arrived in Yangon (Admin only)"
-                          >
-                            {updatingStatusTarget === 'in_ygn' ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <MapPin className="w-4 h-4" />
-                            )}
-                            <span>{strings.couriers.markInYgnButton}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateStatus('draft')}
-                            disabled={Boolean(updatingStatusTarget)}
-                            className="px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5 shrink-0"
-                            title="Revert back to loading stage"
-                          >
-                            {updatingStatusTarget === 'draft' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            )}
-                            <span>{strings.couriers.revertToDraftButton}</span>
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateStatus('draft')}
-                          disabled={Boolean(updatingStatusTarget)}
-                          className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center justify-center gap-1.5"
-                          title="Revert back to loading stage"
-                        >
-                          {updatingStatusTarget === 'draft' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          )}
-                          <span>{strings.couriers.revertToDraftButton}</span>
-                        </button>
-                      )}
-                    </>
-                  )}
-
-                  {activeCourier.status === 'in_ygn' && (
-                    <>
-                      {isAdmin ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateStatus('delivered')}
-                            disabled={Boolean(updatingStatusTarget)}
-                            className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 min-h-[44px] transition-all"
-                            title="Mark truck run as delivered and update all cargo contents to Delivered (Admin only)"
-                          >
-                            {updatingStatusTarget === 'delivered' ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <CheckCircle2 className="w-4 h-4" />
-                            )}
-                            <span>{strings.couriers.markDeliveredButton}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateStatus('in_transit')}
-                            disabled={Boolean(updatingStatusTarget)}
-                            className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/60 disabled:opacity-60 text-[#ED7D24] dark:text-amber-400 border border-amber-200 dark:border-amber-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5 shrink-0"
-                            title="Revert back to In Transit (Admin only)"
-                          >
-                            {updatingStatusTarget === 'in_transit' ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            )}
-                            <span>{strings.couriers.revertToTransitButton}</span>
-                          </button>
-                        </>
-                      ) : (
-                        <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 px-3 py-2.5 rounded-xl w-full">
-                          <MapPin className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                          <span>{strings.couriers.inYgnArrivedBadge}</span>
-                        </div>
-                      )}
-                    </>
-                  )}
-
-                  {activeCourier.status === 'delivered' && (
-                    <div className="flex items-center justify-between w-full gap-2 flex-wrap">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 px-3 py-2.5 rounded-xl flex-1">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                        <span>{strings.couriers.deliveredCompletedBadge}</span>
-                      </div>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateStatus('in_ygn')}
-                          disabled={Boolean(updatingStatusTarget)}
-                          className="px-3.5 py-2.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/60 disabled:opacity-60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/50 rounded-xl text-xs font-bold transition-colors min-h-[44px] flex items-center gap-1.5"
-                          title="Revert back to In YGN if marked delivered by mistake"
-                        >
-                          {updatingStatusTarget === 'in_ygn' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          )}
-                          <span>{strings.couriers.revertToInYgnButton}</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Scrollable Cargo Sections */}
-                <div className="flex-1 overflow-y-auto space-y-4 pr-1">
-
-                  {/* Section 1: Loaded Big Boxes */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-xs font-extrabold text-[#1F3A5F] flex items-center gap-1.5">
-                        <Boxes className="w-4 h-4 text-[#D9822B]" />
-                        <span>{strings.couriers.loadedBoxesSection} ({activeCourier.boxes.length})</span>
-                      </h4>
-
-                      {activeCourier.status === 'draft' && (
-                        <button
-                          onClick={handleOpenLoadBoxView}
-                          className="text-xs font-bold text-[#2F6FB3] hover:underline flex items-center gap-1"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>{strings.couriers.loadRepackedBoxesTitle}</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {activeCourier.boxes.length === 0 ? (
-                      <div className="p-4 text-center bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs text-slate-400 dark:text-slate-500">
-                        {strings.couriers.noBoxesLoaded}
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5">
-                        {activeCourier.boxes.map((b) => {
-                          const bPhotos: LightboxPhoto[] = [];
-                          (b.items || []).forEach((bi) => {
-                            (bi.item?.photo_urls || []).forEach((u, pi) => {
-                              bPhotos.push({
-                                url: u,
-                                title: `${b.box_code} • ${bi.parcel?.customer?.name || 'Customer'}`,
-                                subtitle: `${bi.item?.item_name || bi.item?.name_on_parcel || 'Package'} #${bi.item?.item_index || pi + 1}`,
-                              });
-                            });
-                          });
-
-                          return (
-                            <div
-                              key={b.id}
-                              className="p-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-between text-xs shadow-2xs gap-2"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                {bPhotos.length > 0 && (
-                                  <img
-                                    src={bPhotos[0].thumbnailUrl || bPhotos[0].url}
-                                    alt="Box photo thumbnail"
-                                    loading="lazy"
-                                    onClick={() => handleOpenLightbox(bPhotos, 0)}
-                                    className="w-10 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs"
-                                  />
-                                )}
-                                <div className="min-w-0">
-                                  <div className="font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
-                                    <span>{b.box_code}</span>
-                                  </div>
-                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                    {b.total_pieces || 0} pieces ({b.parcels_count || 0} packages) • {(b.total_weight_kg || 0).toFixed(2)} kg
-                                  </div>
-                                </div>
-                              </div>
-
-                              {activeCourier.status === 'draft' && (
+                          {(activeCourier.photos || []).map((p, i) => (
+                            <div key={p.id} className="relative w-16 h-16 shrink-0 mr-1">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenLightbox(activePhotos, i)}
+                                aria-label={C.viewPhoto(i + 1)}
+                                className="w-full h-full rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700"
+                              >
+                                <img src={p.thumbnail_url || p.url} alt="" loading="lazy" className="w-full h-full object-cover" />
+                              </button>
+                              {isCourierPhotoEditable && (
                                 <button
-                                  onClick={() => handleUnloadBox(b.id)}
-                                  disabled={Boolean(unloadingCargoId)}
-                                  title={strings.couriers.removeCargo}
-                                  className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
+                                  type="button"
+                                  onClick={async () => {
+                                    const ok = await showConfirm(C.deletePhotoMsg, { title: C.deletePhotoTitle, tone: 'danger', confirmText: C.deleteTruck });
+                                    if (ok) void handleDeleteCourierPhoto(p.id);
+                                  }}
+                                  aria-label={C.deletePhoto}
+                                  className="absolute -top-1.5 -right-1.5 w-6 h-6 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm text-slate-500 hover:text-red-600 flex items-center justify-center"
                                 >
-                                  {unloadingCargoId === b.id ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>Remove</span>
+                                  <X className="w-3.5 h-3.5" />
                                 </button>
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Section 2: Loaded Loose Parcels */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-xs font-extrabold text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-1.5">
-                        <PackageSearch className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                        <span>{strings.couriers.loadedLooseSection} ({activeCourier.loose_items.length})</span>
-                      </h4>
-
-                      {activeCourier.status === 'draft' && (
-                        <button
-                          onClick={handleOpenLoadParcelView}
-                          className="text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] hover:underline flex items-center gap-1"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>{strings.couriers.loadLooseParcelsTitle}</span>
-                        </button>
+                          ))}
+                        </div>
                       )}
-                    </div>
+                    </section>
+                  )}
 
-                    {activeCourier.loose_items.length === 0 ? (
-                      <div className="p-4 text-center bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs text-slate-400 dark:text-slate-500">
-                        {strings.couriers.noLooseLoaded}
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5">
-                        {activeCourier.loose_items.map((li) => {
-                          const liPhotos = (li.item?.photo_urls || []).map((u, pi) => ({
-                            url: u,
-                            title: `${li.parcel.parcel_code} (${li.item.name_on_parcel})`,
-                            subtitle: `Photo ${pi + 1}`,
-                          }));
+                  {/* Big boxes */}
+                  <CargoSection
+                    title={C.bigBoxes}
+                    count={activeCourier.boxes.length}
+                    actionLabel={isDraft ? C.loadBoxes : undefined}
+                    onAction={handleOpenLoadBoxView}
+                    empty={C.noBoxes}
+                  >
+                    {activeCourier.boxes.map((b) => {
+                      const thumb = b.photos?.[0]?.thumbnail_url || b.photos?.[0]?.url || (b.items || []).map((bi) => linkPhotos(bi.item, bi.content?.id).photos[0]?.thumbnailUrl).find(Boolean) || null;
+                      const customers = new Set((b.items || []).map((bi) => bi.parcel?.customer_id)).size;
+                      return (
+                        <CargoRow
+                          key={b.id}
+                          thumb={thumb}
+                          icon={<Boxes className="w-3.5 h-3.5" />}
+                          title={b.box_code}
+                          sub={`${C.customersN(customers)} · ${formatPkgsAndItems(b.total_pieces, b.content_pieces)} · ${formatKg(b.total_weight_kg)}`}
+                          onOpenPhoto={
+                            b.photos?.length
+                              ? () => handleOpenLightbox(b.photos!.map((bp, i) => ({ url: bp.url, title: b.box_code, subtitle: `${activeCourier.truck_no} · ${i + 1}` })), 0)
+                              : undefined
+                          }
+                          onRemove={isDraft ? () => handleUnloadBox(b.id) : undefined}
+                          removeLabel={C.unload(b.box_code)}
+                          removing={unloadingCargoId === b.id}
+                          disabled={Boolean(unloadingCargoId)}
+                        />
+                      );
+                    })}
+                  </CargoSection>
 
-                          return (
-                            <div
-                              key={li.id}
-                              className="p-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-between text-xs shadow-2xs gap-2"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                {liPhotos.length > 0 && (
-                                  <img
-                                    src={liPhotos[0].url}
-                                    alt="Loose item thumbnail"
-                                    loading="lazy"
-                                    onClick={() => handleOpenLightbox(liPhotos, 0)}
-                                    className="w-10 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs"
-                                  />
-                                )}
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 font-bold text-[#1E75BB] dark:text-[#2D8AD1] flex-wrap">
-                                    <span>{li.parcel.parcel_code}</span>
-                                    <span className="text-[11px] text-slate-600 dark:text-slate-300 font-medium">
-                                      (Pkg #{li.item.item_index}: {li.item.item_name || li.item.name_on_parcel})
-                                    </span>
-                                  </div>
-                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                    {li.qty} pcs • {li.item?.weight_per_piece_kg || 0} kg/pc ({(li.weight_kg || 0).toFixed(2)} kg)
-                                  </div>
-                                </div>
-                              </div>
-
-                              {activeCourier.status === 'draft' && (
-                                <button
-                                  onClick={() => handleUnloadParcel(li.id)}
-                                  disabled={Boolean(unloadingCargoId)}
-                                  title={strings.couriers.removeCargo}
-                                  className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
-                                >
-                                  {unloadingCargoId === li.id ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>Remove</span>
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                  {/* Loose parcels */}
+                  <CargoSection
+                    title={C.looseParcels}
+                    count={activeCourier.loose_items.length}
+                    actionLabel={isDraft ? C.loadParcels : undefined}
+                    onAction={handleOpenLoadParcelView}
+                    empty={C.noLoose}
+                  >
+                    {activeCourier.loose_items.map((li) => {
+                      const pkgName = packageLabel(li.item);
+                      const label = li.content ? `${li.qty} × ${li.content.name || strings.pkg.itemName}` : pkgName;
+                      // Some items only: that item's photos, else the package photo (labelled as such)
+                      const shown = linkPhotos(li.item, li.content?.id);
+                      return (
+                        <CargoRow
+                          key={li.id}
+                          thumb={shown.photos[0]?.thumbnailUrl || null}
+                          title={label}
+                          sub={`${li.parcel.parcel_code} · ${li.parcel.customer?.name || ''} · ${li.content ? strings.pkg.fromPackage(pkgName) : li.item?.opened ? strings.pkg.restOfPackage : strings.pkg.wholePackage} · ${li.weight_known ? formatKg(li.weight_kg) : strings.pkg.noKg}`}
+                          onOpenPhoto={
+                            shown.photos.length
+                              ? () => handleOpenLightbox(shown.photos.map((ph) => ({ url: ph.url, thumbnailUrl: ph.thumbnailUrl, title: li.parcel.customer?.name || li.parcel.parcel_code, subtitle: `${li.parcel.parcel_code} · ${label}` })), 0)
+                              : undefined
+                          }
+                          onRemove={isDraft ? () => handleUnloadParcel(li.id) : undefined}
+                          removeLabel={C.unload(`${li.parcel.parcel_code} ${label}`)}
+                          removing={unloadingCargoId === li.id}
+                          disabled={Boolean(unloadingCargoId)}
+                        />
+                      );
+                    })}
+                  </CargoSection>
                 </div>
+
+                {renderActions()}
               </>
             ) : modalView === 'load_box' ? (
-              /* View 2: Load Repack Box View */
+              /* ---------- Load boxes ---------- */
               <>
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
-                  <button
-                    onClick={() => setModalView('details')}
-                    className="flex items-center gap-1.5 text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] hover:underline min-h-[36px]"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{strings.couriers.backToCourier}</span>
-                  </button>
-
-                  <h3 className="font-extrabold text-sm text-[#1E75BB] dark:text-[#2D8AD1]">
-                    Load Big Box
-                  </h3>
-
-                  <button
-                    onClick={() => setSelectedCourierId(null)}
-                    className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <p className="text-xs text-slate-500 dark:text-slate-400 shrink-0">
-                  Pick an available big box to load onto truck {activeCourier.truck_no}:
-                </p>
-
-                <div className="relative shrink-0">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={boxPickerSearch}
-                    onChange={(e) => setBoxPickerSearch(e.target.value)}
-                    placeholder="Search box code, customer, or parcel..."
-                    className="w-full pl-8 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/30"
-                  />
-                  {boxPickerSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setBoxPickerSearch('')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                {pickerHeader(C.loadBoxesTitle(activeCourier.truck_no), boxPickerSearch, setBoxPickerSearch, C.boxSearch)}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 md:px-4">
                   {loadingBoxes ? (
-                    <div className="p-8 text-center text-xs text-slate-400 dark:text-slate-500">Loading available boxes...</div>
+                    <div className="py-16 flex justify-center">
+                      <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" aria-label={strings.common.loading} />
+                    </div>
                   ) : availableBoxes.length === 0 ? (
-                    <div className="p-6 text-center bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs text-slate-400 dark:text-slate-500">
-                      No unassigned big boxes available.
+                    <div className="px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+                      {boxPickerSearch.trim() ? C.noFreeBoxesMatch(boxPickerSearch.trim()) : C.noFreeBoxes}
                     </div>
                   ) : (
-                    availableBoxes.map((b) => (
-                      <div
-                        key={b.id}
-                        className="p-3 border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-800 flex items-center justify-between hover:border-[#1E75BB] dark:hover:border-[#2D8AD1] transition-all"
-                      >
-                        <div>
-                          <div className="font-black text-xs text-[#1E75BB] dark:text-[#2D8AD1]">{b.box_code}</div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            {b.total_pieces || 0} pieces ({b.parcels_count || 0} packages) • {(b.total_weight_kg || 0).toFixed(2)} kg
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => handleLoadBox(b.id)}
-                          disabled={Boolean(loadingCargoId)}
-                          className="px-4 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white rounded-lg text-xs font-bold min-h-[36px] transition-colors flex items-center gap-1"
-                        >
-                          {loadingCargoId === b.id && <Loader2 className="w-3 h-3 animate-spin" />}
-                          <span>Load</span>
-                        </button>
-                      </div>
-                    ))
+                    <ul className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                      {availableBoxes.map((b) => {
+                        const on = Boolean(selectedBoxIds[b.id]);
+                        const toggle = () =>
+                          setSelectedBoxIds((prev) => {
+                            const next = { ...prev };
+                            if (next[b.id]) delete next[b.id];
+                            else next[b.id] = b;
+                            return next;
+                          });
+                        const customers = new Set((b.items || []).map((bi) => bi.parcel?.customer_id)).size;
+                        return (
+                          <li key={b.id} className={`flex items-center gap-1 pl-1.5 pr-3 py-1.5 transition-colors ${on ? 'bg-[#E8F1FA]/70 dark:bg-[#1E75BB]/10' : ''}`}>
+                            <CheckButton checked={on} onClick={toggle} label={C.selectBox(b.box_code)} disabled={Boolean(loadProgress)} />
+                            <button type="button" onClick={toggle} disabled={Boolean(loadProgress)} className="min-w-0 flex-1 text-left py-0.5">
+                              <span className="flex items-center gap-1.5">
+                                <span className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums">{b.box_code}</span>
+                                {loadingCargoId === b.id && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1E75BB]" aria-hidden />}
+                              </span>
+                              <span className="block text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                {C.customersN(customers)} · {formatShortDate(b.created_at)}
+                              </span>
+                            </button>
+                            <span className="shrink-0 text-right text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                              {formatPkgsAndItems(b.total_pieces, b.content_pieces)}
+                              <span className="block text-[13px] font-semibold text-slate-900 dark:text-white">{formatKg(b.total_weight_kg)}</span>
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
                   )}
                   {!loadingBoxes && boxPickerHasMore && (
                     <button
                       type="button"
                       disabled={boxPickerLoadingMore}
-                      onClick={() =>
-                        void fetchAvailableBoxes({
-                          offset: boxPickerOffset,
-                          append: true,
-                          query: boxPickerSearch,
-                        })
-                      }
-                      className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                      onClick={() => void fetchAvailableBoxes({ offset: boxPickerOffset, append: true, query: boxPickerSearch })}
+                      className="mt-2 w-full h-10 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800 flex items-center justify-center gap-2"
                     >
-                      {boxPickerLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>
-                        Load more big boxes ({availableBoxes.length} of {boxPickerTotal})
-                      </span>
+                      {boxPickerLoadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
+                      {C.loadMoreItems(availableBoxes.length, boxPickerTotal)}
                     </button>
                   )}
                 </div>
+                {pickerFooter({
+                  count: selectedBoxList.length,
+                  detail: `${C.boxesN(selectedBoxList.length)} · ${formatKg(selectedBoxList.reduce((n, b) => n + (b.total_weight_kg || 0), 0))}`,
+                  hint: C.tickBoxes,
+                  onClear: () => setSelectedBoxIds({}),
+                  onLoad: handleLoadSelectedBoxes,
+                })}
               </>
             ) : (
-              /* View 3: Load Loose Parcels View */
+              /* ---------- Load loose parcels ---------- */
               <>
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
-                  <button
-                    onClick={() => setModalView('details')}
-                    className="flex items-center gap-1.5 text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] hover:underline min-h-[36px]"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{strings.couriers.backToCourier}</span>
-                  </button>
-
-                  <h3 className="font-extrabold text-sm text-[#1E75BB] dark:text-[#2D8AD1]">
-                    Load Parcel
-                  </h3>
-
-                  <button
-                    onClick={() => setSelectedCourierId(null)}
-                    className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <p className="text-xs text-slate-500 dark:text-slate-400 shrink-0">
-                  Select available stored packages to load directly onto truck {activeCourier.truck_no}:
-                </p>
-
-                <div className="relative shrink-0">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={parcelPickerSearch}
-                    onChange={(e) => setParcelPickerSearch(e.target.value)}
-                    placeholder="Search parcel code, customer, or item..."
-                    className="w-full pl-8 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/30"
-                  />
-                  {parcelPickerSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setParcelPickerSearch('')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+                {pickerHeader(C.loadParcelsTitle(activeCourier.truck_no), parcelPickerSearch, setParcelPickerSearch, C.parcelSearch)}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 md:px-4 space-y-2">
                   {loadingParcels ? (
-                    <div className="p-8 text-center text-xs text-slate-400 dark:text-slate-500">Loading loose parcels...</div>
+                    <div className="py-16 flex justify-center">
+                      <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" aria-label={strings.common.loading} />
+                    </div>
                   ) : availableParcels.length === 0 ? (
-                    <div className="p-6 text-center bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs text-slate-400 dark:text-slate-500">
-                      No loose stored parcels available.
+                    <div className="px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+                      {parcelPickerSearch.trim() ? C.noFreeParcelsMatch(parcelPickerSearch.trim()) : C.noFreeParcels}
                     </div>
                   ) : (
                     availableParcels.map((p) => {
-                      const availableItems = p.items.filter((it) => it.stored_qty > 0);
-                      if (availableItems.length === 0) return null;
-
+                      const items = availablePackages(p);
+                      if (items.length === 0) return null;
+                      const ps = loosePicker.parcelState(p);
                       return (
-                        <div
-                          key={p.id}
-                          className="border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-800 p-3 space-y-2.5 shadow-2xs"
-                        >
-                          <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-700 pb-1.5">
-                            <div className="flex items-center gap-2">
-                              <span className="font-black text-xs text-[#1E75BB] dark:text-[#2D8AD1]">
-                                {p.parcel_code}
+                        <article key={p.id} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                          <div className="flex items-center gap-2 pl-1.5 pr-3 pt-1.5 pb-1">
+                            <CheckButton
+                              checked={ps.checked}
+                              mixed={ps.mixed}
+                              label={C.selectParcel(p.parcel_code)}
+                              disabled={Boolean(loadProgress)}
+                              onClick={() => loosePicker.toggleParcel(p)}
+                            />
+                            <span className="min-w-0 truncate text-sm font-semibold text-slate-900 dark:text-white" title={p.customer?.name}>
+                              {p.customer?.name || strings.parcelsList.customerLabel}
+                            </span>
+                            {p.customer?.code && (
+                              <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-[#1E75BB] dark:text-[#8CC4F0] text-[11px] font-semibold tabular-nums">
+                                {p.customer.code}
                               </span>
-                              <span className="font-bold text-xs text-slate-800 dark:text-slate-100">
-                                {p.customer?.name}
-                              </span>
-                            </div>
-                            <span className="text-[10px] text-slate-400 dark:text-slate-500">
-                              {p.breakdown.stored_qty} pcs stored
+                            )}
+                            <span className="ml-auto shrink-0 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                              {p.parcel_code} · {formatShortDate(p.received_at)}
                             </span>
                           </div>
-
-                          <div className="space-y-2">
-                            {availableItems.map((it) => {
-                              const selectedQty = looseQtyMap[it.id] ?? String(it.stored_qty);
-                              const isThisLoading = loadingCargoId === it.id;
-
-                              return (
-                                <div
-                                  key={it.id}
-                                  className="p-2.5 bg-slate-50 dark:bg-slate-700/50 rounded-lg flex items-center justify-between gap-2 text-xs"
-                                >
-                                  <div>
-                                    <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                                      <span className="text-[10px] bg-slate-200 dark:bg-slate-600 text-slate-600 dark:text-slate-200 px-1 py-0.5 rounded font-mono">
-                                        #{it.item_index}
-                                      </span>
-                                      <span>{it.item_name || it.name_on_parcel}</span>
-                                    </div>
-                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                      Available: <strong>{it.stored_qty} pcs</strong> ({it.weight_per_piece_kg} kg/pc)
-                                    </div>
-                                  </div>
-
-                                  <div className="flex items-center gap-2">
-                                    <input
-                                      type="number"
-                                      inputMode="numeric"
-                                      min="1"
-                                      max={it.stored_qty}
-                                      value={selectedQty}
-                                      onFocus={(e) => e.currentTarget.select()}
-                                      onClick={(e) => e.currentTarget.select()}
-                                      onChange={(e) => {
-                                        const raw = e.target.value;
-                                        if (raw === '') {
-                                          setLooseQtyMap((prev) => ({ ...prev, [it.id]: '' }));
-                                          return;
-                                        }
-                                        const parsed = parseInt(raw, 10);
-                                        if (!Number.isNaN(parsed)) {
-                                          setLooseQtyMap((prev) => ({
-                                            ...prev,
-                                            [it.id]: String(Math.min(it.stored_qty, Math.max(0, parsed))),
-                                          }));
-                                        }
-                                      }}
-                                      onBlur={() => {
-                                        const parsed = parseInt(looseQtyMap[it.id] ?? '', 10);
-                                        const clamped = Number.isNaN(parsed) || parsed < 1 ? 1 : Math.min(it.stored_qty, parsed);
-                                        setLooseQtyMap((prev) => ({ ...prev, [it.id]: String(clamped) }));
-                                      }}
-                                      className="w-16 px-2 py-1 border border-slate-300 dark:border-slate-600 rounded-lg text-xs font-bold text-slate-800 dark:text-slate-100 text-center bg-white dark:bg-slate-900"
-                                    />
-
-                                    <button
-                                      type="button"
-                                      onClick={() => handleLoadLooseParcel(p, it)}
-                                      disabled={Boolean(loadingCargoId)}
-                                      className="px-3.5 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1 min-h-[34px]"
-                                    >
-                                      {isThisLoading && <Loader2 className="w-3 h-3 animate-spin" />}
-                                      <span>Load</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
+                          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {items.map((it) => (
+                              <PackagePickRows
+                                key={it.id}
+                                parcel={p}
+                                item={it}
+                                picker={loosePicker}
+                                busyItemId={loadingCargoId}
+                                disabled={Boolean(loadProgress)}
+                              />
+                            ))}
+                          </ul>
+                        </article>
                       );
                     })
                   )}
@@ -1984,124 +1631,86 @@ export const CouriersScreen: React.FC = () => {
                     <button
                       type="button"
                       disabled={parcelPickerLoadingMore}
-                      onClick={() =>
-                        void fetchAvailableParcels({
-                          offset: parcelPickerOffset,
-                          append: true,
-                          query: parcelPickerSearch,
-                        })
-                      }
-                      className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                      onClick={() => void fetchAvailableParcels({ offset: parcelPickerOffset, append: true, query: parcelPickerSearch })}
+                      className="w-full h-10 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800 flex items-center justify-center gap-2"
                     >
-                      {parcelPickerLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>
-                        Load more stored parcels ({availableParcels.length} of {parcelPickerTotal})
-                      </span>
+                      {parcelPickerLoadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
+                      {C.loadMoreItems(availableParcels.length, parcelPickerTotal)}
                     </button>
                   )}
                 </div>
+                {pickerFooter({
+                  count: selectedLooseList.length,
+                  detail: formatPkgsAndItems(loosePicker.wholeCount, loosePicker.itemPieces),
+                  hint: C.tickParcels,
+                  onClear: () => loosePicker.clear(),
+                  onLoad: handleLoadSelectedLoose,
+                })}
               </>
-            )
             )}
           </div>
         </div>
       )}
 
-      {/* Dispatch Date Chooser Modal (All Roles) */}
+      {/* ---------- Dispatch ---------- */}
       {dispatchTargetCourier && (
-        <div
-          className="fixed inset-0 z-[60] overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in"
-          onClick={() => {
-            if (!isDispatching) setDispatchTargetCourier(null);
-          }}
-        >
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 font-ui">
+          <div className="absolute inset-0 bg-slate-950/50 dark:bg-black/80 backdrop-blur-[2px] motion-safe:animate-fade-in" onClick={() => !isDispatching && setDispatchTargetCourier(null)} aria-hidden />
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dispatch-title"
             onSubmit={handleConfirmDispatch}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden p-5 space-y-4 animate-in zoom-in-95"
+            className="relative z-10 w-full max-w-sm bg-white dark:bg-slate-900 rounded-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden motion-safe:animate-sheet-up"
           >
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2 min-w-0">
-                <Send className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
-                <h3 className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
-                  {strings.couriers.dispatchButton}
-                </h3>
-                <span className="px-2 py-0.5 bg-blue-50 dark:bg-blue-950/50 text-[#1E75BB] dark:text-[#2D8AD1] border border-blue-200 dark:border-blue-900/50 rounded-md text-[10px] font-black shrink-0">
-                  {dispatchTargetCourier.courier_code}
-                </span>
-              </div>
-              <button
-                type="button"
-                disabled={isDispatching}
-                onClick={() => setDispatchTargetCourier(null)}
-                className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                <X className="w-4 h-4" />
+            <div className="flex items-center justify-between h-12 pl-4 pr-1.5 border-b border-slate-200 dark:border-slate-800">
+              <h2 id="dispatch-title" className="text-[15px] font-semibold text-slate-900 dark:text-white truncate">
+                {C.dispatchTitle} <span className="font-normal text-slate-500 dark:text-slate-400">{dispatchTargetCourier.truck_no}</span>
+              </h2>
+              <button type="button" onClick={() => setDispatchTargetCourier(null)} disabled={isDispatching} aria-label={C.close} className={iconBtn}>
+                <X className="w-5 h-5" />
               </button>
             </div>
-
-            <div className="p-3 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-200 dark:border-slate-700 text-xs space-y-1">
-              <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                <Truck className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                <span>{dispatchTargetCourier.truck_no}</span>
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                {dispatchTargetCourier.total_boxes_count || 0} boxes •{' '}
-                {dispatchTargetCourier.total_pieces_count || 0} pieces (
-                {(dispatchTargetCourier.total_weight_kg || 0).toFixed(2)} kg)
-              </div>
-            </div>
-
-            <div className="space-y-1.5 text-xs">
-              <label className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-bold">
-                <Calendar className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                <span>{strings.couriers.selectDispatchDateLabel}</span>
-              </label>
-              <div className="relative w-full overflow-hidden rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus-within:border-[#1E75BB] focus-within:ring-2 focus-within:ring-[#1E75BB]/20 transition-all">
-                <div className="w-full px-3.5 py-2.5 min-h-[44px] flex items-center justify-between gap-2 text-sm font-bold text-slate-900 dark:text-slate-100 pointer-events-none select-none">
-                  <span className="truncate">
-                    {selectedDispatchDate ? formatDisplayDate(selectedDispatchDate) : 'Select dispatch date'}
-                  </span>
-                  <Calendar className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
-                </div>
+            <div className="px-4 py-4 space-y-3">
+              <p className="text-[13px] text-slate-600 dark:text-slate-300 tabular-nums">
+                {C.boxesN(dispatchTargetCourier.total_boxes_count || 0)} · {C.looseN((dispatchTargetCourier.loose_items || []).length)} ·{' '}
+                {formatPkgs(dispatchTargetCourier.total_pieces_count)} ·{' '}
+                <span className="font-semibold text-slate-900 dark:text-white">{formatKg(dispatchTargetCourier.total_weight_kg)}</span>
+              </p>
+              <div>
+                <label htmlFor="dispatch-date" className={fieldLabel}>{C.dispatchDate}</label>
                 <input
+                  id="dispatch-date"
                   type="date"
                   value={selectedDispatchDate}
                   onChange={(e) => setSelectedDispatchDate(e.target.value)}
                   required
-                  aria-label={strings.couriers.selectDispatchDateLabel}
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                  className={`${fieldInput} ${fieldBorder(false)}`}
                 />
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{C.dispatchHint}</p>
               </div>
             </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                disabled={isDispatching}
-                onClick={() => setDispatchTargetCourier(null)}
-                className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
-              >
-                {strings.common.cancel}
+            <div className="flex items-center justify-end gap-2 px-4 py-2.5 border-t border-slate-200 dark:border-slate-800">
+              <button type="button" onClick={() => setDispatchTargetCourier(null)} disabled={isDispatching} className="h-10 px-4 rounded-lg text-[13px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
+                {C.cancel}
               </button>
-              <button
-                type="submit"
-                disabled={isDispatching || !selectedDispatchDate}
-                className="px-4 py-2 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-sm transition-all min-h-[44px] flex items-center gap-1.5"
-              >
-                {isDispatching ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Send className="w-3.5 h-3.5" />
-                )}
-                <span>{strings.couriers.confirmDispatchButton}</span>
+              <button type="submit" disabled={isDispatching || !selectedDispatchDate} className="h-10 px-5 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white text-[13px] font-semibold flex items-center gap-1.5">
+                {isDispatching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                {C.dispatch}
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Photo Lightbox */}
+      {/* Toast */}
+      {toast && (
+        <div role="status" aria-live="polite" className="fixed z-[70] left-1/2 -translate-x-1/2 bottom-20 lg:bottom-6 px-3.5 h-9 rounded-full bg-slate-900 dark:bg-slate-800 dark:ring-1 dark:ring-white/10 text-white text-[13px] font-medium shadow-lg flex items-center gap-2 font-ui motion-safe:animate-fade-in">
+          <CheckCircle2 className="w-4 h-4 text-green-400" aria-hidden />
+          {toast}
+        </div>
+      )}
+
       {isLightboxOpen && (
         <PhotoLightbox
           photos={lightboxPhotos}
@@ -2120,3 +1729,221 @@ export const CouriersScreen: React.FC = () => {
     </div>
   );
 };
+
+// ---------------------------------------------------------------------------
+// Pieces
+// ---------------------------------------------------------------------------
+
+const STEP_ORDER: CourierStatus[] = ['draft', 'in_transit', 'in_ygn', 'delivered'];
+
+/** Loading → In Transit → In YGN → Delivered, with the current step highlighted. */
+const StatusSteps: React.FC<{ status: CourierStatus; checkpoint: CourierCheckpoint | null }> = ({ status, checkpoint }) => {
+  const at = STEP_ORDER.indexOf(status);
+  return (
+    <ol aria-label={strings.ui.progress} className="grid grid-cols-4 gap-1 mx-4 mt-2.5">
+      {C.steps.map((label, i) => {
+        const done = i < at;
+        const current = i === at;
+        // The In Transit step names the border town once one is reached
+        const text = i === 1 && checkpoint ? checkpointName(checkpoint) : label;
+        return (
+          <li key={label} aria-current={current ? 'step' : undefined} className="min-w-0">
+            <span className={`block h-1 rounded-full ${done || current ? STATUS_STYLE[getCourierStatus(STEP_ORDER[i]).tone].stripe : 'bg-slate-200 dark:bg-slate-800'}`} />
+            <span
+              className={`mt-1 block truncate text-[11px] ${
+                current ? 'font-semibold text-slate-900 dark:text-white' : done ? 'text-slate-600 dark:text-slate-300' : 'text-slate-400 dark:text-slate-500'
+              }`}
+            >
+              {text}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+};
+
+const CargoSection: React.FC<{
+  title: string;
+  count: number;
+  actionLabel?: string;
+  onAction: () => void;
+  empty: string;
+  children: React.ReactNode;
+}> = ({ title, count, actionLabel, onAction, empty, children }) => (
+  <section>
+    <div className="flex items-center justify-between gap-2 px-1 mb-1.5 min-h-[32px]">
+      <h3 className="text-xs font-medium text-slate-600 dark:text-slate-400">
+        {title}
+        {count > 0 && <span className="ml-1 text-slate-400 tabular-nums">{count}</span>}
+      </h3>
+      {actionLabel && (
+        <button
+          type="button"
+          onClick={onAction}
+          className="h-8 px-2.5 -mr-1 rounded-md text-[13px] font-semibold text-[#1E75BB] dark:text-[#5AA7E6] hover:bg-[#E8F1FA] dark:hover:bg-[#1E75BB]/10 flex items-center gap-1"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          {actionLabel}
+        </button>
+      )}
+    </div>
+    {count === 0 ? (
+      <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 px-4 py-4 text-center text-[13px] text-slate-500 dark:text-slate-400">
+        {empty}
+      </div>
+    ) : (
+      <ul className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+        {children}
+      </ul>
+    )}
+  </section>
+);
+
+const CargoRow: React.FC<{
+  thumb: string | null;
+  icon?: React.ReactNode;
+  title: string;
+  sub: string;
+  onOpenPhoto?: () => void;
+  onRemove?: () => void;
+  removeLabel: string;
+  removing: boolean;
+  disabled: boolean;
+}> = ({ thumb, icon, title, sub, onOpenPhoto, onRemove, removeLabel, removing, disabled }) => (
+  <li className="flex items-center gap-3 pl-3 pr-1.5 py-2">
+    {thumb ? (
+      <button
+        type="button"
+        onClick={onOpenPhoto}
+        disabled={!onOpenPhoto}
+        tabIndex={onOpenPhoto ? 0 : -1}
+        className="w-10 h-10 shrink-0 rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700"
+      >
+        <img src={thumb} alt="" loading="lazy" className="w-full h-full object-cover" />
+      </button>
+    ) : (
+      <span className="w-10 h-10 shrink-0 rounded-md border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-slate-400 dark:text-slate-500" aria-hidden>
+        {icon || <ImageOff className="w-3.5 h-3.5" />}
+      </span>
+    )}
+    <div className="min-w-0 flex-1">
+      <div className="truncate text-sm font-medium text-slate-900 dark:text-white tabular-nums" title={title}>{title}</div>
+      <div className="truncate text-xs text-slate-500 dark:text-slate-400 tabular-nums" title={sub}>{sub}</div>
+    </div>
+    {onRemove && (
+      <button
+        type="button"
+        onClick={onRemove}
+        disabled={disabled}
+        aria-label={removeLabel}
+        className="w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-red-500 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-950/60 dark:text-red-400 disabled:opacity-50 transition-colors"
+      >
+        {removing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+      </button>
+    )}
+  </li>
+);
+
+/** First photo for a truck card: truck photo, else box photo, else cargo photo. */
+function courierPreview(c: CourierWithDetails): { url: string | null; total: number } {
+  const truck = (c.photos || []).map((p) => p.thumbnail_url || p.url);
+  const boxes = (c.boxes || []).flatMap((b) => (b.photos || []).map((p) => p.thumbnail_url || p.url));
+  const loose = (c.loose_items || []).flatMap((li) => linkPhotos(li.item, li.content?.id).photos.map((p) => p.thumbnailUrl));
+  const all = [...truck, ...boxes, ...loose];
+  return { url: all[0] || null, total: all.length };
+}
+
+const CourierCard: React.FC<{ courier: CourierWithDetails; showDate: boolean; onOpen: () => void }> = ({ courier: c, showDate, onOpen }) => {
+  const st = getCourierStatus(c.status, c.checkpoint);
+  const preview = courierPreview(c);
+  const boxes = c.boxes || [];
+  const looseCount = (c.loose_items || []).length;
+  const shownBoxes = boxes.length <= 3 ? boxes : boxes.slice(0, 2);
+  const moreBoxes = boxes.length - shownBoxes.length;
+  const date = c.status !== 'draft' && c.dispatch_date ? C.dispatchedOn(formatShortDate(c.dispatch_date)) : showDate ? formatShortDate(c.created_at) : '';
+
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="relative w-full h-full text-left flex gap-3 pl-3.5 pr-3 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-[0_2px_6px_rgba(16,24,40,0.06)] active:bg-slate-50 dark:active:bg-slate-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E75BB] transition-[box-shadow,border-color] cursor-pointer"
+    >
+      <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-[3px] ${STATUS_STYLE[st.tone].stripe}`} />
+
+      {preview.url ? (
+        <span className="relative w-12 h-12 shrink-0 rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800">
+          <img src={preview.url} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
+          {preview.total > 1 && (
+            <span className="absolute bottom-0 right-0 bg-black/70 text-white text-[10px] font-semibold leading-none px-1 py-0.5 rounded-tl">+{preview.total - 1}</span>
+          )}
+        </span>
+      ) : (
+        <span className="w-12 h-12 shrink-0 rounded-md border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center" aria-hidden>
+          <Truck className="w-4 h-4 text-slate-400 dark:text-slate-500" />
+        </span>
+      )}
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="min-w-0 text-sm font-semibold text-slate-900 dark:text-white truncate" title={c.truck_no}>{c.truck_no}</h3>
+          <StatusTag tone={st.tone} label={st.label} className="shrink-0" />
+        </div>
+        <div className="mt-0.5 flex items-center justify-between gap-2 text-xs tabular-nums">
+          <span className="min-w-0 truncate text-slate-500 dark:text-slate-400">
+            {c.courier_code}
+            {date && ` · ${date}`}
+          </span>
+          <span className="shrink-0 text-slate-500 dark:text-slate-400">
+            {formatPkgs(c.total_pieces_count)} ·{' '}
+            <span className="text-[13px] font-semibold text-slate-900 dark:text-white">{formatKg(c.total_weight_kg)}</span>
+          </span>
+        </div>
+        <div className="mt-1.5 flex gap-1 overflow-hidden">
+          {boxes.length === 0 && looseCount === 0 ? (
+            <span className="text-xs text-slate-400 dark:text-slate-500">{C.nothingLoaded}</span>
+          ) : (
+            <>
+              {shownBoxes.map((b) => (
+                <span key={b.id} className="shrink-0 inline-flex items-center gap-1.5 h-5 px-1.5 rounded bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                  {b.box_code}
+                  <span className="pl-1.5 border-l border-slate-300 dark:border-slate-600 font-semibold text-slate-900 dark:text-white">{kgShort(b.total_weight_kg || 0)}</span>
+                </span>
+              ))}
+              {moreBoxes > 0 && (
+                <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                  {strings.ui.moreCount(moreBoxes)}
+                </span>
+              )}
+              {looseCount > 0 && (
+                <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-xs text-[#1E75BB] dark:text-[#8CC4F0] whitespace-nowrap">
+                  {C.looseN(looseCount)}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </button>
+  );
+};
+
+const CourierCardSkeleton: React.FC = () => (
+  <div aria-label={strings.common.loading} className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
+    {Array.from({ length: 6 }, (_, i) => (
+      <div key={i} className="flex gap-3 h-[76px] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 animate-pulse">
+        <div className="w-12 h-12 rounded-md bg-slate-100 dark:bg-slate-800" />
+        <div className="flex-1 space-y-2 pt-1">
+          <div className="h-3 w-1/3 rounded bg-slate-100 dark:bg-slate-800" />
+          <div className="h-2.5 w-1/2 rounded bg-slate-100 dark:bg-slate-800" />
+          <div className="h-2.5 w-2/3 rounded bg-slate-100 dark:bg-slate-800" />
+        </div>
+      </div>
+    ))}
+  </div>
+);
+
+/** Short kg for chips: "12.4 kg", "130 kg". */
+function kgShort(kg: number) {
+  return `${kg >= 100 ? Math.round(kg).toLocaleString('en-US') : (Math.round(kg * 10) / 10).toString()} kg`;
+}

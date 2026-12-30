@@ -1,18 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  X,
-  Share2,
-  Download,
-  Copy,
-  Check,
-  Printer,
-  MessageCircle,
-  Loader2,
-  ChevronUp,
-} from 'lucide-react';
+import { X, Share2, Download, Check, Printer, Loader2 } from 'lucide-react';
 import { ParcelWithDetails } from '../types';
 import { GeneratedVoucher, generateParcelVoucherImage } from '../utils/voucherGenerator';
 import { logDevError } from '../utils/logger';
+import { strings } from '../strings';
 
 interface ParcelVoucherModalProps {
   parcel: ParcelWithDetails;
@@ -26,12 +17,11 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
   onClose,
 }) => {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
   const [voucher, setVoucher] = useState<GeneratedVoucher | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
-  const [showShareOptions, setShowShareOptions] = useState(false);
-  const [copiedState, setCopiedState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const lastAnnouncementRef = useRef('');
   const statusTimerRef = useRef<number | null>(null);
 
@@ -43,7 +33,6 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
     setStatusMessage(nextMsg);
     statusTimerRef.current = window.setTimeout(() => {
       setStatusMessage('');
-      setCopiedState('idle');
     }, 3200);
   };
 
@@ -61,6 +50,8 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
         dialog.setAttribute('open', '');
       }
     }
+    // Start on the voucher, not the close button (avoids a focus box on open; Tab still reaches every button)
+    previewRef.current?.focus({ preventScroll: true });
     return () => {
       if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
     };
@@ -90,7 +81,7 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
       .catch((err) => {
         logDevError('Voucher generation failed:', err);
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Could not generate parcel voucher.');
+          setError(strings.ui.voucherFailed);
         }
       })
       .finally(() => {
@@ -125,96 +116,63 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
     document.body.appendChild(link);
     link.click();
     link.remove();
-    announce(`Downloaded ${voucher.fileName}`);
+    announce(strings.ui.saved);
   };
 
-  const handleCopyImage = async () => {
+  /**
+   * Share: the phone's share sheet with the voucher image (Viber, Telegram, Messenger, Gmail…).
+   * Browsers only offer it on https (or localhost) and on phones / some desktops. Where it is
+   * missing, the image is saved instead so it can be sent by hand.
+   */
+  const handleShare = async () => {
     if (!voucher) return;
-    setShowShareOptions(false);
+    const title = `SK Cargo Voucher • ${parcel.parcel_code}`;
     try {
-      if (
-        typeof navigator !== 'undefined' &&
-        navigator.clipboard &&
-        typeof navigator.clipboard.write === 'function' &&
-        typeof ClipboardItem !== 'undefined'
-      ) {
-        await navigator.clipboard.write([
-          new ClipboardItem({ 'image/png': voucher.blob }),
-        ]);
-        setCopiedState('copied');
-        announce('Voucher image copied — paste into Viber or any chat!');
+      if (supportsFileShare) {
+        await navigator.share({ files: [voucher.file], title });
+        announce(strings.ui.shared);
         return;
       }
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(voucher.shareText);
-        setCopiedState('copied');
-        announce('Receipt text copied to clipboard');
-        return;
-      }
-      throw new Error('Clipboard unavailable');
-    } catch {
-      try {
-        await navigator.clipboard.writeText(voucher.shareText);
-        setCopiedState('copied');
-        announce('Receipt text copied to clipboard');
-      } catch {
-        setCopiedState('failed');
-        announce('Copy failed — use Voucher download instead');
-      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return; // user closed the share sheet
+      logDevError('Share failed:', err);
     }
-  };
-
-  const handleNativeShareApps = async () => {
-    if (!voucher) return;
-    setShowShareOptions(false);
-    if (supportsFileShare) {
-      try {
-        await navigator.share({
-          files: [voucher.file],
-          title: `SK Cargo Voucher • ${parcel.parcel_code}`,
-          text: `SK Cargo Parcel Received Voucher (${parcel.parcel_code})`,
-        });
-        announce('Voucher shared');
-        return;
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') return;
-      }
-    }
-    await handleCopyImage();
     handleDownload();
+    // On plain http (e.g. http://192.168.x.x while testing) browsers switch sharing off completely
+    announce(typeof window !== 'undefined' && !window.isSecureContext ? strings.ui.shareNeedsHttps : strings.ui.shareUnavailable);
   };
 
-  const handleShareViber = async () => {
+  /** Print through a hidden frame (used when the browser blocks the print window). */
+  const printInFrame = () => {
     if (!voucher) return;
-    setShowShareOptions(false);
-    if (supportsFileShare) {
-      await handleNativeShareApps();
+    const frame = document.createElement('iframe');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+    document.body.appendChild(frame);
+    const doc = frame.contentDocument;
+    if (!doc || !frame.contentWindow) {
+      frame.remove();
+      announce(strings.ui.popupBlocked);
       return;
     }
-    try {
-      if (
-        navigator.clipboard &&
-        typeof navigator.clipboard.write === 'function' &&
-        typeof ClipboardItem !== 'undefined'
-      ) {
-        await navigator.clipboard.write([
-          new ClipboardItem({ 'image/png': voucher.blob }),
-        ]);
-      }
-    } catch {
-      // Non-fatal
-    }
-    const viberUrl = `viber://forward?text=${encodeURIComponent(voucher.shareText)}`;
-    window.open(viberUrl, '_blank', 'noopener,noreferrer');
-    announce('Opening Viber (voucher image also copied — paste into chat)');
+    doc.open();
+    doc.write(`<!doctype html><html><head><meta charset="utf-8"><style>@page{size:A4 portrait;margin:0}body{margin:0}img{width:210mm;height:auto;display:block}</style></head><body><img src="${voucher.objectUrl}"></body></html>`);
+    doc.close();
+    const img = doc.querySelector('img');
+    const go = () => {
+      frame.contentWindow?.focus();
+      frame.contentWindow?.print();
+      window.setTimeout(() => frame.remove(), 60_000);
+    };
+    if (img && !img.complete) img.onload = go;
+    else window.setTimeout(go, 150);
   };
 
   const handlePrint = () => {
     if (!voucher) return;
-    setShowShareOptions(false);
     const printWin = window.open('', '_blank', 'width=900,height=1100');
     if (!printWin) {
-      announce('Pop-up blocked — download Voucher to print');
+      printInFrame();
       return;
     }
     const safeTitle = `SK Cargo Voucher ${parcel.parcel_code}`.replace(/[<>&"]/g, '');
@@ -246,16 +204,6 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
     }
   };
 
-  // Primary Share button: opens native OS share sheet when supported, otherwise toggles share options menu
-  const handleShareClick = async () => {
-    if (!voucher) return;
-    if (supportsFileShare) {
-      await handleNativeShareApps();
-      return;
-    }
-    setShowShareOptions((prev) => !prev);
-  };
-
   // Backdrop click fallback for browsers without closedby="any"
   const handleBackdropClick = (e: React.MouseEvent<HTMLDialogElement>) => {
     if (e.target === dialogRef.current) {
@@ -263,128 +211,85 @@ export const ParcelVoucherModal: React.FC<ParcelVoucherModalProps> = ({
     }
   };
 
+  const secondaryBtn =
+    'h-10 px-3 shrink-0 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 flex items-center justify-center gap-1.5 transition-colors';
+
   return (
     <dialog
       ref={dialogRef}
       {...({ closedby: 'any' } as Record<string, unknown>)}
       onClose={handleDialogClose}
       onClick={handleBackdropClick}
-      aria-label={`Parcel Received Voucher ${parcel.parcel_code}`}
-      className="voucher-dialog bg-transparent border-0 open:flex items-center justify-center overflow-hidden"
+      aria-label={strings.ui.voucherLabel(parcel.parcel_code)}
+      className="voucher-dialog bg-transparent border-0 open:flex items-center justify-center overflow-hidden font-ui"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="relative flex flex-col w-full max-w-[38rem] max-h-full rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 shadow-2xl overflow-hidden"
+        className="relative flex flex-col w-full max-w-[34rem] max-h-full rounded-xl bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden motion-safe:animate-sheet-up"
       >
-        {/* Floating Close Button (no top bar) */}
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close voucher preview"
-          className="absolute top-2.5 right-2.5 z-10 p-1.5 rounded-full bg-white/95 dark:bg-slate-900/95 text-slate-500 hover:text-slate-800 dark:text-slate-300 dark:hover:text-white border border-slate-200/80 dark:border-slate-700 shadow-sm transition-colors min-w-[34px] min-h-[34px] flex items-center justify-center"
-        >
-          <X className="w-4 h-4" aria-hidden="true" />
-        </button>
+        {/* Header */}
+        <div className="shrink-0 flex items-center gap-2 pl-4 pr-1.5 h-12 border-b border-slate-200 dark:border-slate-800">
+          <h2 className="flex-1 min-w-0 truncate text-[15px] font-semibold text-slate-900 dark:text-white">
+            Voucher <span className="font-normal text-slate-500 dark:text-slate-400 tabular-nums">· {parcel.parcel_code}</span>
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={strings.ui.voucherClose}
+            className="w-9 h-9 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
+          >
+            <X className="w-5 h-5" aria-hidden="true" />
+          </button>
+        </div>
 
-        {/* A4 Voucher Preview Area */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 bg-slate-100/90 dark:bg-slate-950/70 flex flex-col items-center justify-start">
+        {/* Voucher preview (the client's design, shown as generated). Gets first focus instead of the close button. */}
+        <div ref={previewRef} tabIndex={-1} className="outline-none flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 bg-[#F4F5F7] dark:bg-slate-950 flex justify-center">
           {loading ? (
-            <div className="py-20 flex flex-col items-center gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-              <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
-              <span>Generating A4 voucher...</span>
+            <div className="w-full max-w-[440px] aspect-[210/297] rounded-md bg-white dark:bg-slate-900 flex flex-col items-center justify-center gap-2 text-[13px] text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" aria-hidden="true" />
+              <span>{strings.ui.voucherMaking}</span>
             </div>
           ) : error ? (
-            <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 text-xs font-semibold">
+            <div role="alert" className="self-start w-full px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/40 text-[13px] text-red-700 dark:text-red-300">
               {error}
             </div>
           ) : voucher ? (
             <img
               src={voucher.objectUrl}
-              alt={`SK Cargo A4 Parcel Received Voucher for ${parcel.parcel_code}`}
-              className="w-full max-w-[520px] h-auto rounded-lg shadow-lg border border-slate-200 dark:border-slate-800 bg-white select-none"
+              alt={strings.ui.voucherAlt(parcel.parcel_code)}
+              className="self-start w-full max-w-[440px] h-auto rounded-md bg-white shadow-[0_1px_3px_rgba(15,23,42,0.12),0_8px_24px_rgba(15,23,42,0.08)] select-none"
             />
           ) : null}
         </div>
 
-        {/* Live Status Announcement (Sighted + Screen Readers) */}
-        <div
-          role="status"
-          aria-live="polite"
-          className={`px-4 text-center text-xs font-bold text-emerald-700 dark:text-emerald-300 transition-opacity duration-150 ${
-            statusMessage
-              ? 'py-1.5 bg-emerald-50 dark:bg-emerald-950/40 border-t border-emerald-100 dark:border-emerald-900/50 opacity-100'
-              : 'h-0 overflow-hidden opacity-0'
-          }`}
-        >
-          {statusMessage}
+        {/* Short status message */}
+        <div role="status" aria-live="polite" className="relative">
+          {statusMessage && (
+            <span className="absolute -top-11 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 h-8 inline-flex items-center gap-1.5 rounded-full bg-slate-900/90 dark:bg-white/90 text-white dark:text-slate-900 text-xs font-medium shadow-lg motion-safe:animate-fade-in">
+              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+              {statusMessage}
+            </span>
+          )}
         </div>
 
-        {/* Share Options Popover (shown when Share is tapped on desktop browsers without native file share) */}
-        {showShareOptions && voucher && (
-          <div className="px-3 sm:px-4 pt-2.5 pb-1 border-t border-slate-100 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/60">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <button
-                type="button"
-                onClick={handleShareViber}
-                className="py-2 px-2.5 bg-[#7360F2] hover:bg-[#5E4BD6] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 min-h-[38px] transition-colors"
-              >
-                <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Viber</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyImage}
-                data-copied={copiedState === 'copied' ? '' : undefined}
-                data-failed={copiedState === 'failed' ? '' : undefined}
-                className="py-2 px-2.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 min-h-[38px] transition-colors"
-              >
-                {copiedState === 'copied' ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                )}
-                <span>{copiedState === 'copied' ? 'Copied' : 'Copy Image'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowShareOptions(false);
-                  handleDownload();
-                }}
-                className="py-2 px-2.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 min-h-[38px] transition-colors"
-              >
-                <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Save PNG</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handlePrint}
-                className="py-2 px-2.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 min-h-[38px] transition-colors"
-              >
-                <Printer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Print A4</span>
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Single Share Button Footer */}
-        <div className="p-3 sm:p-4 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0">
+        {/* Actions */}
+        <div className="shrink-0 border-t border-slate-200 dark:border-slate-800 px-3 sm:px-4 py-2.5 flex items-center gap-2">
+          <button type="button" onClick={handleDownload} disabled={!voucher} className={secondaryBtn} aria-label={strings.ui.saveImage}>
+            <Download className="w-4 h-4" aria-hidden="true" />
+            <span>{strings.ui.save}</span>
+          </button>
+          <button type="button" onClick={handlePrint} disabled={!voucher} className={secondaryBtn} aria-label={strings.ui.print}>
+            <Printer className="w-4 h-4" aria-hidden="true" />
+            <span>{strings.ui.print}</span>
+          </button>
           <button
             type="button"
-            onClick={handleShareClick}
+            onClick={handleShare}
             disabled={!voucher || loading}
-            aria-expanded={!supportsFileShare ? showShareOptions : undefined}
-            className="w-full py-2.5 px-4 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-xs flex items-center justify-center gap-2 min-h-[44px] transition-colors"
+            className="ml-auto flex-1 sm:flex-none h-10 min-w-[104px] px-4 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
-            <Share2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Share</span>
-            {!supportsFileShare && showShareOptions && (
-              <ChevronUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            )}
+            <Share2 className="w-4 h-4" aria-hidden="true" />
+            {strings.ui.share}
           </button>
         </div>
       </div>

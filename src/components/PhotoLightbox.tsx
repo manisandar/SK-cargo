@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { X, ChevronLeft, ChevronRight, Trash2, Loader2 } from 'lucide-react';
+import { X, ChevronLeft, ChevronRight, Trash2, Loader2, Download, Check } from 'lucide-react';
+import { photoFileName, saveWatermarkedPhoto } from '../utils/photoSave';
 import { strings } from '../strings';
 import { logDevError } from '../utils/logger';
 import { useDialog } from '../context/DialogContext';
@@ -10,6 +11,8 @@ export interface LightboxPhoto {
   thumbnailUrl?: string;
   title?: string;
   subtitle?: string;
+  /** Lets staff say which item of the package the photo shows (packages with item lines only). */
+  tag?: { photoId: string; value: string | null; options: { id: string | null; label: string }[] };
 }
 
 interface PhotoLightboxProps {
@@ -17,6 +20,7 @@ interface PhotoLightboxProps {
   initialIndex?: number;
   onClose: () => void;
   onDeletePhoto?: (photoId: string) => Promise<void> | void;
+  onTagPhoto?: (photoId: string, contentId: string | null) => Promise<void>;
 }
 
 export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
@@ -24,18 +28,39 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   initialIndex = 0,
   onClose,
   onDeletePhoto,
+  onTagPhoto,
 }) => {
   const { showConfirm } = useDialog();
   const [currentIndex, setCurrentIndex] = useState(
     Math.min(Math.max(0, initialIndex), Math.max(0, photos.length - 1))
   );
   const [isDeleting, setIsDeleting] = useState(false);
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
+  const saveTimer = useRef<number | null>(null);
+  // Tag chosen here, shown at once while it saves
+  const [tagPicked, setTagPicked] = useState<Record<string, string | null>>({});
+  const [tagError, setTagError] = useState(false);
+  useEffect(() => () => { if (saveTimer.current) window.clearTimeout(saveTimer.current); }, []);
 
   // Touch tracking for swipe / sliding gestures
   const touchStartX = useRef<number | null>(null);
   const touchEndX = useRef<number | null>(null);
 
   const activePhoto = photos[currentIndex];
+  const stripRef = useRef<HTMLDivElement>(null);
+
+  // Keep the active thumbnail visible, and warm up the next/previous photo
+  useEffect(() => {
+    const strip = stripRef.current;
+    const el = strip?.children[currentIndex] as HTMLElement | undefined;
+    if (strip && el) {
+      strip.scrollTo({ left: el.offsetLeft - strip.clientWidth / 2 + el.clientWidth / 2, behavior: 'smooth' });
+    }
+    [currentIndex + 1, currentIndex - 1].forEach((i) => {
+      const ph = photos[(i + photos.length) % photos.length];
+      if (ph) new Image().src = ph.url;
+    });
+  }, [currentIndex, photos]);
 
   const handlePrev = useCallback(() => {
     if (photos.length <= 1) return;
@@ -88,9 +113,9 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   const handleDelete = async () => {
     if (!activePhoto?.id || !onDeletePhoto) return;
     const confirmed = await showConfirm(strings.parcelsList.deletePhotoConfirm, {
-      title: 'Delete Photo',
+      title: strings.ui.deletePhoto,
       tone: 'danger',
-      confirmText: 'Delete',
+      confirmText: strings.ui.delete,
     });
     if (!confirmed) return;
 
@@ -109,142 +134,193 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
     }
   };
 
+  // Save the photo with a small SK Cargo logo in the corner
+  const handleSave = async () => {
+    if (!activePhoto || saveState === 'saving') return;
+    setSaveState('saving');
+    try {
+      const res = await saveWatermarkedPhoto(activePhoto.url, photoFileName(activePhoto.title, currentIndex + 1));
+      setSaveState(res === 'cancelled' ? 'idle' : 'saved');
+    } catch (err) {
+      logDevError('Failed to save photo:', err);
+      setSaveState('failed');
+    }
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => setSaveState('idle'), 2500);
+  };
+
+  const handleTag = async (photoId: string, contentId: string | null) => {
+    if (!onTagPhoto) return;
+    setTagError(false);
+    setTagPicked((m) => ({ ...m, [photoId]: contentId }));
+    try {
+      await onTagPhoto(photoId, contentId);
+    } catch (err) {
+      logDevError('Failed to tag photo:', err);
+      setTagPicked((m) => {
+        const next = { ...m };
+        delete next[photoId];
+        return next;
+      });
+      setTagError(true);
+    }
+  };
+
   if (!activePhoto) return null;
+  const tag = onTagPhoto ? activePhoto.tag : undefined;
+  const tagValue = tag ? (tag.photoId in tagPicked ? tagPicked[tag.photoId] : tag.value) : null;
+
+  const many = photos.length > 1;
+  const arrowBtn =
+    'absolute top-1/2 -translate-y-1/2 z-20 hidden md:flex w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white/70';
 
   return (
     <div
-      className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-md flex flex-col justify-between select-none animate-in fade-in duration-200"
+      role="dialog"
+      aria-modal="true"
+      aria-label={activePhoto.title || strings.ui.photo}
+      className="fixed inset-0 z-[70] bg-[#0B0C0E] flex flex-col select-none font-ui motion-safe:animate-fade-in"
       onClick={onClose}
     >
-      {/* Top Bar: Info, Counter, Optional Delete, Close (with iOS notch safe-area top) */}
+      {/* Top bar */}
       <div
-        className="w-full px-4 header-safe-top flex items-center justify-between text-white shrink-0 bg-gradient-to-b from-black/80 to-transparent z-10"
+        className="shrink-0 header-safe-top pl-4 pr-2 flex items-center gap-3 text-white"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-xs font-mono font-bold bg-white/20 px-2.5 py-1 rounded-full text-white">
-            {currentIndex + 1} / {photos.length}
-          </span>
-          {(activePhoto.title || activePhoto.subtitle) && (
-            <div className="min-w-0 truncate">
-              {activePhoto.title && (
-                <span className="text-xs font-bold text-white truncate block">
-                  {activePhoto.title}
-                </span>
-              )}
-              {activePhoto.subtitle && (
-                <span className="text-[11px] text-slate-300 truncate block">
-                  {activePhoto.subtitle}
-                </span>
-              )}
-            </div>
-          )}
+        <div className="min-w-0 flex-1">
+          {activePhoto.title && <p className="text-sm font-medium truncate">{activePhoto.title}</p>}
+          <p className="text-xs text-white/60 tabular-nums truncate">
+            {many && <span>{currentIndex + 1} / {photos.length}</span>}
+            {many && activePhoto.subtitle && <span> · </span>}
+            {activePhoto.subtitle}
+          </p>
         </div>
-
-        <div className="flex items-center gap-2">
-          {onDeletePhoto && activePhoto.id && (
-            <button
-              type="button"
-              onClick={handleDelete}
-              disabled={isDeleting}
-              title="Delete this photo"
-              className="p-2 rounded-xl bg-red-600/80 hover:bg-red-600 text-white transition-colors flex items-center gap-1.5 text-xs font-semibold"
-            >
-              {isDeleting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Trash2 className="w-4 h-4" />
-              )}
-              <span className="hidden sm:inline">Delete</span>
-            </button>
-          )}
-
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={saveState === 'saving'}
+          aria-label={strings.ui.savePhoto}
+          title={strings.ui.savePhoto}
+          className="h-11 px-3 rounded-full flex items-center gap-1.5 text-sm font-medium text-white/85 hover:text-white hover:bg-white/10 transition-colors disabled:opacity-60"
+        >
+          {saveState === 'saving' ? <Loader2 className="w-5 h-5 animate-spin" /> : saveState === 'saved' ? <Check className="w-5 h-5 text-emerald-400" /> : <Download className="w-5 h-5" />}
+          <span className="hidden sm:inline">{saveState === 'saved' ? strings.ui.saved : strings.ui.save}</span>
+        </button>
+        {onDeletePhoto && activePhoto.id && (
           <button
             type="button"
-            onClick={onClose}
-            className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors"
-            title={strings.common.close}
+            onClick={handleDelete}
+            disabled={isDeleting}
+            aria-label={strings.ui.deletePhoto}
+            title={strings.ui.deletePhoto}
+            className="w-11 h-11 rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-red-600/80 transition-colors disabled:opacity-60"
           >
-            <X className="w-5 h-5" />
+            {isDeleting ? <Loader2 className="w-5 h-5 animate-spin" /> : <Trash2 className="w-5 h-5" />}
           </button>
-        </div>
+        )}
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={strings.common.close}
+          className="w-11 h-11 rounded-full flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 transition-colors"
+        >
+          <X className="w-6 h-6" />
+        </button>
       </div>
 
-      {/* Main Image Stage with Left & Right Arrow Buttons */}
+      {saveState === 'failed' && (
+        <p role="alert" className="shrink-0 mx-4 mb-1 px-3 py-1.5 rounded-md bg-red-600/90 text-white text-xs text-center">{strings.ui.savePhotoFailed}</p>
+      )}
+
+      {/* Photo */}
       <div
-        className="relative flex-1 flex items-center justify-center p-3 sm:p-6 overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
+        className="relative flex-1 min-h-0 flex items-center justify-center px-2 md:px-20"
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
       >
-        {/* Previous Button */}
-        {photos.length > 1 && (
+        {many && (
           <button
             type="button"
-            onClick={handlePrev}
-            className="absolute left-2 sm:left-6 z-20 w-11 h-11 rounded-full bg-black/50 hover:bg-black/80 text-white flex items-center justify-center transition-transform hover:scale-110 shadow-lg border border-white/20"
-            title="Previous (Left Arrow)"
+            onClick={(e) => { e.stopPropagation(); handlePrev(); }}
+            aria-label={strings.ui.prevPhoto}
+            className={`${arrowBtn} left-4`}
           >
             <ChevronLeft className="w-6 h-6" />
           </button>
         )}
 
-        {/* Center Active Image */}
-        <div className="relative max-w-4xl max-h-[72vh] flex items-center justify-center">
-          <img
-            key={activePhoto.url}
-            src={activePhoto.url}
-            alt={activePhoto.title || `Photo ${currentIndex + 1}`}
-            className="max-w-full max-h-[72vh] w-auto h-auto object-contain rounded-2xl shadow-2xl ring-1 ring-white/25 transition-opacity duration-150 animate-in fade-in"
-          />
-        </div>
+        <img
+          key={activePhoto.url}
+          src={activePhoto.url}
+          alt={activePhoto.title || `Photo ${currentIndex + 1}`}
+          onClick={(e) => e.stopPropagation()}
+          className="max-w-full max-h-full w-auto h-auto object-contain motion-safe:animate-fade-in"
+          draggable={false}
+        />
 
-        {/* Next Button */}
-        {photos.length > 1 && (
+        {many && (
           <button
             type="button"
-            onClick={handleNext}
-            className="absolute right-2 sm:right-6 z-20 w-11 h-11 rounded-full bg-black/50 hover:bg-black/80 text-white flex items-center justify-center transition-transform hover:scale-110 shadow-lg border border-white/20"
-            title="Next (Right Arrow)"
+            onClick={(e) => { e.stopPropagation(); handleNext(); }}
+            aria-label={strings.ui.nextPhoto}
+            className={`${arrowBtn} right-4`}
           >
             <ChevronRight className="w-6 h-6" />
           </button>
         )}
       </div>
 
-      {/* Bottom Thumbnail Strip */}
-      <div
-        className="w-full px-4 pt-3 pb-3 nav-safe-bottom bg-black/60 backdrop-blur-md shrink-0 border-t border-white/10 z-10"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="max-w-3xl mx-auto flex items-center justify-center gap-2 overflow-x-auto py-1 scrollbar-none">
-          {photos.map((ph, idx) => {
-            const isActive = idx === currentIndex;
-            return (
-              <button
-                key={ph.id || idx}
-                type="button"
-                onClick={() => setCurrentIndex(idx)}
-                className={`relative shrink-0 w-14 h-14 sm:w-16 sm:h-16 rounded-xl overflow-hidden transition-all duration-150 ${
-                  isActive
-                    ? 'ring-2 ring-white scale-105 opacity-100 shadow-md'
-                    : 'opacity-50 hover:opacity-90 ring-1 ring-white/20'
-                }`}
-                title={`Go to photo ${idx + 1}`}
-              >
-                <img
-                  src={ph.thumbnailUrl || ph.url}
-                  alt={`Thumbnail ${idx + 1}`}
-                  loading="lazy"
-                  className="w-full h-full object-cover"
-                />
-              </button>
-            );
-          })}
+      {/* Which item the photo shows, then thumbnails */}
+      {(many || tag) && (
+        <div className="shrink-0 nav-safe-bottom" onClick={(e) => e.stopPropagation()}>
+          {tag && (
+            <div className={`px-4 pt-3 ${many ? '' : 'pb-3'}`}>
+              <p className="text-[11px] text-white/60 text-center mb-1.5">{tagError ? strings.ui.photoTagFailed : strings.ui.photoShows}</p>
+              <div role="radiogroup" aria-label={strings.ui.photoShows} className="flex gap-1.5 overflow-x-auto scrollbar-none [&>*:first-child]:ml-auto [&>*:last-child]:mr-auto">
+                {tag.options.map((o) => {
+                  const on = tagValue === o.id;
+                  return (
+                    <button
+                      key={o.id ?? 'pkg'}
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      onClick={() => !on && handleTag(tag.photoId, o.id)}
+                      className={`shrink-0 h-8 max-w-[11rem] px-3 rounded-full text-[13px] font-medium truncate transition-colors ${
+                        on ? 'bg-white text-slate-900' : 'bg-white/10 text-white/85 hover:bg-white/20'
+                      }`}
+                    >
+                      {o.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {many && (
+          <div ref={stripRef} className="flex gap-1.5 overflow-x-auto px-4 py-3 scrollbar-none [&>*:first-child]:ml-auto [&>*:last-child]:mr-auto">
+            {photos.map((ph, idx) => {
+              const isActive = idx === currentIndex;
+              return (
+                <button
+                  key={ph.id || idx}
+                  type="button"
+                  onClick={() => setCurrentIndex(idx)}
+                  aria-label={`Photo ${idx + 1}`}
+                  aria-current={isActive}
+                  className={`relative shrink-0 w-12 h-12 rounded-md overflow-hidden transition-opacity ${
+                    isActive ? 'ring-2 ring-white opacity-100' : 'opacity-45 hover:opacity-80'
+                  }`}
+                >
+                  <img src={ph.thumbnailUrl || ph.url} alt="" loading="lazy" className="w-full h-full object-cover" draggable={false} />
+                </button>
+              );
+            })}
+          </div>
+          )}
         </div>
-      </div>
+      )}
     </div>
   );
 };
-

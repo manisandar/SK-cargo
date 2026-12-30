@@ -7,6 +7,7 @@ import { DialogProvider } from './context/DialogContext';
 import { DateFilterProvider } from './context/DateFilterContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
+import { AppShellSkeleton, BlankSkeleton } from './components/AppSkeleton';
 
 // Route-level code splitting so visitors only download the chunk for the screen they open
 const LandingScreen = lazy(() =>
@@ -27,6 +28,9 @@ const CouriersScreen = lazy(() =>
 const CustomersScreen = lazy(() =>
   import('./screens/CustomersScreen').then((m) => ({ default: m.CustomersScreen }))
 );
+const LoadingSheetScreen = lazy(() =>
+  import('./screens/LoadingSheetScreen').then((m) => ({ default: m.LoadingSheetScreen }))
+);
 const AdminDashboardScreen = lazy(() =>
   import('./screens/admin/AdminDashboardScreen').then((m) => ({ default: m.AdminDashboardScreen }))
 );
@@ -37,21 +41,19 @@ const StaffManagementScreen = lazy(() =>
   import('./screens/admin/StaffManagementScreen').then((m) => ({ default: m.StaffManagementScreen }))
 );
 
-const RouteFallback: React.FC = () => (
-  <div className="min-h-[50vh] flex items-center justify-center text-slate-400 dark:text-slate-500 text-xs font-semibold">
-    Loading...
-  </div>
-);
+// While a screen's code downloads. Pages inside the app frame have their own
+// page-area skeleton in Layout.tsx; this covers the first load of any route.
+const RouteFallback: React.FC = () => {
+  const path = typeof window !== 'undefined' ? window.location.pathname : '';
+  const isPublic = path.startsWith('/login') || path.startsWith('/homepage') || path.startsWith('/landing') || path.startsWith('/home');
+  return isPublic ? <BlankSkeleton /> : <AppShellSkeleton />;
+};
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, loading } = useAuth();
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#FAF9F6] dark:bg-slate-900 text-slate-500 text-xs font-semibold">
-        Loading SK Cargo...
-      </div>
-    );
+    return <AppShellSkeleton />;
   }
 
   if (!user) {
@@ -94,6 +96,9 @@ export const App: React.FC = () => {
                     <Route path="/landing" element={<Navigate to="/homepage" replace />} />
                     <Route path="/home" element={<Navigate to="/homepage" replace />} />
                     <Route path="/login" element={<LoginScreen />} />
+
+                    {/* Print page: no app frame around it */}
+                    <Route path="/couriers/:id/sheet" element={<ProtectedRoute><LoadingSheetScreen /></ProtectedRoute>} />
 
                     <Route
                       path="/"

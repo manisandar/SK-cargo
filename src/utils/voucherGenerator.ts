@@ -160,6 +160,11 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
+/** "Shirts × 10" for each item line of a package. Item weights are left out: only the package weight counts. */
+function contentLines(it: { contents?: { name: string; qty: number }[] }): string[] {
+  return (it.contents || []).map((c) => `${c.name?.trim() || 'Item'} × ${c.qty}`);
+}
+
 export function buildVoucherShareText(
   parcel: ParcelWithDetails,
   staffSignName: string
@@ -175,7 +180,8 @@ export function buildVoucherShareText(
       it.name_on_parcel.trim().toLowerCase() !== customerName.trim().toLowerCase()
         ? ` (${it.name_on_parcel.trim()})`
         : '';
-    return `${idx + 1}. ${desc}${recipientNote} — ${it.qty} pcs (${formatWeight(it.weight_kg)} kg)`;
+    const lines = contentLines(it).map((l) => `   • ${l}`);
+    return [`${idx + 1}. ${desc}${recipientNote} — ${it.qty} pcs (${formatWeight(it.weight_kg)} kg)`, ...lines].join('\n');
   });
 
   return [
@@ -259,6 +265,8 @@ export async function generateParcelVoucherImage(
     const subLines = showSubRecipient
       ? wrapText(mctx, `Name on parcel: ${it.name_on_parcel.trim()}`, colDescW - 28)
       : [];
+    // Items inside the package (small lines, same style as the name-on-parcel line)
+    for (const line of contentLines(it)) subLines.push(...wrapText(mctx, `• ${line}`, colDescW - 28));
 
     const textBlockH = titleLines.length * 24 + (subLines.length > 0 ? subLines.length * 18 + 4 : 0);
     const height = Math.max(48, textBlockH + 22);

@@ -1,7 +1,6 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Customer } from '../types';
 import { strings } from '../strings';
-import { AlertTriangle, Check, PlusCircle } from 'lucide-react';
 
 interface SimilarCustomerModalProps {
   isOpen: boolean;
@@ -12,6 +11,8 @@ interface SimilarCustomerModalProps {
   onCancel: () => void;
 }
 
+const R = strings.receive;
+
 export const SimilarCustomerModal: React.FC<SimilarCustomerModalProps> = ({
   isOpen,
   typedName,
@@ -20,75 +21,73 @@ export const SimilarCustomerModal: React.FC<SimilarCustomerModalProps> = ({
   onCreateAnyway,
   onCancel,
 }) => {
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCancel();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onCancel]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-      <div className="w-full max-w-[370px] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl overflow-hidden border border-amber-200 dark:border-amber-900/60 animate-in fade-in zoom-in-95 duration-150 text-slate-800 dark:text-slate-100">
-        {/* Amber Header */}
-        <div className="bg-amber-500 text-white p-3.5 flex items-center gap-2.5">
-          <AlertTriangle className="w-5 h-5 flex-shrink-0" />
-          <div>
-            <h3 className="text-sm font-bold leading-tight">
-              {strings.receive.similarCustomersTitle}
-            </h3>
-            <p className="text-[11px] text-amber-100 mt-0.5">
-              Typed: &quot;<span className="font-bold underline">{typedName}</span>&quot;
-            </p>
-          </div>
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 font-ui">
+      <div className="absolute inset-0 bg-slate-950/50 dark:bg-black/80 backdrop-blur-[2px] motion-safe:animate-fade-in" onClick={onCancel} aria-hidden />
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="similar-title"
+        aria-describedby="similar-desc"
+        className="relative w-full max-w-sm bg-white dark:bg-slate-900 rounded-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden text-slate-800 dark:text-slate-100 motion-safe:animate-sheet-up"
+      >
+        <div className="p-4 pb-3 border-l-[3px] border-l-amber-500">
+          <h2 id="similar-title" className="text-base font-semibold text-slate-900 dark:text-white">
+            {R.similarCustomersTitle}
+          </h2>
+          <p id="similar-desc" className="mt-1 text-[13px] text-slate-600 dark:text-slate-300">
+            <span className="font-medium text-slate-900 dark:text-white">“{typedName}”</span> — {R.similarCustomersSubtitle}
+          </p>
         </div>
 
-        <div className="p-4 space-y-3">
-          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            {strings.receive.similarCustomersSubtitle}
-          </p>
-
-          {/* List of matching customers */}
-          <div className="max-h-48 overflow-y-auto space-y-2 border border-slate-200 dark:border-slate-800 rounded-xl p-2 bg-slate-50 dark:bg-slate-800/60">
-            {similarCustomers.map((c) => (
-              <div
-                key={c.id}
-                className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-2.5 rounded-lg flex items-center justify-between shadow-xs"
+        {/* Matches */}
+        <ul className="max-h-56 overflow-y-auto border-y border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+          {similarCustomers.map((c) => (
+            <li key={c.id} className="flex items-center gap-3 px-4 py-2">
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-sm font-medium text-slate-900 dark:text-white truncate">{c.name}</span>
+                  <span className="shrink-0 px-1.5 h-5 inline-flex items-center rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-[11px] font-semibold tabular-nums text-[#1E75BB] dark:text-[#5BA3DC]">
+                    {c.code}
+                  </span>
+                </span>
+                <span className="block text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">{c.phone || R.noPhone}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => onUseCustomer(c)}
+                className="shrink-0 h-9 px-4 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] text-white text-[13px] font-semibold transition-colors"
               >
-                <div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-bold text-xs text-slate-800 dark:text-slate-100">{c.name}</span>
-                    <span className="text-[10px] bg-[#1E75BB] text-white px-1.5 py-0.5 rounded font-mono font-bold">
-                      {c.code}
-                    </span>
-                  </div>
-                </div>
+                {R.useThisCustomerButton}
+              </button>
+            </li>
+          ))}
+        </ul>
 
-                <button
-                  type="button"
-                  onClick={() => onUseCustomer(c)}
-                  className="bg-[#1E75BB] hover:bg-[#165B94] text-white text-[11px] font-bold px-2.5 py-1.5 rounded-lg flex items-center gap-1 shadow-xs min-h-[38px] transition-colors"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>{strings.receive.useThisCustomerButton}</span>
-                </button>
-              </div>
-            ))}
-          </div>
-
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 px-3 py-1.5 font-medium min-h-[38px] transition-colors"
-            >
-              {strings.common.cancel}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onCreateAnyway()}
-              className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs font-bold px-3 py-1.5 rounded-xl flex items-center gap-1.5 min-h-[38px] transition-colors"
-            >
-              <PlusCircle className="w-4 h-4 text-amber-700 dark:text-amber-400" />
-              <span>{strings.receive.createNewAnywayButton}</span>
-            </button>
-          </div>
+        <div className="p-3 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="h-10 px-4 rounded-lg text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          >
+            {strings.common.cancel}
+          </button>
+          <button
+            type="button"
+            onClick={() => onCreateAnyway()}
+            className="h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          >
+            {R.createNewAnywayButton}
+          </button>
         </div>
       </div>
     </div>

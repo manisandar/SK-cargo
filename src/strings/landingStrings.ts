@@ -125,7 +125,7 @@ export const landingStrings: Record<'en' | 'my', LandingContent> = {
       step1Title: "Parcel Arrives",
       step1Desc: "Your parcel reaches our receiving warehouse facility safely.",
       step2Title: "Photo & Recording",
-      step2Desc: "HD photograph, weight in kg, size in inches, and arrival time are logged.",
+      step2Desc: "HD photograph, weight in kg, size in cm, and arrival time are logged.",
       step3Title: "Packed in Big Box",
       step3Desc: "Parcels are securely packed into master cartons to ensure full protection.",
       step4Title: "Dispatched & Delivered",

@@ -2,6 +2,7 @@ import {
   IRepository,
   CreateParcelInput,
   CreatePackageItemInput,
+  CreatePackageContentInput,
   ParcelFilters,
   PaginatedResult,
   PaginatedParcelsResult,
@@ -35,6 +36,7 @@ import {
   StatusHistory,
   ParcelStatus,
   CourierStatus,
+  CourierCheckpoint,
   StaffUser,
   CreateStaffUserInput,
   UpdateStaffUserInput,
@@ -44,12 +46,14 @@ import {
   ParcelStatusBreakdown,
   ParcelStatusLocation,
   DailyVolumeTrend,
+  PackageContent,
 } from '../types';
 import {
   clearSupabaseLocalSession,
   getSupabaseClient,
   setSessionPersistence,
 } from './supabaseClient';
+import { checkPackageEdit, contentWeight, contentsWeight, normalizeContents, RETURN_STATES } from './packageModel';
 import { getTodayIsoDate } from '../utils/date';
 import { generateThumbnail } from '../utils/imageCompression';
 import { drainPendingStorageCleanup, removeStoragePathsWithAck } from '../utils/storageCleanup';
@@ -68,7 +72,7 @@ import {
 const STORAGE_BUCKET = 'parcel-photos';
 const SIGNED_URL_EXPIRY_SEC = 3600; // 1 hour expiry (reused in memory for 50 min)
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB hard guard (client compresses to <= 250 KB)
-const MAX_PHOTOS_PER_PARCEL = 12;
+const MAX_PHOTOS_PER_ITEM = 30; // per package (parcel item), same as the database trigger
 const MAX_PHOTOS_PER_BOX = 10;
 const MAX_PHOTOS_PER_COURIER = 10;
 const EXPORT_RANGE_BATCH_SIZE = 1000;
@@ -80,15 +84,15 @@ const COLS = {
   SUB_NAME: 'id, customer_id, name',
   PARCEL: 'id, parcel_code, customer_id, received_at, total_qty, total_weight_kg, status, created_by, created_at',
   PARCEL_ITEM:
-    'id, parcel_id, item_index, item_name, sub_name_id, name_on_parcel, qty, weight_per_piece_kg, weight_kg, length_cm, width_cm, height_cm, created_at',
-  PARCEL_PHOTO: 'id, parcel_id, parcel_item_id, storage_path, thumbnail_path, created_at',
-  BOX: 'id, box_code, status, courier_id, created_by, created_at',
-  BOX_ITEM: 'id, box_id, parcel_id, parcel_item_id, qty, created_at',
+    'id, parcel_id, item_index, item_name, sub_name_id, name_on_parcel, qty, weight_per_piece_kg, weight_kg, length_cm, width_cm, height_cm, size_note, contents, reweigh_kg, created_at',
+  PARCEL_PHOTO: 'id, parcel_id, parcel_item_id, content_id, storage_path, thumbnail_path, created_at',
+  BOX: 'id, box_code, status, courier_id, weight_kg, length_cm, width_cm, height_cm, size_note, created_by, created_at',
+  BOX_ITEM: 'id, box_id, parcel_id, parcel_item_id, content_id, qty, created_at',
   BOX_PHOTO: 'id, box_id, storage_path, thumbnail_path, created_at',
-  COURIER: 'id, courier_code, truck_no, dispatch_date, status, created_by, created_at',
-  COURIER_LOOSE: 'id, courier_id, parcel_id, parcel_item_id, qty, created_at',
+  COURIER: 'id, courier_code, truck_no, dispatch_date, status, checkpoint, checkpoint_at, created_by, created_at',
+  COURIER_LOOSE: 'id, courier_id, parcel_id, parcel_item_id, content_id, qty, created_at',
   COURIER_PHOTO: 'id, courier_id, storage_path, thumbnail_path, created_at',
-  HISTORY: 'id, entity_type, entity_id, from_status, to_status, note, changed_by, changed_at',
+  HISTORY: 'id, entity_type, entity_id, from_status, to_status, note, entity_label, changed_by, changed_at',
 } as const;
 
 // Single-request PostgREST nested selects (explicit columns + disambiguated FK names, zero select('*'))
@@ -161,6 +165,7 @@ interface RawPhotoRow {
   id: string;
   parcel_id?: string;
   parcel_item_id?: string | null;
+  content_id?: string | null;
   box_id?: string;
   courier_id?: string;
   storage_path: string;
@@ -178,6 +183,7 @@ interface RawNestedBoxItem {
   box_id: string;
   parcel_id: string;
   parcel_item_id: string;
+  content_id?: string | null;
   qty: number;
   created_at: string;
   box?: (Box & { courier?: Courier | Courier[] | null }) | Array<Box & { courier?: Courier | Courier[] | null }> | null;
@@ -190,6 +196,7 @@ interface RawNestedLooseItem {
   courier_id: string;
   parcel_id: string;
   parcel_item_id: string;
+  content_id?: string | null;
   qty: number;
   created_at: string;
   courier?: Courier | Courier[] | null;
@@ -243,6 +250,58 @@ function collectPhotoPaths(photos: RawPhotoRow[], photoMode: PhotoSignMode, out:
 function toNum(v: unknown): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
+}
+
+/** Item lines as stored in parcel_items.contents (jsonb), cleaned up. */
+function parseContents(raw: unknown): PackageContent[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((c): c is Record<string, unknown> => !!c && typeof c === 'object' && typeof (c as { id?: unknown }).id === 'string')
+    .map((c) => ({
+      id: String(c.id),
+      name: typeof c.name === 'string' ? c.name : '',
+      qty: Math.max(1, Math.floor(toNum(c.qty) || 1)),
+      weight_per_piece_kg: c.weight_per_piece_kg == null || c.weight_per_piece_kg === '' ? null : toNum(c.weight_per_piece_kg),
+    }));
+}
+
+type PhotoJob = { itemId: string; blob: Blob; contentId: string | null };
+
+/** A new package row from the Receive / Add package form (one carton: qty 1, weight = scale reading). */
+function packageRow(input: CreatePackageItemInput, base: { id: string; parcel_id: string; item_index: number; created_at: string }) {
+  const weight = Number((Number(input.weight_kg) || 0).toFixed(2));
+  return {
+    ...base,
+    item_name: input.item_name?.trim() || '',
+    sub_name_id: input.sub_name_id || null,
+    name_on_parcel: input.name_on_parcel.trim(),
+    qty: 1,
+    weight_per_piece_kg: weight,
+    weight_kg: weight,
+    length_cm: Number(input.length_cm) || 0,
+    width_cm: Number(input.width_cm) || 0,
+    height_cm: Number(input.height_cm) || 0,
+    size_note: input.size_note?.trim() || null,
+    contents: normalizeContents(input.contents, undefined, true),
+    reweigh_kg: null,
+  };
+}
+
+/** Photos of a new package, each with the item line it shows (only ids that exist in the package). */
+function photoJobs(itemId: string, input: CreatePackageItemInput, contents: PackageContent[]): PhotoJob[] {
+  const ids = new Set(contents.map((c) => c.id));
+  return (input.photos || []).map((blob, k) => {
+    const tag = input.photo_content_ids?.[k] ?? null;
+    return { itemId, blob, contentId: tag && ids.has(tag) ? tag : null };
+  });
+}
+
+/** What a box / truck entry weighs: the rest of the package, or `qty` pieces of one item line. */
+function linkWeight(item: ParcelItemWithDetails, link: { content_id?: string | null; qty: number }) {
+  const content = link.content_id ? (item.contents.find((c) => c.id === link.content_id) ?? null) : null;
+  if (!content) return { content: null, weight_kg: item.remaining_weight_kg, known: true };
+  const kg = contentWeight(content, link.qty);
+  return { content, weight_kg: kg ?? 0, known: kg != null };
 }
 
 function getExtensionFromMime(mime: string): string {
@@ -802,6 +861,8 @@ export class SupabaseRepository implements IRepository {
         length_cm: toNum(row.length_cm),
         width_cm: toNum(row.width_cm),
         height_cm: toNum(row.height_cm),
+        reweigh_kg: row.reweigh_kg == null ? null : toNum(row.reweigh_kg),
+        contents: parseContents(row.contents),
       }))
       .sort((a, b) => (a.item_index || 0) - (b.item_index || 0));
 
@@ -817,6 +878,13 @@ export class SupabaseRepository implements IRepository {
     let totalInTransit = 0;
     let totalDelivered = 0;
 
+    const isReturnedState = p.status === 'to_be_returned' || p.status === 'returned';
+    const placeOf = (courier: Courier | null, box?: Box | null): ParcelStatusLocation['status'] => {
+      const s = courier ? courier.status : box?.status;
+      if (s === 'in_transit' || s === 'in_ygn' || s === 'delivered') return s;
+      return 'packed';
+    };
+
     for (const it of pItems) {
       const subName = unwrapOne(it.sub_name);
       const itemPhotos = pPhotos.filter((ph) => ph.parcel_item_id === it.id);
@@ -830,6 +898,7 @@ export class SupabaseRepository implements IRepository {
               const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
               return {
                 id: ph.id,
+                content_id: ph.content_id ?? null,
                 url: fullUrl,
                 thumbnail_url: thumbUrl,
                 storage_path: ph.storage_path,
@@ -837,87 +906,87 @@ export class SupabaseRepository implements IRepository {
               };
             });
 
-      const itemBoxRows = pBoxItems.filter((bi) => !bi.parcel_item_id || bi.parcel_item_id === it.id);
-      const itemLooseRows = pLooseItems.filter((li) => !li.parcel_item_id || li.parcel_item_id === it.id);
+      const contents = it.contents;
+      const packageName = it.item_name || it.name_on_parcel;
 
-      let itemPacked = 0;
-      let itemInTransit = 0;
-      let itemDelivered = 0;
-      const itemLocations: ParcelStatusLocation[] = [];
-
-      for (const bi of itemBoxRows) {
+      // Where this package (or some of its items) went
+      const links: { link: { qty: number; content_id?: string | null }; type: 'box' | 'courier'; loc: Omit<ParcelStatusLocation, 'item_name' | 'qty' | 'status'>; status: ParcelStatusLocation['status'] }[] = [];
+      for (const bi of pBoxItems.filter((r) => r.parcel_item_id === it.id)) {
         const box = unwrapOne(bi.box);
         if (!box) continue;
-        const qty = toNum(bi.qty);
-        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
-        let courierLabel = '';
-
         const courier = unwrapOne(box.courier);
-        if (courier) {
-          courierLabel = ` • Truck: ${courier.truck_no}`;
-          if (courier.status === 'in_transit') status = 'in_transit';
-          else if (courier.status === 'in_ygn') status = 'in_ygn';
-          else if (courier.status === 'delivered') status = 'delivered';
-        } else if (box.status === 'in_transit') {
-          status = 'in_transit';
-        } else if (box.status === 'in_ygn') {
-          status = 'in_ygn';
-        } else if (box.status === 'delivered') {
-          status = 'delivered';
-        }
-
-        if (status === 'packed') itemPacked += qty;
-        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += qty;
-        else if (status === 'delivered') itemDelivered += qty;
-
-        const loc: ParcelStatusLocation = {
+        links.push({
+          link: { qty: toNum(bi.qty), content_id: bi.content_id ?? null },
           type: 'box',
-          id: box.id,
-          code: box.box_code,
-          label: `${box.box_code}${courierLabel}`,
-          item_name: it.item_name || it.name_on_parcel,
-          qty,
-          status,
-        };
-        locations.push(loc);
-        itemLocations.push(loc);
+          loc: { type: 'box', id: box.id, code: box.box_code, label: `${box.box_code}${courier ? ` • Truck: ${courier.truck_no}` : ''}` },
+          status: placeOf(courier, box),
+        });
       }
-
-      for (const li of itemLooseRows) {
+      for (const li of pLooseItems.filter((r) => r.parcel_item_id === it.id)) {
         const courier = unwrapOne(li.courier);
         if (!courier) continue;
-        const qty = toNum(li.qty);
-        let status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered' = 'packed';
-        if (courier.status === 'in_transit') status = 'in_transit';
-        else if (courier.status === 'in_ygn') status = 'in_ygn';
-        else if (courier.status === 'delivered') status = 'delivered';
-
-        if (status === 'packed') itemPacked += qty;
-        else if (status === 'in_transit' || status === 'in_ygn') itemInTransit += qty;
-        else if (status === 'delivered') itemDelivered += qty;
-
-        const loc: ParcelStatusLocation = {
+        links.push({
+          link: { qty: toNum(li.qty), content_id: li.content_id ?? null },
           type: 'courier',
-          id: courier.id,
-          code: courier.courier_code,
-          label: `Truck: ${courier.truck_no}`,
-          item_name: it.item_name || it.name_on_parcel,
-          qty,
-          status,
-        };
-        locations.push(loc);
-        itemLocations.push(loc);
+          loc: { type: 'courier', id: courier.id, code: courier.courier_code, label: `Truck: ${courier.truck_no}` },
+          status: placeOf(courier),
+        });
       }
 
-      const isReturned = p.status === 'to_be_returned' || p.status === 'returned';
-      const itemStored = isReturned
-        ? 0
-        : Math.max(0, (it.qty || 1) - (itemPacked + itemInTransit + itemDelivered));
+      let wholeMoved = false;
+      let anyPacked = false;
+      let anyInTransit = false;
+      let anyDelivered = false;
+      let movedKg = 0;
+      const movedByLine = new Map<string, number>();
+      const lineLocations = new Map<string, ParcelStatusLocation[]>();
+      const itemLocations: ParcelStatusLocation[] = [];
 
+      for (const { link, loc, status } of links) {
+        if (status === 'packed') anyPacked = true;
+        else if (status === 'delivered') anyDelivered = true;
+        else anyInTransit = true;
+
+        const line = link.content_id ? contents.find((c) => c.id === link.content_id) : undefined;
+        const locEntry: ParcelStatusLocation = {
+          ...loc,
+          item_name: packageName,
+          content_name: line ? line.name : undefined,
+          qty: line ? link.qty : 1,
+          weight_kg: line ? (contentWeight(line, link.qty) ?? 0) : undefined,
+          status,
+        };
+        if (line) {
+          movedByLine.set(line.id, (movedByLine.get(line.id) || 0) + link.qty);
+          movedKg += contentWeight(line, link.qty) ?? 0;
+          lineLocations.set(line.id, [...(lineLocations.get(line.id) || []), locEntry]);
+        } else {
+          wholeMoved = true;
+        }
+        locations.push(locEntry);
+        itemLocations.push(locEntry);
+      }
+
+      const enrichedContents = contents.map((c) => ({
+        ...c,
+        stored_qty: wholeMoved || isReturnedState ? 0 : Math.max(0, c.qty - (movedByLine.get(c.id) || 0)),
+        locations: lineLocations.get(c.id) || [],
+      }));
+      const allLinesOut = contents.length > 0 && enrichedContents.every((c) => c.stored_qty === 0) && movedByLine.size > 0;
+
+      // Counts are in packages: a package is "stored" while it (or what is left of it) is in the warehouse
+      const itemStored = isReturnedState || wholeMoved || allLinesOut ? 0 : 1;
+      const itemPacked = anyPacked ? 1 : 0;
+      const itemInTransit = anyInTransit ? 1 : 0;
+      const itemDelivered = anyDelivered ? 1 : 0;
       totalStored += itemStored;
       totalPacked += itemPacked;
       totalInTransit += itemInTransit;
       totalDelivered += itemDelivered;
+
+      // The received weight is the truth: a re-weigh is only a note, so the stages always add up to intake
+      const remaining = Math.max(0, (it.weight_kg || 0) - movedKg);
+      for (const loc of itemLocations) if (loc.weight_kg === undefined) loc.weight_kg = Number(remaining.toFixed(2));
 
       enrichedItems.push({
         id: it.id,
@@ -929,9 +998,11 @@ export class SupabaseRepository implements IRepository {
         qty: it.qty,
         weight_per_piece_kg: it.weight_per_piece_kg,
         weight_kg: it.weight_kg,
+        reweigh_kg: it.reweigh_kg,
         length_cm: it.length_cm,
         width_cm: it.width_cm,
         height_cm: it.height_cm,
+        size_note: it.size_note ?? null,
         created_at: it.created_at,
         sub_name: subName,
         photos_count: itemPhotos.length,
@@ -943,11 +1014,16 @@ export class SupabaseRepository implements IRepository {
         in_transit_qty: itemInTransit,
         delivered_qty: itemDelivered,
         locations: itemLocations,
+        contents: enrichedContents,
+        contents_weight_kg: contentsWeight(contents),
+        opened: movedByLine.size > 0,
+        remaining_weight_kg: Number(remaining.toFixed(2)),
       });
     }
 
-    const calculatedTotalQty = p.total_qty ?? pItems.reduce((s, it) => s + (it.qty || 0), 0);
-    const calculatedTotalWeight = p.total_weight_kg ?? pItems.reduce((s, it) => s + (it.weight_kg || 0), 0);
+    // Totals: number of packages and their measured weights
+    const calculatedTotalQty = pItems.length || p.total_qty;
+    const calculatedTotalWeight = pItems.length ? pItems.reduce((s, it) => s + (it.weight_kg || 0), 0) : p.total_weight_kg;
 
     const breakdown: ParcelStatusBreakdown = {
       stored_qty: totalStored,
@@ -958,13 +1034,13 @@ export class SupabaseRepository implements IRepository {
     };
 
     let primaryStatus: ParcelStatus = p.status || 'stored';
-    if (p.status === 'to_be_returned' || p.status === 'returned') {
+    if (isReturnedState) {
       primaryStatus = p.status;
-    } else if (breakdown.delivered_qty === calculatedTotalQty && calculatedTotalQty > 0) {
+    } else if (totalStored === 0 && totalPacked === 0 && totalInTransit === 0 && totalDelivered > 0) {
       primaryStatus = 'delivered';
-    } else if (breakdown.in_transit_qty > 0) {
+    } else if (totalInTransit > 0) {
       primaryStatus = 'in_transit';
-    } else if (breakdown.packed_qty > 0) {
+    } else if (totalPacked > 0) {
       primaryStatus = 'packed';
     } else {
       primaryStatus = 'stored';
@@ -993,7 +1069,7 @@ export class SupabaseRepository implements IRepository {
       for (const row of rows) {
         const seenItems = new Set<string>();
         for (const ph of asArray(row.parcel_photos)) {
-          const itemKey = ph.parcel_item_id || '__parcel__';
+          const itemKey = `${ph.parcel_item_id || '__parcel__'}:${ph.content_id || ''}`;
           if (seenItems.has(itemKey)) continue;
           seenItems.add(itemKey);
           const thumbKey = ph.thumbnail_path || ph.storage_path;
@@ -1180,9 +1256,8 @@ export class SupabaseRepository implements IRepository {
       throw new Error('A parcel must contain at least 1 package item.');
     }
 
-    const totalPhotos = input.items.reduce((sum, it) => sum + (it.photos?.length || 0), 0);
-    if (totalPhotos > MAX_PHOTOS_PER_PARCEL) {
-      throw new Error(`Maximum ${MAX_PHOTOS_PER_PARCEL} photos allowed per parcel.`);
+    if (input.items.some((it) => (it.photos?.length || 0) > MAX_PHOTOS_PER_ITEM)) {
+      throw new Error(`Maximum ${MAX_PHOTOS_PER_ITEM} photos allowed per package.`);
     }
 
     const parcelCode = await this.getNextParcelCode();
@@ -1192,38 +1267,16 @@ export class SupabaseRepository implements IRepository {
     let totalQty = 0;
     let totalWeight = 0;
     const itemRows: Array<Record<string, unknown>> = [];
-    const itemPhotoJobs: Array<{ itemId: string; blob: Blob }> = [];
+    const itemPhotoJobs: PhotoJob[] = [];
 
     for (let i = 0; i < input.items.length; i++) {
       const itemIn = input.items[i];
       const itemId = crypto.randomUUID();
-      const qty = Math.max(1, itemIn.qty || 1);
-      const wPerPiece = itemIn.weight_per_piece_kg || 0;
-      const wTotal = itemIn.weight_kg ?? Number((qty * wPerPiece).toFixed(2));
-      totalQty += qty;
-      totalWeight += wTotal;
-
-      itemRows.push({
-        id: itemId,
-        parcel_id: parcelId,
-        item_index: i + 1,
-        item_name: itemIn.item_name?.trim() || '',
-        sub_name_id: itemIn.sub_name_id || null,
-        name_on_parcel: itemIn.name_on_parcel.trim(),
-        qty,
-        weight_per_piece_kg: wPerPiece,
-        weight_kg: wTotal,
-        length_cm: itemIn.length_cm || 0,
-        width_cm: itemIn.width_cm || 0,
-        height_cm: itemIn.height_cm || 0,
-        created_at: now,
-      });
-
-      if (itemIn.photos && itemIn.photos.length > 0) {
-        for (const blob of itemIn.photos) {
-          itemPhotoJobs.push({ itemId, blob });
-        }
-      }
+      const row = packageRow(itemIn, { id: itemId, parcel_id: parcelId, item_index: i + 1, created_at: now });
+      totalQty += 1;
+      totalWeight += row.weight_kg;
+      itemRows.push(row);
+      itemPhotoJobs.push(...photoJobs(itemId, itemIn, row.contents));
     }
 
     const initialStatus: ParcelStatus = input.status || 'stored';
@@ -1260,6 +1313,7 @@ export class SupabaseRepository implements IRepository {
             id: crypto.randomUUID(),
             parcel_id: parcelId,
             parcel_item_id: job.itemId,
+            content_id: job.contentId,
             storage_path: uploaded.storage_path,
             thumbnail_path: uploaded.thumbnail_path,
             created_at: now,
@@ -1291,46 +1345,32 @@ export class SupabaseRepository implements IRepository {
     itemIn: CreatePackageItemInput,
     _userId: string
   ): Promise<ParcelWithDetails> {
-    const { data: existingItems, error: iErr } = await this.sb
-      .from('parcel_items')
-      .select('id, item_index, qty, weight_kg')
-      .eq('parcel_id', parcelId);
+    const [{ data: parcelRow, error: pErr }, { data: existingItems, error: iErr }] = await Promise.all([
+      this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
+      this.sb.from('parcel_items').select('id, item_index, weight_kg').eq('parcel_id', parcelId),
+    ]);
+    if (pErr) throw new Error(pErr.message);
     if (iErr) throw new Error(iErr.message);
-
-    const maxIdx = (existingItems || []).reduce((m, r) => Math.max(m, toNum(r.item_index)), 0);
-    const nextIdx = maxIdx + 1;
-    const itemId = crypto.randomUUID();
-    const qty = Math.max(1, itemIn.qty || 1);
-    const wPerPiece = itemIn.weight_per_piece_kg || 0;
-    const wTotal = itemIn.weight_kg ?? Number((qty * wPerPiece).toFixed(2));
-    const now = new Date().toISOString();
-
-    const { error: insErr } = await this.sb.from('parcel_items').insert({
-      id: itemId,
-      parcel_id: parcelId,
-      item_index: nextIdx,
-      item_name: itemIn.item_name?.trim() || '',
-      sub_name_id: itemIn.sub_name_id || null,
-      name_on_parcel: itemIn.name_on_parcel.trim(),
-      qty,
-      weight_per_piece_kg: wPerPiece,
-      weight_kg: wTotal,
-      length_cm: itemIn.length_cm || 0,
-      width_cm: itemIn.width_cm || 0,
-      height_cm: itemIn.height_cm || 0,
-      created_at: now,
-    });
-    if (insErr) throw new Error(insErr.message);
-
-    if (itemIn.photos && itemIn.photos.length > 0) {
-      for (const blob of itemIn.photos) {
-        await this.addParcelPhoto(parcelId, itemId, blob);
-      }
+    if (!parcelRow) throw new Error('Parcel not found.');
+    if (parcelRow.status === 'delivered' || RETURN_STATES.includes(parcelRow.status)) {
+      throw new Error('Packages can no longer be added to this parcel.');
+    }
+    if ((itemIn.photos?.length || 0) > MAX_PHOTOS_PER_ITEM) {
+      throw new Error(`Maximum ${MAX_PHOTOS_PER_ITEM} photos allowed per package.`);
     }
 
-    const totalQty = (existingItems || []).reduce((s, r) => s + toNum(r.qty), 0) + qty;
-    const totalWeight = (existingItems || []).reduce((s, r) => s + toNum(r.weight_kg), 0) + wTotal;
+    const maxIdx = (existingItems || []).reduce((m, r) => Math.max(m, toNum(r.item_index)), 0);
+    const itemId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const row = packageRow(itemIn, { id: itemId, parcel_id: parcelId, item_index: maxIdx + 1, created_at: now });
 
+    const { error: insErr } = await this.sb.from('parcel_items').insert(row);
+    if (insErr) throw new Error(insErr.message);
+
+    await this.uploadItemPhotos(parcelId, photoJobs(itemId, itemIn, row.contents), now);
+
+    const totalQty = (existingItems || []).length + 1;
+    const totalWeight = (existingItems || []).reduce((s, r) => s + toNum(r.weight_kg), 0) + row.weight_kg;
     await this.sb
       .from('parcels')
       .update({ total_qty: totalQty, total_weight_kg: Number(totalWeight.toFixed(2)) })
@@ -1338,6 +1378,33 @@ export class SupabaseRepository implements IRepository {
 
     this.markResourcesStale(['parcels', 'customers', 'kpi']);
     return (await this.getParcelById(parcelId))!;
+  }
+
+  /** Upload package photos (with their item-line tag) and add their rows; removes uploads if the insert fails. */
+  private async uploadItemPhotos(parcelId: string, jobs: PhotoJob[], now: string): Promise<void> {
+    if (jobs.length === 0) return;
+    const rows: Array<Record<string, unknown>> = [];
+    const paths: Array<string | null> = [];
+    try {
+      for (const job of jobs) {
+        const uploaded = await this.uploadPhotoWithThumbnail(`parcels/${parcelId}`, job.blob);
+        paths.push(uploaded.storage_path, uploaded.thumbnail_path);
+        rows.push({
+          id: crypto.randomUUID(),
+          parcel_id: parcelId,
+          parcel_item_id: job.itemId,
+          content_id: job.contentId,
+          storage_path: uploaded.storage_path,
+          thumbnail_path: uploaded.thumbnail_path,
+          created_at: now,
+        });
+      }
+      const { error } = await this.sb.from('parcel_photos').insert(rows);
+      if (error) throw new Error(error.message);
+    } catch (err) {
+      await this.removeStoragePaths(paths);
+      throw err;
+    }
   }
 
   async updateParcelStatus(
@@ -1364,6 +1431,19 @@ export class SupabaseRepository implements IRepository {
       userId,
       note || 'Marked as Returned by Admin'
     );
+  }
+
+  async removePackage(itemId: string, _userId: string): Promise<ParcelWithDetails> {
+    const { data: row, error: fErr } = await this.sb.from('parcel_items').select('parcel_id').eq('id', itemId).maybeSingle();
+    if (fErr) throw new Error(fErr.message);
+    if (!row) throw new Error('Package not found.');
+    const { data: photoRows } = await this.sb.from('parcel_photos').select('storage_path, thumbnail_path').eq('parcel_item_id', itemId);
+    // Server checks: nothing moved, at least one package stays, return lock; renumbers and logs it
+    const { error } = await this.sb.rpc('rpc_remove_package', { p_item_id: itemId });
+    if (error) throw new Error(error.message);
+    await this.removeStoragePaths((photoRows || []).flatMap((p) => [p.storage_path, p.thumbnail_path]));
+    this.markResourcesStale(['parcels', 'customers', 'kpi']);
+    return (await this.getParcelById(row.parcel_id as string))!;
   }
 
   async deleteParcel(
@@ -1444,61 +1524,64 @@ export class SupabaseRepository implements IRepository {
       length_cm?: number;
       width_cm?: number;
       height_cm?: number;
+      size_note?: string | null;
       new_photos?: Blob[];
+      contents?: CreatePackageContentInput[];
+      reweigh_kg?: number | null;
     },
     _userId: string
   ): Promise<ParcelWithDetails> {
-    const { data: item, error: fErr } = await this.sb
-      .from('parcel_items')
-      .select(COLS.PARCEL_ITEM)
-      .eq('id', itemId)
-      .single();
-    if (fErr || !item) throw new Error('Parcel item not found');
+    const { data: itemRow, error: fErr } = await this.sb.from('parcel_items').select('id, parcel_id').eq('id', itemId).maybeSingle();
+    if (fErr || !itemRow) throw new Error('Parcel item not found');
+    const parcelId = itemRow.parcel_id as string;
 
-    const nextQty = data.qty !== undefined ? Math.max(1, data.qty) : toNum(item.qty);
-    const nextWpp =
-      data.weight_per_piece_kg !== undefined
-        ? data.weight_per_piece_kg
-        : toNum(item.weight_per_piece_kg);
-    const nextWeight =
-      data.weight_kg !== undefined ? data.weight_kg : Number((nextQty * nextWpp).toFixed(2));
+    // Same edit rules as the screens: return lock, moved items keep their kg, weight locked once opened
+    const [enriched, me] = await Promise.all([this.getParcelById(parcelId), this.getCurrentUser()]);
+    const current = enriched?.items.find((x) => x.id === itemId);
+    if (enriched && RETURN_STATES.includes(enriched.status) && me?.role !== 'admin') {
+      throw new Error('This parcel is flagged for return and is locked.');
+    }
+    if (enriched && current) checkPackageEdit(current, enriched.status, me?.role, data);
 
-    const updates: Record<string, unknown> = {
-      qty: nextQty,
-      weight_per_piece_kg: nextWpp,
-      weight_kg: nextWeight,
-    };
+    const updates: Record<string, unknown> = {};
     if (data.item_name !== undefined) updates.item_name = data.item_name.trim();
     if (data.sub_name_id !== undefined) updates.sub_name_id = data.sub_name_id;
     if (data.name_on_parcel !== undefined) updates.name_on_parcel = data.name_on_parcel.trim();
-    if (data.length_cm !== undefined) updates.length_cm = data.length_cm;
-    if (data.width_cm !== undefined) updates.width_cm = data.width_cm;
-    if (data.height_cm !== undefined) updates.height_cm = data.height_cm;
+    // One package = one carton: its weight is the scale reading
+    if (data.weight_kg !== undefined) {
+      const w = Number(Number(data.weight_kg).toFixed(2));
+      updates.weight_kg = w;
+      updates.weight_per_piece_kg = w;
+      updates.qty = 1;
+    }
+    if (data.contents !== undefined) updates.contents = normalizeContents(data.contents, current?.contents);
+    if (data.reweigh_kg !== undefined) updates.reweigh_kg = data.reweigh_kg;
+    if (data.length_cm !== undefined) updates.length_cm = Number(data.length_cm) || 0;
+    if (data.width_cm !== undefined) updates.width_cm = Number(data.width_cm) || 0;
+    if (data.height_cm !== undefined) updates.height_cm = Number(data.height_cm) || 0;
+    if (data.size_note !== undefined) updates.size_note = data.size_note?.trim() || null;
 
-    const { error: uErr } = await this.sb.from('parcel_items').update(updates).eq('id', itemId);
-    if (uErr) throw new Error(uErr.message);
+    if (Object.keys(updates).length > 0) {
+      const { error: uErr } = await this.sb.from('parcel_items').update(updates).eq('id', itemId);
+      if (uErr) throw new Error(uErr.message);
+    }
 
     if (data.new_photos && data.new_photos.length > 0) {
       for (const blob of data.new_photos) {
-        await this.addParcelPhoto(item.parcel_id as string, itemId, blob);
+        await this.addParcelPhoto(parcelId, itemId, blob);
       }
     }
 
-    // Recalculate parent parcel totals
-    const { data: allItems } = await this.sb
-      .from('parcel_items')
-      .select('qty, weight_kg')
-      .eq('parcel_id', item.parcel_id);
-    const totalQty = (allItems || []).reduce((s, r) => s + toNum(r.qty), 0);
+    // Parent totals: number of packages and their measured weights
+    const { data: allItems } = await this.sb.from('parcel_items').select('weight_kg').eq('parcel_id', parcelId);
     const totalWeight = (allItems || []).reduce((s, r) => s + toNum(r.weight_kg), 0);
-
     await this.sb
       .from('parcels')
-      .update({ total_qty: totalQty, total_weight_kg: Number(totalWeight.toFixed(2)) })
-      .eq('id', item.parcel_id);
+      .update({ total_qty: (allItems || []).length, total_weight_kg: Number(totalWeight.toFixed(2)) })
+      .eq('id', parcelId);
 
     this.markResourcesStale(['parcels', 'customers', 'boxes', 'couriers', 'kpi']);
-    return (await this.getParcelById(item.parcel_id as string))!;
+    return (await this.getParcelById(parcelId))!;
   }
 
   async getNextParcelCode(): Promise<string> {
@@ -1534,6 +1617,7 @@ export class SupabaseRepository implements IRepository {
       id: r.id,
       parcel_id: r.parcel_id || parcelId,
       parcel_item_id: r.parcel_item_id || null,
+      content_id: r.content_id ?? null,
       blob: new Blob(),
       storage_path: r.storage_path,
       thumbnail_path: r.thumbnail_path || undefined,
@@ -1550,7 +1634,9 @@ export class SupabaseRepository implements IRepository {
       this.sb.from('parcels').select('id, status').eq('id', parcelId).maybeSingle(),
       this.sb.from('box_items').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId),
       this.sb.from('courier_loose_items').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId),
-      this.sb.from('parcel_photos').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId),
+      parcelItemId
+        ? this.sb.from('parcel_photos').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId).eq('parcel_item_id', parcelItemId)
+        : this.sb.from('parcel_photos').select('id', { count: 'exact', head: true }).eq('parcel_id', parcelId).is('parcel_item_id', null),
     ]);
 
     if (!parcelRow) throw new Error('Parcel not found.');
@@ -1558,8 +1644,8 @@ export class SupabaseRepository implements IRepository {
       throw new Error('Parcel photos can only be added while the parcel is in Stored status.');
     }
 
-    if ((count ?? 0) >= MAX_PHOTOS_PER_PARCEL) {
-      throw new Error(`Maximum ${MAX_PHOTOS_PER_PARCEL} photos allowed per parcel.`);
+    if ((count ?? 0) >= MAX_PHOTOS_PER_ITEM) {
+      throw new Error(`Maximum ${MAX_PHOTOS_PER_ITEM} photos allowed per package.`);
     }
 
     const uploaded = await this.uploadPhotoWithThumbnail(`parcels/${parcelId}`, blob);
@@ -1608,90 +1694,53 @@ export class SupabaseRepository implements IRepository {
     this.markResourcesStale(['parcels', 'boxes', 'couriers']);
   }
 
+  async setParcelPhotoContent(photoId: string, contentId: string | null): Promise<void> {
+    const { error } = await this.sb.rpc('rpc_set_photo_content', { p_photo_id: photoId, p_content_id: contentId });
+    if (error) throw new Error(error.message);
+    this.markResourcesStale(['parcels', 'boxes', 'couriers']);
+  }
+
   // --------------------------------------------------------------------------
   // Boxes (Repacking) — Single-Request PostgREST Nested Joins
   // --------------------------------------------------------------------------
-  private buildEmbeddedParcelAndItem(
-    rawParcel: (Parcel & { customer?: Customer | Customer[] | null }) | null,
-    rawItem: RawNestedParcelItem | null,
-    qty: number,
-    photoMode: PhotoSignMode,
-    signedMap: Map<string, string>
-  ): { parcel: ParcelWithDetails; item: ParcelItemWithDetails; weightKg: number } | null {
-    if (!rawParcel || !rawItem) return null;
-    const customer = unwrapOne(rawParcel.customer) || undefined;
-    const subName = unwrapOne(rawItem.sub_name);
-    const itemPhotos = asArray(rawItem.parcel_photos);
+  /** Fully worked-out parcels (all their box / truck entries) for the given ids, so packages and weights match the parcel pages. */
+  private async fetchParcelMap(parcelIds: string[], photoMode: PhotoSignMode): Promise<Map<string, ParcelWithDetails>> {
+    const ids = Array.from(new Set(parcelIds.filter(Boolean)));
+    const map = new Map<string, ParcelWithDetails>();
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      const { data, error } = await this.sb
+        .from('parcels')
+        .select(photoMode === 'none' ? SELECT_PARCEL_BASE : SELECT_PARCEL_WITH_PHOTOS)
+        .in('id', chunk);
+      if (error) throw new Error(error.message);
+      const parcels = await this.hydrateNestedParcels((data || []) as unknown as RawNestedParcel[], photoMode);
+      for (const p of parcels) map.set(p.id, p);
+    }
+    return map;
+  }
 
-    const photoObjects: ParcelItemPhoto[] =
-      photoMode === 'none'
-        ? []
-        : itemPhotos.map((ph) => {
-            const thumbKey = ph.thumbnail_path || ph.storage_path;
-            const thumbUrl = signedMap.get(thumbKey) || '';
-            const fullUrl = photoMode === 'full' ? signedMap.get(ph.storage_path) || thumbUrl : thumbUrl;
-            return {
-              id: ph.id,
-              url: fullUrl,
-              thumbnail_url: thumbUrl,
-              storage_path: ph.storage_path,
-              thumbnail_path: ph.thumbnail_path || undefined,
-            };
-          });
-
-    const weightPerPiece = toNum(rawItem.weight_per_piece_kg);
-    const enrichedItem: ParcelItemWithDetails = {
-      id: rawItem.id,
-      parcel_id: rawItem.parcel_id,
-      item_index: rawItem.item_index,
-      item_name: rawItem.item_name || '',
-      sub_name_id: rawItem.sub_name_id,
-      name_on_parcel: rawItem.name_on_parcel,
-      qty: toNum(rawItem.qty),
-      weight_per_piece_kg: weightPerPiece,
-      weight_kg: toNum(rawItem.weight_kg),
-      length_cm: toNum(rawItem.length_cm),
-      width_cm: toNum(rawItem.width_cm),
-      height_cm: toNum(rawItem.height_cm),
-      created_at: rawItem.created_at,
-      sub_name: subName,
-      photos_count: itemPhotos.length,
-      photo_urls: photoObjects.map((po) => po.url),
-      thumbnail_urls: photoObjects.map((po) => po.thumbnail_url || po.url),
-      photos: photoObjects,
-      stored_qty: 0,
-      packed_qty: qty,
-      in_transit_qty: 0,
-      delivered_qty: 0,
-      locations: [],
-    };
-
-    const parcel: ParcelWithDetails = {
-      id: rawParcel.id,
-      parcel_code: rawParcel.parcel_code,
-      customer_id: rawParcel.customer_id,
-      received_at: rawParcel.received_at,
-      total_qty: toNum(rawParcel.total_qty),
-      total_weight_kg: toNum(rawParcel.total_weight_kg),
-      status: rawParcel.status,
-      created_by: rawParcel.created_by,
-      created_at: rawParcel.created_at,
-      customer,
-      items: [enrichedItem],
-      photos_count: itemPhotos.length,
-      breakdown: {
-        stored_qty: 0,
-        packed_qty: qty,
-        in_transit_qty: 0,
-        delivered_qty: 0,
-        locations: [],
-      },
-    };
-
+  /** One box / truck entry, built from its worked-out parcel. */
+  private buildLinkEntry(
+    link: { id: string; parcel_id: string; parcel_item_id: string; content_id?: string | null; qty: number },
+    parcelMap: Map<string, ParcelWithDetails>
+  ): BoxItemWithParcel | null {
+    const parcel = parcelMap.get(link.parcel_id);
+    if (!parcel) return null;
+    const item = parcel.items.find((it) => it.id === link.parcel_item_id);
+    if (!item) return null;
+    const qty = toNum(link.qty);
+    const w = linkWeight(item, { content_id: link.content_id ?? null, qty });
     return {
+      id: link.id,
+      parcel_id: parcel.id,
+      parcel_item_id: item.id,
       parcel,
-      item: enrichedItem,
-      weightKg: Number((qty * weightPerPiece).toFixed(2)),
+      item,
+      content: w.content,
+      qty,
+      weight_kg: w.weight_kg,
+      weight_known: w.known,
     };
   }
 
@@ -1739,6 +1788,7 @@ export class SupabaseRepository implements IRepository {
     raw: RawNestedBox,
     photoMode: PhotoSignMode,
     signedMap: Map<string, string>,
+    parcelMap: Map<string, ParcelWithDetails>,
     overrideCourier?: Courier | null
   ): BoxWithDetails {
     const courier = overrideCourier !== undefined ? overrideCourier : unwrapOne(raw.courier);
@@ -1747,30 +1797,16 @@ export class SupabaseRepository implements IRepository {
 
     const items: BoxItemWithParcel[] = [];
     let totalPieces = 0;
+    let contentPieces = 0;
     let totalWeight = 0;
 
     for (const bi of bItems) {
-      const qty = toNum(bi.qty);
-      const built = this.buildEmbeddedParcelAndItem(
-        unwrapOne(bi.parcel),
-        unwrapOne(bi.item),
-        qty,
-        photoMode,
-        signedMap
-      );
-      if (!built) continue;
-      totalPieces += qty;
-      totalWeight += built.weightKg;
-
-      items.push({
-        id: bi.id,
-        parcel_id: built.parcel.id,
-        parcel_item_id: built.item.id,
-        parcel: built.parcel,
-        item: built.item,
-        qty,
-        weight_kg: built.weightKg,
-      });
+      const entry = this.buildLinkEntry(bi, parcelMap);
+      if (!entry) continue;
+      if (entry.content) contentPieces += entry.qty;
+      else totalPieces += 1;
+      totalWeight += entry.weight_kg;
+      items.push(entry);
     }
 
     const photoObjs: BoxPhotoWithUrl[] =
@@ -1794,13 +1830,21 @@ export class SupabaseRepository implements IRepository {
       box_code: raw.box_code,
       status: raw.status,
       courier_id: raw.courier_id,
+      weight_kg: raw.weight_kg == null ? null : toNum(raw.weight_kg),
+      length_cm: raw.length_cm == null ? null : toNum(raw.length_cm),
+      width_cm: raw.width_cm == null ? null : toNum(raw.width_cm),
+      height_cm: raw.height_cm == null ? null : toNum(raw.height_cm),
+      size_note: raw.size_note ?? null,
       created_by: raw.created_by,
       created_at: raw.created_at,
       courier,
       items,
       parcels_count: items.length,
+      content_pieces: contentPieces,
+      contents_weight_kg: Number(totalWeight.toFixed(2)),
       total_pieces: totalPieces,
-      total_weight_kg: Number(totalWeight.toFixed(2)),
+      // A weighed box counts its scale reading (carton included), else what is inside
+      total_weight_kg: raw.weight_kg != null && toNum(raw.weight_kg) > 0 ? toNum(raw.weight_kg) : Number(totalWeight.toFixed(2)),
       photos: photoObjs,
       photo_urls: photoObjs.map((p) => p.url),
       thumbnail_urls: photoObjs.map((p) => p.thumbnail_url || p.url),
@@ -1819,9 +1863,11 @@ export class SupabaseRepository implements IRepository {
     } else if (photoMode === 'full') {
       for (const row of rows) this.collectBoxPhotoPaths(row, 'full', pathsToSign);
     }
-    const signedMap =
-      pathsToSign.length > 0 ? await this.signPathsBatch(pathsToSign) : new Map<string, string>();
-    return rows.map((r) => this.mapNestedBoxSync(r, photoMode, signedMap));
+    const [signedMap, parcelMap] = await Promise.all([
+      pathsToSign.length > 0 ? this.signPathsBatch(pathsToSign) : Promise.resolve(new Map<string, string>()),
+      this.fetchParcelMap(rows.flatMap((r) => asArray(r.box_items).map((bi) => bi.parcel_id)), photoMode),
+    ]);
+    return rows.map((r) => this.mapNestedBoxSync(r, photoMode, signedMap, parcelMap));
   }
 
   async getBoxes(): Promise<BoxWithDetails[]> {
@@ -1840,8 +1886,7 @@ export class SupabaseRepository implements IRepository {
       if (batch.length < EXPORT_RANGE_BATCH_SIZE) break;
       from += EXPORT_RANGE_BATCH_SIZE;
     }
-    const emptySigned = new Map<string, string>();
-    return allRaw.map((r) => this.mapNestedBoxSync(r, 'none', emptySigned));
+    return this.hydrateNestedBoxes(allRaw, 'none');
   }
 
   async getBoxesPaginated(filters?: BoxFilters): Promise<PaginatedResult<BoxWithDetails>> {
@@ -1941,6 +1986,8 @@ export class SupabaseRepository implements IRepository {
       created_by: userId,
       created_at: createdAt,
       courier: null,
+      content_pieces: 0,
+      contents_weight_kg: 0,
       items: [],
       parcels_count: 0,
       total_pieces: 0,
@@ -1956,14 +2003,16 @@ export class SupabaseRepository implements IRepository {
     parcelId: string,
     parcelItemId: string,
     qty: number,
-    _userId: string
+    _userId: string,
+    contentId?: string | null
   ): Promise<void> {
-    // 1 SINGLE atomic, row-locked Postgres RPC (validates box lock, prevents over-allocation, updates parcel status & audit log!)
+    // 1 SINGLE atomic, row-locked Postgres RPC (validates box lock, prevents over-allocation, merges entries, updates parcel status & audit log!)
     const { error } = await this.sb.rpc('rpc_pack_item_to_box', {
       p_box_id: boxId,
       p_parcel_id: parcelId,
       p_parcel_item_id: parcelItemId,
-      p_qty: qty,
+      p_qty: contentId ? qty : 1,
+      p_content_id: contentId || null,
     });
     if (error) throw new Error(error.message);
     this.markResourcesStale(['boxes', 'parcels', 'kpi']);
@@ -1976,6 +2025,24 @@ export class SupabaseRepository implements IRepository {
     });
     if (error) throw new Error(error.message);
     this.markResourcesStale(['boxes', 'parcels', 'kpi']);
+  }
+
+  async updateBoxDetails(
+    boxId: string,
+    data: { weight_kg?: number | null; length_cm?: number | null; width_cm?: number | null; height_cm?: number | null; size_note?: string | null },
+    _userId: string
+  ): Promise<BoxWithDetails> {
+    const { error } = await this.sb.rpc('rpc_update_box_details', {
+      p_box_id: boxId,
+      p_weight_kg: data.weight_kg ?? null,
+      p_length_cm: data.length_cm ?? null,
+      p_width_cm: data.width_cm ?? null,
+      p_height_cm: data.height_cm ?? null,
+      p_size_note: data.size_note ?? null,
+    });
+    if (error) throw new Error(error.message);
+    this.markResourcesStale(['boxes', 'couriers', 'kpi']);
+    return (await this.getBoxById(boxId))!;
   }
 
   async deleteBox(boxId: string, _userId: string): Promise<void> {
@@ -2075,7 +2142,8 @@ export class SupabaseRepository implements IRepository {
   private mapNestedCourierSync(
     raw: RawNestedCourier,
     photoMode: PhotoSignMode,
-    signedMap: Map<string, string>
+    signedMap: Map<string, string>,
+    parcelMap: Map<string, ParcelWithDetails>
   ): CourierWithDetails {
     const courierObj: Courier = {
       id: raw.id,
@@ -2083,18 +2151,21 @@ export class SupabaseRepository implements IRepository {
       truck_no: raw.truck_no,
       dispatch_date: raw.dispatch_date,
       status: raw.status,
+      checkpoint: raw.checkpoint ?? null,
+      checkpoint_at: raw.checkpoint_at ?? null,
       created_by: raw.created_by,
       created_at: raw.created_at,
     };
 
     const cBoxes = asArray(raw.boxes).map((b) =>
-      this.mapNestedBoxSync(b, photoMode, signedMap, courierObj)
+      this.mapNestedBoxSync(b, photoMode, signedMap, parcelMap, courierObj)
     );
     const cLooseRows = asArray(raw.courier_loose_items);
     const cPhotos = asArray(raw.courier_photos);
 
     let totalPieces = 0;
     let totalWeight = 0;
+    // A weighed box counts its scale reading (carton included), otherwise its items' kg
     for (const b of cBoxes) {
       totalPieces += b.total_pieces;
       totalWeight += b.total_weight_kg;
@@ -2102,27 +2173,11 @@ export class SupabaseRepository implements IRepository {
 
     const looseItems: CourierLooseItemWithParcel[] = [];
     for (const li of cLooseRows) {
-      const qty = toNum(li.qty);
-      const built = this.buildEmbeddedParcelAndItem(
-        unwrapOne(li.parcel),
-        unwrapOne(li.item),
-        qty,
-        photoMode,
-        signedMap
-      );
-      if (!built) continue;
-      totalPieces += qty;
-      totalWeight += built.weightKg;
-
-      looseItems.push({
-        id: li.id,
-        parcel_id: built.parcel.id,
-        parcel_item_id: built.item.id,
-        parcel: built.parcel,
-        item: built.item,
-        qty,
-        weight_kg: built.weightKg,
-      });
+      const entry = this.buildLinkEntry(li, parcelMap);
+      if (!entry) continue;
+      if (!entry.content) totalPieces += 1;
+      totalWeight += entry.weight_kg;
+      looseItems.push(entry);
     }
 
     const photoObjs: CourierPhotoWithUrl[] =
@@ -2208,9 +2263,15 @@ export class SupabaseRepository implements IRepository {
         }
       }
     }
-    const signedMap =
-      pathsToSign.length > 0 ? await this.signPathsBatch(pathsToSign) : new Map<string, string>();
-    return rows.map((r) => this.mapNestedCourierSync(r, photoMode, signedMap));
+    const parcelIds = rows.flatMap((r) => [
+      ...asArray(r.courier_loose_items).map((li) => li.parcel_id),
+      ...asArray(r.boxes).flatMap((b) => asArray(b.box_items).map((bi) => bi.parcel_id)),
+    ]);
+    const [signedMap, parcelMap] = await Promise.all([
+      pathsToSign.length > 0 ? this.signPathsBatch(pathsToSign) : Promise.resolve(new Map<string, string>()),
+      this.fetchParcelMap(parcelIds, photoMode),
+    ]);
+    return rows.map((r) => this.mapNestedCourierSync(r, photoMode, signedMap, parcelMap));
   }
 
   async getCouriers(): Promise<CourierWithDetails[]> {
@@ -2229,8 +2290,7 @@ export class SupabaseRepository implements IRepository {
       if (batch.length < EXPORT_RANGE_BATCH_SIZE) break;
       from += EXPORT_RANGE_BATCH_SIZE;
     }
-    const emptySigned = new Map<string, string>();
-    return allRaw.map((r) => this.mapNestedCourierSync(r, 'none', emptySigned));
+    return this.hydrateNestedCouriers(allRaw, 'none');
   }
 
   async getCouriersPaginated(filters?: CourierFilters): Promise<PaginatedCouriersResult> {
@@ -2409,14 +2469,16 @@ export class SupabaseRepository implements IRepository {
     parcelId: string,
     parcelItemId: string,
     qty: number,
-    _userId: string
+    _userId: string,
+    contentId?: string | null
   ): Promise<void> {
-    // 1 SINGLE atomic, row-locked Postgres RPC (validates draft status, prevents over-allocation, updates parcel status & audit log!)
+    // 1 SINGLE atomic, row-locked Postgres RPC (validates draft status, prevents over-allocation, merges entries, updates parcel status & audit log!)
     const { error } = await this.sb.rpc('rpc_load_loose_item_to_courier', {
       p_courier_id: courierId,
       p_parcel_id: parcelId,
       p_parcel_item_id: parcelItemId,
-      p_qty: qty,
+      p_qty: contentId ? qty : 1,
+      p_content_id: contentId || null,
     });
     if (error) throw new Error(error.message);
     this.markResourcesStale(['couriers', 'parcels', 'kpi']);
@@ -2433,6 +2495,14 @@ export class SupabaseRepository implements IRepository {
     });
     if (error) throw new Error(error.message);
     this.markResourcesStale(['couriers', 'parcels', 'kpi']);
+  }
+
+  async setCourierCheckpoint(courierId: string, checkpoint: CourierCheckpoint | null, _userId: string): Promise<CourierWithDetails> {
+    // Server checks the truck is in transit and writes the audit row
+    const { error } = await this.sb.rpc('rpc_set_courier_checkpoint', { p_courier_id: courierId, p_checkpoint: checkpoint });
+    if (error) throw new Error(error.message);
+    this.markResourcesStale(['couriers', 'kpi']);
+    return (await this.getCourierById(courierId))!;
   }
 
   async updateCourierStatus(
@@ -2486,7 +2556,7 @@ export class SupabaseRepository implements IRepository {
         }
       }
     }
-    return `SK${String(max + 1).padStart(4, '0')}/${currentYearShort}`;
+    return `SK${String(max + 1).padStart(3, '0')}/${currentYearShort}`;
   }
 
   async addCourierPhotos(courierId: string, photos: Blob[]): Promise<CourierWithDetails> {
@@ -2651,8 +2721,12 @@ export class SupabaseRepository implements IRepository {
       custData.map((c) => [c.id, `${c.name} (${c.code})`])
     );
 
+    // Deleted records keep the label saved with their audit row; their older rows reuse it
+    const savedLabels = new Map<string, string>();
+    for (const r of rows) if (r.entity_label) savedLabels.set(r.entity_id, r.entity_label);
+
     return rows.map((r) => {
-      let entityLabel = r.entity_id.slice(0, 8);
+      let entityLabel = r.entity_label || savedLabels.get(r.entity_id) || r.entity_id.slice(0, 8);
       if (r.entity_type === 'parcel') entityLabel = parcelMap.get(r.entity_id) || entityLabel;
       else if (r.entity_type === 'box') entityLabel = boxMap.get(r.entity_id) || entityLabel;
       else if (r.entity_type === 'courier') entityLabel = courierMap.get(r.entity_id) || entityLabel;
@@ -2726,10 +2800,7 @@ export class SupabaseRepository implements IRepository {
       if (kpiErr) throw new Error(kpiErr.message);
       if (cErr) throw new Error(cErr.message);
 
-      const emptySigned = new Map<string, string>();
-      const activeCouriers = ((rawActiveCouriers || []) as unknown as RawNestedCourier[]).map((r) =>
-        this.mapNestedCourierSync(r, 'none', emptySigned)
-      );
+      const activeCouriers = await this.hydrateNestedCouriers((rawActiveCouriers || []) as unknown as RawNestedCourier[], 'none');
 
       const k = (kpiData || {}) as Partial<AdminKPIData>;
 
@@ -2740,6 +2811,8 @@ export class SupabaseRepository implements IRepository {
         storedParcelsCount: toNum(k.storedParcelsCount),
         storedPieces: toNum(k.storedPieces),
         storedWeightKg: Number(toNum(k.storedWeightKg).toFixed(2)),
+        storedBoxesCount: toNum(k.storedBoxesCount),
+        packingWeightKg: Number(toNum(k.packingWeightKg).toFixed(2)),
         inTransitParcelsCount: toNum(k.inTransitParcelsCount),
         inTransitBoxesCount: toNum(k.inTransitBoxesCount),
         inTransitWeightKg: Number(toNum(k.inTransitWeightKg).toFixed(2)),

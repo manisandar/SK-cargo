@@ -1,6 +1,7 @@
 import { Component, ErrorInfo, ReactNode } from 'react';
-import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { logDevError } from '../utils/logger';
+import { strings } from '../strings';
 
 interface Props {
   children: ReactNode;
@@ -13,6 +14,11 @@ interface State {
   confirmingClear: boolean;
 }
 
+/**
+ * Full-page fallback when a screen crashes.
+ * Logic is unchanged from the original; only the look was redesigned.
+ * Renders outside ThemeProvider: dark mode still works because index.html sets the `dark` class early.
+ */
 export class ErrorBoundary extends Component<Props, State> {
   public state: State = {
     hasError: false,
@@ -58,78 +64,76 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   public render() {
-    if (this.state.hasError) {
-      const displayMessage = import.meta.env.DEV
-        ? this.state.error?.message || 'Unknown render error'
-        : 'An unexpected error occurred while displaying this screen. Please reload the page.';
+    if (!this.state.hasError) return this.props.children;
 
-      return (
-        <div className="min-h-screen bg-[#FAF9F6] dark:bg-slate-950 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-red-200 dark:border-red-900/50 overflow-hidden p-6 space-y-4">
-            <div className="flex items-center gap-3 text-red-600 dark:text-red-400">
-              <div className="p-3 bg-red-100 dark:bg-red-950/60 rounded-xl">
-                <AlertTriangle className="w-6 h-6" />
-              </div>
-              <div>
-                <h1 className="text-base font-extrabold text-[#1F3A5F] dark:text-slate-100">Application Error</h1>
-                <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                  An error occurred while loading this view.
-                </p>
-              </div>
-            </div>
+    const devMessage = import.meta.env.DEV ? this.state.error?.message || 'Unknown render error' : null;
+    const { confirmingClear } = this.state;
 
-            <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-xs text-red-800 dark:text-red-300 font-mono overflow-x-auto max-h-36">
-              {displayMessage}
-            </div>
+    return (
+      <div className="min-h-screen min-h-[100dvh] bg-[#FAF9F6] dark:bg-slate-950 flex items-center justify-center px-4 py-10 font-ui text-slate-800 dark:text-slate-100">
+        <div role="alert" className="w-full max-w-[380px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-sm">
+          <span className="h-10 w-10 rounded-full bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center">
+            <AlertTriangle className="w-5 h-5" aria-hidden />
+          </span>
+          <h1 className="mt-4 text-lg font-semibold text-slate-900 dark:text-white">{strings.ui.errTitle}</h1>
+          <p className="mt-1 text-[13px] text-slate-600 dark:text-slate-400">
+            {strings.ui.errBody}
+          </p>
 
-            <div className="flex flex-col gap-2 pt-2">
-              <button
-                type="button"
-                onClick={this.handleReload}
-                className="w-full py-2.5 bg-[#1F3A5F] hover:bg-[#162A45] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 shadow-sm transition-colors min-h-[42px]"
-              >
-                <RefreshCw className="w-4 h-4" />
-                <span>Reload Page</span>
-              </button>
+          {devMessage && (
+            <details className="mt-4 group">
+              <summary className="cursor-pointer text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 select-none">
+                Error details (dev only)
+              </summary>
+              <pre className="mt-2 max-h-36 overflow-auto rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 text-[11px] leading-relaxed text-red-700 dark:text-red-300 whitespace-pre-wrap break-words">
+                {devMessage}
+              </pre>
+            </details>
+          )}
 
-              {this.state.confirmingClear ? (
-                <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl space-y-2">
-                  <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">
-                    Clear local cached session data and reload the app?
-                  </p>
-                  <div className="flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => this.setState({ confirmingClear: false })}
-                      className="px-3 py-1.5 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={this.handleClearSessionAndReload}
-                      className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-bold"
-                    >
-                      Confirm Clear
-                    </button>
-                  </div>
-                </div>
-              ) : (
+          <button
+            type="button"
+            onClick={this.handleReload}
+            autoFocus
+            className="mt-5 w-full h-10 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+          >
+            <RefreshCw className="w-4 h-4" aria-hidden />
+            {strings.ui.errReload}
+          </button>
+
+          {confirmingClear ? (
+            <div className="mt-3 rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+              <p className="text-[13px] text-slate-700 dark:text-slate-300">
+                {strings.ui.errClearAsk}
+              </p>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => this.setState({ confirmingClear: false })}
+                  className="flex-1 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-[13px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  {strings.ui.cancel}
+                </button>
                 <button
                   type="button"
                   onClick={this.handleClearSessionAndReload}
-                  className="w-full py-2 bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-700 dark:hover:text-red-300 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors min-h-[38px]"
+                  className="flex-1 h-9 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[13px] font-semibold"
                 >
-                  <Trash2 className="w-3.5 h-3.5 text-red-500" />
-                  <span>Clear Local Session & Restart</span>
+                  {strings.ui.errClear}
                 </button>
-              )}
+              </div>
             </div>
-          </div>
+          ) : (
+            <button
+              type="button"
+              onClick={this.handleClearSessionAndReload}
+              className="mt-2 w-full h-9 rounded-lg text-[13px] font-medium text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+            >
+              {strings.ui.errStillBroken}
+            </button>
+          )}
         </div>
-      );
-    }
-
-    return this.props.children;
+      </div>
+    );
   }
 }

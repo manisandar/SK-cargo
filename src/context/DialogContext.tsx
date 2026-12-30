@@ -7,7 +7,8 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
+import { strings } from '../strings';
 
 export type DialogTone = 'info' | 'warning' | 'danger' | 'success';
 
@@ -79,14 +80,13 @@ function normalizeMessageAndTone(
 
 function defaultTitleFor(tone: DialogTone, kind: 'alert' | 'confirm'): string {
   if (kind === 'confirm') {
-    if (tone === 'danger') return 'Confirm Delete';
-    if (tone === 'warning') return 'Confirm Action';
-    return 'Please Confirm';
+    if (tone === 'danger') return strings.ui.dlgAreYouSure;
+    return strings.ui.dlgPleaseConfirm;
   }
-  if (tone === 'danger') return 'Error';
-  if (tone === 'success') return 'Success';
-  if (tone === 'warning') return 'Notice';
-  return 'SK Cargo';
+  if (tone === 'danger') return strings.ui.dlgWentWrong;
+  if (tone === 'success') return strings.ui.dlgDone;
+  if (tone === 'warning') return strings.ui.dlgHeadsUp;
+  return strings.ui.dlgNotice;
 }
 
 export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -112,8 +112,8 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           title: options?.title || defaultTitleFor(tone, 'alert'),
           message,
           tone,
-          confirmText: options?.confirmText || 'OK',
-          cancelText: 'Cancel',
+          confirmText: options?.confirmText || strings.ui.ok,
+          cancelText: strings.ui.cancel,
           resolve: () => resolve(),
         });
       });
@@ -130,8 +130,8 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           title: options?.title || defaultTitleFor(tone, 'confirm'),
           message,
           tone,
-          confirmText: options?.confirmText || (tone === 'danger' ? 'Delete' : 'Confirm'),
-          cancelText: options?.cancelText || 'Cancel',
+          confirmText: options?.confirmText || (tone === 'danger' ? strings.ui.delete : strings.ui.confirm),
+          cancelText: options?.cancelText || strings.ui.cancel,
           resolve,
         });
       });
@@ -205,25 +205,25 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     switch (active?.tone) {
       case 'danger':
         return {
-          iconBg: 'bg-red-50 dark:bg-red-950/60 text-red-600 dark:text-red-400 border-red-200 dark:border-red-900/60',
+          iconBg: 'bg-red-50 text-red-600 dark:bg-red-500/15 dark:text-red-400',
           confirmBtn: 'bg-red-600 hover:bg-red-700 active:bg-red-800 text-white focus-visible:ring-red-500/40',
           Icon: AlertTriangle,
         };
       case 'warning':
         return {
-          iconBg: 'bg-amber-50 dark:bg-amber-950/60 text-[#ED7D24] dark:text-amber-400 border-amber-200 dark:border-amber-900/60',
+          iconBg: 'bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400',
           confirmBtn: 'bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white focus-visible:ring-[#1E75BB]/40',
           Icon: AlertCircle,
         };
       case 'success':
         return {
-          iconBg: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/60',
-          confirmBtn: 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white focus-visible:ring-emerald-500/40',
+          iconBg: 'bg-green-50 text-green-600 dark:bg-green-500/15 dark:text-green-400',
+          confirmBtn: 'bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white focus-visible:ring-[#1E75BB]/40',
           Icon: CheckCircle2,
         };
       default:
         return {
-          iconBg: 'bg-blue-50 dark:bg-blue-950/60 text-[#1E75BB] dark:text-[#2D8AD1] border-blue-200 dark:border-blue-900/60',
+          iconBg: 'bg-[#E8F1FA] text-[#1E75BB] dark:bg-[#1E75BB]/20 dark:text-[#8CC4F0]',
           confirmBtn: 'bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white focus-visible:ring-[#1E75BB]/40',
           Icon: Info,
         };
@@ -242,50 +242,31 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ref={dialogRef}
         aria-labelledby={titleId}
         {...({ closedby: 'any' } as Record<string, string>)}
-        className="sk-dialog m-auto w-[calc(100%-2rem)] max-w-sm rounded-2xl p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+        className="sk-dialog font-ui m-auto w-[calc(100%-2rem)] max-w-[380px] rounded-xl p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden"
       >
         {active && (
-          <form method="dialog" className="p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${toneStyles.iconBg}`}
-                >
-                  <Icon className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <h1
-                    id={titleId}
-                    className="text-sm font-extrabold text-slate-900 dark:text-white leading-snug"
-                  >
-                    {active.title}
-                  </h1>
-                  <p className="text-[11px] font-semibold text-slate-400 dark:text-slate-500">
-                    SK Cargo
-                  </p>
-                </div>
+          <form method="dialog">
+            <div className="flex items-start gap-3 px-4 pt-4 pb-3">
+              <span className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${toneStyles.iconBg}`} aria-hidden>
+                <Icon className="w-4 h-4" />
+              </span>
+              <div className="min-w-0 flex-1 pt-1">
+                <h1 id={titleId} className="text-[15px] font-semibold text-slate-900 dark:text-white leading-snug">
+                  {active.title}
+                </h1>
+                <p className="mt-1 text-[13px] text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line break-words">
+                  {active.message}
+                </p>
               </div>
-              <button
-                type="submit"
-                value="cancel"
-                aria-label="Close dialog"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
             </div>
 
-            <p className="text-xs sm:text-[13px] text-slate-600 dark:text-slate-300 font-medium leading-relaxed whitespace-pre-line">
-              {active.message}
-            </p>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-end gap-2 px-4 pb-4 pt-1">
               {active.kind === 'confirm' && (
                 <button
                   type="submit"
                   value="cancel"
                   autoFocus={isDestructiveConfirm}
-                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-colors min-h-[40px] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400/50"
+                  className="max-sm:flex-1 h-10 px-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-[13px] font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400/50"
                 >
                   {active.cancelText}
                 </button>
@@ -294,7 +275,7 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 type="submit"
                 value="confirm"
                 autoFocus={!isDestructiveConfirm}
-                className={`px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition-colors min-h-[40px] focus:outline-none focus-visible:ring-2 ${toneStyles.confirmBtn}`}
+                className={`max-sm:flex-1 h-10 px-5 rounded-lg text-[13px] font-semibold transition-colors focus:outline-none focus-visible:ring-2 ${toneStyles.confirmBtn}`}
               >
                 {active.confirmText}
               </button>

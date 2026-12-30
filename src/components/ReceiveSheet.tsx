@@ -2,12 +2,15 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useRepository, Customer, CustomerSubName } from '../data';
 import { useAuth } from '../context/AuthContext';
 import { strings } from '../strings';
-import { getTodayIsoDate, isFutureDate, formatDisplayDate } from '../utils/date';
+import { getTodayIsoDate, isFutureDate } from '../utils/date';
 import { logDevError } from '../utils/logger';
 import { PackageCard, PackageFormData } from './PackageCard';
 import { CustomerPickerModal } from './CustomerPickerModal';
 import { SimilarCustomerModal } from './SimilarCustomerModal';
-import { ChevronDown, Calendar, AlertCircle, Plus, Loader2, UserCheck, X } from 'lucide-react';
+import { Calendar, AlertCircle, Plus, Loader2, Check, X, BookUser, UserPlus, ChevronDown } from 'lucide-react';
+import { formatKg, formatPkgs, formatShortDate } from '../utils/format';
+import { firstIncompleteLine, linesToInput } from './ContentsEditor';
+import { fieldLabel, fieldBorder, RequiredMark, sizeInput } from './PackageCard';
 
 const createEmptyPackage = (): PackageFormData => ({
   id: crypto.randomUUID(),
@@ -15,14 +18,15 @@ const createEmptyPackage = (): PackageFormData => ({
   is_custom_name: false,
   custom_name: '',
   sub_name_id: null,
-  qty: '1',
-  weight_per_piece_kg: '',
   weight_kg: '',
+  contents: [],
   length_cm: '',
   width_cm: '',
   height_cm: '',
+  size_note: '',
   photos: [],
   photoUrls: [],
+  photoTags: [],
 });
 
 const INVALID_PREFIXES = ['daw', 'ko', 'ma', 'u', 'mg', 'mr', 'ms', 'mrs'];
@@ -65,6 +69,8 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
   // State: Submission
   const [isSaving, setIsSaving] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [customerError, setCustomerError] = useState<string | null>(null);
+  const [highlightIndex, setHighlightIndex] = useState(-1);
 
   // Load existing customers
   const loadCustomers = useCallback(async () => {
@@ -92,6 +98,7 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
       setPackages([createEmptyPackage()]);
       setPackageErrors({});
       setGlobalError(null);
+      setCustomerError(null);
       setHasConfirmedSimilar(false);
       setPendingPhone(undefined);
     }
@@ -142,6 +149,8 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
     setSelectedCustomer(customer);
     setCustomerNameInput(customer.name);
     setShowLiveSuggestions(false);
+    setHighlightIndex(-1);
+    setCustomerError(null);
     setHasConfirmedSimilar(true);
     setSimilarMatches([]);
   };
@@ -194,15 +203,7 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
 
   // Running totals
   const totalWeight = useMemo(() => {
-    return packages.reduce((sum, p) => {
-      const qty = parseInt(p.qty, 10) || 1;
-      const weightPerPiece = parseFloat(p.weight_per_piece_kg) || 0;
-      return sum + qty * weightPerPiece;
-    }, 0);
-  }, [packages]);
-
-  const totalPieces = useMemo(() => {
-    return packages.reduce((sum, p) => sum + (parseInt(p.qty, 10) || 1), 0);
+    return packages.reduce((sum, p) => sum + (parseFloat(p.weight_kg) || 0), 0);
   }, [packages]);
 
   // Validation
@@ -211,14 +212,17 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
     const errors: Record<string, string> = {};
     const trimmedCustomer = customerNameInput.trim();
 
+    setCustomerError(null);
     if (!trimmedCustomer) {
-      setGlobalError(strings.receive.validationErrorCustomer);
+      setCustomerError(strings.receive.validationErrorCustomer);
+      customerInputRef.current?.focus();
       return false;
     }
 
     const lowerCustomer = trimmedCustomer.toLowerCase();
     if (INVALID_PREFIXES.includes(lowerCustomer) || trimmedCustomer.length < 3) {
-      setGlobalError(strings.receive.validationErrorCustomerTooShort);
+      setCustomerError(strings.receive.validationErrorCustomerTooShort);
+      customerInputRef.current?.focus();
       return false;
     }
 
@@ -235,13 +239,12 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
     let firstInvalidId: string | null = null;
 
     packages.forEach((p) => {
-      const qtyNum = parseInt(p.qty, 10);
-      const perPieceNum = parseFloat(p.weight_per_piece_kg);
+      const kg = parseFloat(p.weight_kg);
 
-      if (!qtyNum || qtyNum <= 0) {
-        errors[p.id] = strings.receive.validationErrorQty;
-      } else if (!perPieceNum || perPieceNum <= 0) {
-        errors[p.id] = strings.receive.validationErrorWeightPerPiece;
+      if (!kg || kg <= 0) {
+        errors[p.id] = strings.pkg.validationWeight;
+      } else if (firstIncompleteLine(p.contents) >= 0) {
+        errors[p.id] = strings.pkg.validationItemName;
       } else if (p.is_custom_name && !p.custom_name.trim()) {
         errors[p.id] = strings.receive.validationErrorNameOnParcel;
       }
@@ -324,21 +327,19 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
           displayName = pkg.custom_name.trim();
         }
 
-        const qty = Math.max(1, parseInt(pkg.qty, 10) || 1);
-        const weightPerPiece = parseFloat(pkg.weight_per_piece_kg) || 0;
-        const totalWeightPkg = Number((qty * weightPerPiece).toFixed(2));
+        const pkgKg = Number((parseFloat(pkg.weight_kg) || 0).toFixed(2));
 
         packageItems.push({
           item_name: pkg.item_name.trim(),
           sub_name_id: subNameId,
           name_on_parcel: displayName,
-          qty: qty,
-          weight_per_piece_kg: weightPerPiece,
-          weight_kg: totalWeightPkg,
-          length_cm: parseFloat(pkg.length_cm) || 0,
-          width_cm: parseFloat(pkg.width_cm) || 0,
-          height_cm: parseFloat(pkg.height_cm) || 0,
+          qty: 1,
+          weight_per_piece_kg: pkgKg,
+          weight_kg: pkgKg,
+          contents: linesToInput(pkg.contents),
+          ...sizeInput(pkg.length_cm, pkg.width_cm, pkg.height_cm, pkg.size_note),
           photos: pkg.photos,
+          photo_content_ids: pkg.photoTags,
         });
       }
 
@@ -372,133 +373,67 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
     return repository.createSubName(selectedCustomer.id, name);
   };
 
+  // Arrow keys / Enter / Escape in the customer suggestions
+  const handleCustomerKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!showLiveSuggestions || liveCustomerMatches.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightIndex((i) => (i + 1) % liveCustomerMatches.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightIndex((i) => (i <= 0 ? liveCustomerMatches.length - 1 : i - 1));
+    } else if (e.key === 'Enter' && highlightIndex >= 0) {
+      e.preventDefault();
+      handleSelectCustomer(liveCustomerMatches[highlightIndex]);
+    } else if (e.key === 'Escape') {
+      e.stopPropagation();
+      setShowLiveSuggestions(false);
+    }
+  };
+
+
   if (!isOpen) return null;
 
+  const R = strings.receive;
+  const trimmedName = customerNameInput.trim();
+  const isToday = dateReceived === getTodayIsoDate();
+  const packageErrorCount = Object.keys(packageErrors).length;
+  const suggestionsOpen = showLiveSuggestions && liveCustomerMatches.length > 0;
+
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden flex flex-col justify-end bg-black/60 backdrop-blur-xs transition-opacity animate-in fade-in duration-200">
-      {/* Background click to dismiss */}
-      <div className="absolute inset-0" onClick={onClose} />
+    <div className="fixed inset-0 z-50 flex flex-col justify-end md:justify-center md:items-center md:p-6 font-ui">
+      {/* Backdrop */}
+      <div className="absolute inset-0 bg-slate-950/50 dark:bg-black/80 backdrop-blur-[2px] motion-safe:animate-fade-in" onClick={onClose} aria-hidden />
 
-      {/* Slide-Up Bottom Sheet */}
-      <div className="relative w-full max-w-3xl mx-auto bg-[#FAF9F6] dark:bg-slate-950 rounded-t-3xl shadow-2xl flex flex-col max-h-[92vh] z-10 animate-in slide-in-from-bottom duration-300 border-t border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100">
-        
-        {/* Sheet Top Drag / Header */}
-        <div className="bg-[#1E75BB] dark:bg-slate-900 text-white px-4 py-2.5 rounded-t-3xl flex items-center justify-between shrink-0 shadow-xs border-b border-blue-400/20 dark:border-slate-800">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[#ED7D24]"></span>
-            <h2 className="font-extrabold text-sm tracking-tight">{strings.receive.receiveModalTitle}</h2>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1 rounded-full hover:bg-white/10 text-slate-200 hover:text-white transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+      {/* Phone: bottom sheet. Desktop: centred dialog. */}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="receive-title"
+        className="relative z-10 w-full md:max-w-[600px] max-h-[94dvh] md:max-h-[88vh] flex flex-col bg-[#F4F5F7] dark:bg-slate-950 rounded-t-2xl md:rounded-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden text-slate-800 dark:text-slate-100 motion-safe:animate-sheet-up"
+      >
+        {/* Header: title, date, close — then the customer */}
+        <div className="relative z-20 shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 rounded-t-2xl md:rounded-t-xl">
+          <div className="md:hidden mx-auto mt-1.5 h-1 w-8 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden />
+          <div className="flex items-center gap-2 pl-4 pr-1.5 h-12">
+            <h2 id="receive-title" className="flex-1 min-w-0 truncate text-[15px] font-semibold text-slate-900 dark:text-white">
+              {R.sheetTitle}
+            </h2>
 
-        {/* Scrollable Form Content */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-2 pb-24">
-          {globalError && (
-            <div className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-red-700 dark:text-red-300 text-xs flex items-center gap-2 font-medium">
-              <AlertCircle className="w-4 h-4 shrink-0 text-red-500" />
-              <span>{globalError}</span>
-            </div>
-          )}
-
-          {/* Main Customer Section */}
-          <div className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-1 relative">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
-                {strings.receive.mainCustomerLabel}
-              </label>
-              {selectedCustomer && (
-                <span className="text-[10px] bg-blue-50 dark:bg-blue-950/40 text-[#1E75BB] dark:text-[#2D8AD1] font-bold px-2 py-0.5 rounded-full border border-blue-100 dark:border-blue-900/50">
-                  {selectedCustomer.code}
-                </span>
-              )}
-            </div>
-
-            {/* Input with dropdown picker button */}
-            <div className="relative">
-              <div className="flex items-center border border-slate-300 dark:border-slate-700 rounded-xl overflow-hidden focus-within:border-[#1E75BB] focus-within:ring-2 focus-within:ring-[#1E75BB]/20 bg-white dark:bg-slate-800">
-                <input
-                  ref={customerInputRef}
-                  type="text"
-                  value={customerNameInput}
-                  onChange={(e) => {
-                    setCustomerNameInput(e.target.value);
-                    setSelectedCustomer(null);
-                    setShowLiveSuggestions(true);
-                  }}
-                  onFocus={() => setShowLiveSuggestions(true)}
-                  onBlur={handleCustomerBlur}
-                  placeholder={strings.receive.mainCustomerPlaceholder}
-                  className="flex-1 px-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 bg-transparent placeholder-slate-400 focus:outline-none min-h-[38px]"
-                />
-
-                <button
-                  type="button"
-                  onClick={() => setIsCustomerModalOpen(true)}
-                  title={strings.receive.savedCustomersTitle}
-                  className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border-l border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 transition-colors min-h-[38px] flex items-center justify-center"
-                >
-                  <ChevronDown className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Live matching customer suggestions */}
-              {showLiveSuggestions && liveCustomerMatches.length > 0 && (
-                <div
-                  ref={suggestionsRef}
-                  className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl z-30 overflow-hidden divide-y divide-slate-100 dark:divide-slate-800 max-h-48 overflow-y-auto"
-                >
-                  <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    {strings.receive.matchingCustomersTitle}
-                  </div>
-                  {liveCustomerMatches.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        handleSelectCustomer(c);
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-blue-50/70 dark:hover:bg-slate-800 flex items-center justify-between text-xs transition-colors"
-                    >
-                      <div>
-                        <span className="font-bold text-slate-900 dark:text-white">{c.name}</span>
-                        {c.phone && <span className="text-[11px] text-slate-400 ml-1.5">({c.phone})</span>}
-                      </div>
-                      <span className="text-[10px] font-mono bg-blue-100/70 dark:bg-blue-950/40 text-[#1E75BB] dark:text-[#2D8AD1] font-bold px-1.5 py-0.5 rounded">
-                        {c.code}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {selectedCustomer && (
-              <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/50 px-2 py-0.5 rounded-lg">
-                <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  Using saved customer: <strong>{selectedCustomer.name}</strong> ({selectedCustomer.code})
-                </span>
-              </div>
-            )}
-          </div>
-
-          {/* Date received section - Full box & calendar icon clickable, zero iOS overflow */}
-          <div className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-1">
-            <label className="text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
-              {strings.receive.dateReceivedLabel}
-            </label>
-            <div className="relative w-full min-w-0 overflow-hidden">
-              <div className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-bold text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-800 min-h-[42px] flex items-center justify-between gap-2">
-                <span className="truncate">
-                  {dateReceived ? formatDisplayDate(dateReceived) : 'Select date'}
-                </span>
-                <Calendar className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
+            {/* Date received: compact pill over a native date input */}
+            <div className="relative shrink-0">
+              <div
+                className={`h-8 pl-2 pr-1.5 rounded-md border flex items-center gap-1.5 text-[13px] tabular-nums pointer-events-none ${
+                  dateError
+                    ? 'border-red-400 text-red-700 dark:text-red-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                }`}
+                aria-hidden
+              >
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                {isToday && <span className="font-medium text-[#ED7D24]">{R.todayTag}</span>}
+                <span>{formatShortDate(dateReceived)}</span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
               </div>
               <input
                 ref={dateInputRef}
@@ -513,77 +448,193 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
                   }
                 }}
                 max={getTodayIsoDate()}
-                aria-label={strings.receive.dateReceivedLabel}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                aria-label={R.dateLabel}
+                aria-invalid={!!dateError}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
               />
             </div>
-            {dateError && (
-              <p className="text-xs text-red-600 dark:text-red-400 font-medium">{dateError}</p>
-            )}
-          </div>
 
-          {/* Packages List */}
-          <div className="space-y-2 pt-0.5">
-            {packages.map((pkg, idx) => {
-              const isCollapsed = pkg.id !== activePackageId && packages.length > 1;
-
-              return (
-                <PackageCard
-                  key={pkg.id}
-                  packageIndex={idx + 1}
-                  data={pkg}
-                  customerName={customerNameInput.trim()}
-                  canRemove={packages.length > 1}
-                  isCollapsed={isCollapsed}
-                  error={packageErrors[pkg.id]}
-                  onUpdate={(upd) => handleUpdatePackage(idx, upd)}
-                  onRemove={() => handleRemovePackage(idx)}
-                  onExpand={() => setActivePackageId(pkg.id)}
-                  onAddSubName={handleSubNameCreated}
-                />
-              );
-            })}
-
-            {/* Add Next Package Button */}
             <button
               type="button"
-              onClick={handleAddPackage}
-              className="w-full py-2 rounded-xl border-2 border-dashed border-[#1E75BB] dark:border-[#2D8AD1] text-[#1E75BB] dark:text-[#2D8AD1] hover:bg-blue-50/60 dark:hover:bg-blue-950/30 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors min-h-[38px]"
+              onClick={onClose}
+              aria-label={R.closeLabel}
+              className="w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
             >
-              <Plus className="w-4 h-4" />
-              <span>{strings.receive.addNewPackageButton}</span>
+              <X className="w-5 h-5" />
             </button>
+          </div>
+          {dateError && <p className="px-4 -mt-1 pb-1 text-xs text-right text-red-600 dark:text-red-400">{dateError}</p>}
+
+          {/* Customer */}
+          <div className="px-3 md:px-4 pb-3">
+            <label htmlFor="receive-customer" className={fieldLabel}>
+              {R.customerLabel}<RequiredMark />
+            </label>
+            <div className="relative">
+              <div
+                className={`flex h-10 rounded-lg border bg-white dark:bg-slate-900 focus-within:ring-2 focus-within:ring-[#1E75BB]/20 focus-within:border-[#1E75BB] ${fieldBorder(!!customerError)}`}
+              >
+                <input
+                  ref={customerInputRef}
+                  id="receive-customer"
+                  type="text"
+                  role="combobox"
+                  aria-expanded={suggestionsOpen}
+                  aria-controls="receive-customer-list"
+                  aria-autocomplete="list"
+                  aria-activedescendant={highlightIndex >= 0 ? `receive-cust-${highlightIndex}` : undefined}
+                  aria-invalid={!!customerError}
+                  aria-describedby="receive-customer-hint"
+                  autoComplete="off"
+                  enterKeyHint="next"
+                  maxLength={80}
+                  value={customerNameInput}
+                  onChange={(e) => {
+                    setCustomerNameInput(e.target.value);
+                    setSelectedCustomer(null);
+                    setShowLiveSuggestions(true);
+                    setHighlightIndex(-1);
+                    if (customerError) setCustomerError(null);
+                  }}
+                  onFocus={() => setShowLiveSuggestions(true)}
+                  onBlur={handleCustomerBlur}
+                  onKeyDown={handleCustomerKeyDown}
+                  placeholder={R.customerPlaceholder}
+                  className="min-w-0 flex-1 h-full pl-3 bg-transparent text-base md:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
+                />
+                {selectedCustomer && (
+                  <span className="self-center mr-1.5 px-1.5 h-5 inline-flex items-center rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-[11px] font-semibold tabular-nums text-[#1E75BB] dark:text-[#5BA3DC] shrink-0">
+                    {selectedCustomer.code}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsCustomerModalOpen(true)}
+                  aria-label={R.browseCustomers}
+                  title={R.browseCustomers}
+                  className="w-10 shrink-0 flex items-center justify-center border-l border-slate-200 dark:border-slate-700 text-slate-500 hover:text-[#1E75BB] hover:bg-slate-50 dark:hover:bg-slate-800 rounded-r-lg transition-colors"
+                >
+                  <BookUser className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Live suggestions */}
+              {suggestionsOpen && (
+                <div
+                  ref={suggestionsRef}
+                  id="receive-customer-list"
+                  role="listbox"
+                  className="absolute left-0 right-0 top-full mt-1 z-30 max-h-60 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1"
+                >
+                  {liveCustomerMatches.map((c, i) => (
+                    <button
+                      key={c.id}
+                      id={`receive-cust-${i}`}
+                      type="button"
+                      role="option"
+                      aria-selected={i === highlightIndex}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectCustomer(c);
+                      }}
+                      onMouseEnter={() => setHighlightIndex(i)}
+                      className={`w-full min-h-[40px] px-3 py-1 flex items-center gap-3 text-left transition-colors ${
+                        i === highlightIndex ? 'bg-slate-100 dark:bg-slate-800' : ''
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 text-sm text-slate-900 dark:text-white truncate">{c.name}</span>
+                      <span className="shrink-0 text-xs tabular-nums text-slate-400">{c.code}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* One short line under the field */}
+            <div id="receive-customer-hint" className="text-xs [&>p]:mt-1">
+              {customerError ? (
+                <p className="text-red-600 dark:text-red-400">{customerError}</p>
+              ) : selectedCustomer ? (
+                <p className="flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                  <Check className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  {R.savedCustomerHint}
+                </p>
+              ) : trimmedName.length >= 3 && !suggestionsOpen ? (
+                <p className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                  <UserPlus className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  {R.newCustomerHint}
+                </p>
+              ) : null}
+            </div>
           </div>
         </div>
 
-        {/* Sticky Bottom Save Bar */}
-        <div className="absolute bottom-0 inset-x-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-3.5 py-2.5 shadow-lg z-20">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
-            <span>
-              {strings.receive.runningSummary(
-                packages.length,
-                totalPieces,
-                customerNameInput.trim()
-              )}
-            </span>
-            <span className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1]">
-              {strings.receive.totalWeightDisplay(totalWeight)}
-            </span>
-          </div>
+        {/* Scrollable packages */}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 md:px-4 space-y-2">
+          {(globalError || packageErrorCount > 0) && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 px-3 h-9 rounded-lg bg-red-50 dark:bg-red-950/40 text-[13px] text-red-700 dark:text-red-300"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden />
+              <span className="truncate">{globalError || R.errorSummary(packageErrorCount)}</span>
+            </div>
+          )}
 
+          {packages.map((pkg, idx) => {
+            const isCollapsed = pkg.id !== activePackageId && packages.length > 1;
+            return (
+              <PackageCard
+                key={pkg.id}
+                packageIndex={idx + 1}
+                data={pkg}
+                customerName={trimmedName}
+                canRemove={packages.length > 1}
+                isCollapsed={isCollapsed}
+                showTotal={packages.length > 1}
+                error={packageErrors[pkg.id]}
+                onUpdate={(upd) => handleUpdatePackage(idx, upd)}
+                onRemove={() => handleRemovePackage(idx)}
+                onExpand={() => setActivePackageId(pkg.id)}
+                onAddSubName={handleSubNameCreated}
+              />
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={handleAddPackage}
+            className="w-full h-10 rounded-lg border border-dashed border-[#1E75BB]/40 dark:border-[#2D8AD1]/40 text-[13px] font-medium text-[#1E75BB] dark:text-[#5BA3DC] hover:border-[#1E75BB] hover:bg-[#E8F1FA]/60 dark:hover:bg-[#1E75BB]/10 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            {R.addAnotherPackage}
+          </button>
+        </div>
+
+        {/* Footer: lot totals + save */}
+        <div className="shrink-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-3 md:px-4 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center gap-3">
+          <div className="min-w-0 flex-1 leading-tight">
+            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+              {formatPkgs(packages.length)}
+            </p>
+            <p className="text-[15px] font-semibold text-slate-900 dark:text-white tabular-nums truncate">
+              {formatKg(totalWeight)}
+            </p>
+          </div>
           <button
             type="button"
             onClick={() => handleSave()}
             disabled={isSaving}
-            className="w-full py-2.5 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white rounded-xl font-bold text-sm tracking-wide shadow-sm hover:shadow-md disabled:opacity-50 transition-all flex items-center justify-center gap-2 min-h-[42px]"
+            aria-busy={isSaving}
+            className="h-10 min-w-[112px] px-5 shrink-0 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-70 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
             {isSaving ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin text-white" />
-                <span>{strings.receive.savingText}</span>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden />
+                <span>{R.savingText}</span>
               </>
             ) : (
-              <span>{strings.receive.saveButtonText(packages.length, totalPieces)}</span>
+              <span>{R.saveShort}</span>
             )}
           </button>
         </div>
@@ -603,7 +654,7 @@ export const ReceiveSheet: React.FC<ReceiveSheetProps> = ({ isOpen, onClose, onS
       {/* Exact Match Customer Confirmation Modal */}
       <SimilarCustomerModal
         isOpen={isSimilarModalOpen}
-        typedName={customerNameInput.trim()}
+        typedName={trimmedName}
         similarCustomers={similarMatches}
         onUseCustomer={(c: Customer) => {
           handleSelectCustomer(c);

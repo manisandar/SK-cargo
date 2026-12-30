@@ -406,7 +406,7 @@ Deno.serve(async (req) => {
 
       const { data: target, error: targetErr } = await adminClient
         .from('staff_users')
-        .select('id, email, role, is_owner, is_active')
+        .select('id, email, name, role, is_owner, is_active')
         .eq('id', targetId)
         .single();
 
@@ -444,6 +444,20 @@ Deno.serve(async (req) => {
       if (delAuthErr) {
         return jsonResponse(req, { error: delAuthErr.message }, 400);
       }
+
+      // Audit row (the account is gone, so the row keeps its name). A failed log never undoes the delete.
+      const roleName = target.role === 'admin' ? 'admin' : 'staff';
+      const label = target.name || target.email || targetId;
+      const { error: logErr } = await adminClient.from('status_history').insert({
+        entity_type: 'staff',
+        entity_id: targetId,
+        from_status: null,
+        to_status: 'deleted',
+        note: `Deleted ${roleName} account ${label}${target.email ? ` (${target.email})` : ''}`,
+        entity_label: label,
+        changed_by: actor.id,
+      });
+      if (logErr) console.error('Staff delete audit row failed:', logErr.message);
 
       return jsonResponse(req, { deleted: true }, 200);
     }

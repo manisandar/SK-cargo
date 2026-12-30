@@ -71,6 +71,18 @@ export type ParcelStatus =
   | 'returned';
 
 /**
+ * One line of goods inside a package, e.g. "Shirts · 10 × 1 kg".
+ * The kg per piece is optional. Item weights never have to add up to the package weight
+ * (the carton, paper and tape weigh something too).
+ */
+export interface PackageContent {
+  id: string; // UUID
+  name: string;
+  qty: number;
+  weight_per_piece_kg: number | null; // null = not weighed
+}
+
+/**
  * An individual package item within a received parcel lot.
  * One receive input creates ONE parcel (e.g. P-0001) containing 1 or more parcel items.
  */
@@ -81,24 +93,37 @@ export interface ParcelItem {
   item_name?: string; // Description of item e.g. Book, Shirt, Clothes
   sub_name_id: string | null; // null = same as customer
   name_on_parcel: string;
-  qty: number; // pieces in this package
-  weight_per_piece_kg: number;
-  weight_kg: number; // qty * weight_per_piece_kg
+  qty: number; // always 1 now: one package = one carton (older data could hold more)
+  weight_per_piece_kg: number; // kept equal to weight_kg for older screens
+  weight_kg: number; // measured weight of the whole package
+  contents?: PackageContent[]; // optional items inside the package
+  reweigh_kg?: number | null; // staff re-weighed an opened package: a note only, totals keep the received weight
   length_cm: number;
   width_cm: number;
   height_cm: number;
+  size_note?: string | null; // no L×W×H, a word instead (e.g. ကော်ပုံး); the sheet prints it across the size cells
   created_at: string;
 }
 
 export interface ParcelItemPhoto {
   id: string;
   url: string;
+  content_id?: string | null; // item line the photo shows; null = the whole package
   thumbnail_url?: string;
   storage_path?: string;
   thumbnail_path?: string;
 }
 
+export interface PackageContentWithDetails extends PackageContent {
+  stored_qty: number; // pieces of this line still in the warehouse
+  locations: ParcelStatusLocation[];
+}
+
 export interface ParcelItemWithDetails extends ParcelItem {
+  contents: PackageContentWithDetails[];
+  contents_weight_kg: number; // sum of item lines with a known kg
+  opened: boolean; // some items were taken out into a box or truck
+  remaining_weight_kg: number; // package kg minus the items taken out (or the re-weighed kg)
   sub_name?: CustomerSubName | null;
   photos_count: number;
   photo_urls?: string[];
@@ -132,6 +157,7 @@ export interface ParcelPhoto {
   id: string; // UUID
   parcel_id: string; // UUID
   parcel_item_id?: string | null; // UUID of specific package item
+  content_id?: string | null; // item line inside the package the photo shows; null = the whole package
   blob: Blob;
   thumbnail_blob?: Blob;
   storage_path?: string;
@@ -144,6 +170,11 @@ export interface Box {
   box_code: string; // e.g. B-001
   status: 'active' | 'in_transit' | 'in_ygn' | 'delivered';
   courier_id?: string | null; // null until loaded on courier run
+  weight_kg?: number | null; // measured box weight (optional); empty = contents weight is used
+  length_cm?: number | null;
+  width_cm?: number | null;
+  height_cm?: number | null;
+  size_note?: string | null; // a word in place of L×W×H (e.g. ကော်ပုံး)
   created_by: string; // UUID
   created_at: string; // ISO
 }
@@ -153,11 +184,15 @@ export interface BoxItem {
   box_id: string; // UUID
   parcel_id: string; // UUID
   parcel_item_id: string; // UUID of specific parcel item
-  qty: number; // number of pieces from this parcel item in this box
+  content_id?: string | null; // null = the whole package; else one item line inside it
+  qty: number; // 1 for a whole package; pieces of the item line otherwise
   created_at: string; // ISO
 }
 
 export type CourierStatus = 'draft' | 'in_transit' | 'in_ygn' | 'delivered';
+/** Border town an in-transit truck reached before Yangon. Trucks come through one of them, in any order. */
+export type CourierCheckpoint = 'ranong' | 'mae_sot' | 'payathonzu';
+export const COURIER_CHECKPOINTS: CourierCheckpoint[] = ['ranong', 'mae_sot', 'payathonzu'];
 
 export interface Courier {
   id: string; // UUID
@@ -165,6 +200,8 @@ export interface Courier {
   truck_no: string; // e.g. 7D-4521
   dispatch_date: string; // YYYY-MM-DD
   status: CourierStatus;
+  checkpoint?: CourierCheckpoint | null; // set while in transit; kept once the truck is In YGN
+  checkpoint_at?: string | null; // ISO, when it was reached
   created_by: string; // UUID
   created_at: string; // ISO
 }
@@ -174,19 +211,21 @@ export interface CourierLooseItem {
   courier_id: string; // UUID
   parcel_id: string; // UUID
   parcel_item_id: string; // UUID
-  qty: number; // number of loose pieces from this parcel item on this truck
+  content_id?: string | null; // null = the whole package; else one item line inside it
+  qty: number; // 1 for a whole package; pieces of the item line otherwise
   created_at: string; // ISO
 }
 
 export interface StatusHistory {
   id: string; // UUID
-  entity_type: 'parcel' | 'box' | 'courier' | 'customer';
+  entity_type: 'parcel' | 'box' | 'courier' | 'customer' | 'staff';
   entity_id: string; // UUID
   from_status: string | null;
   to_status: string;
   note?: string | null;
   changed_by: string; // UUID
   changed_at: string; // ISO
+  entity_label?: string | null; // code saved on delete rows (e.g. "P-0012"), so the log still names it after it is gone
 }
 
 export interface EnrichedStatusHistory extends StatusHistory {
@@ -214,7 +253,9 @@ export interface AdminKPIData {
   intakeWeightKg: number; // total weight kg received in period
   storedParcelsCount: number;
   storedPieces: number;
-  storedWeightKg: number;
+  storedWeightKg: number; // packages still on the shelf + boxes in the warehouse (scale reading if weighed)
+  storedBoxesCount?: number; // boxes still in the warehouse (their kg is in storedWeightKg)
+  packingWeightKg?: number; // carton kg that weighed boxes (warehouse + active trucks) add on top of their items
   inTransitParcelsCount: number;
   inTransitBoxesCount: number;
   inTransitWeightKg: number;
@@ -255,7 +296,9 @@ export interface ParcelStatusLocation {
   code: string; // e.g. B-001 or SK0001
   label: string; // e.g. "B-001" or "Truck: 7D-4521"
   item_name: string; // package name on parcel
+  content_name?: string; // set when only some items of the package are here
   qty: number;
+  weight_kg?: number; // weight of what is at this place (package remainder or item pieces)
   status: 'packed' | 'in_transit' | 'in_ygn' | 'delivered';
 }
 
@@ -281,8 +324,10 @@ export interface BoxItemWithParcel {
   parcel_item_id: string;
   parcel: ParcelWithDetails;
   item: ParcelItemWithDetails;
+  content?: PackageContent | null; // set when only some items of the package are in the box
   qty: number;
   weight_kg: number;
+  weight_known: boolean; // false when items have no kg
 }
 
 export interface BoxPhoto {
@@ -298,9 +343,11 @@ export interface BoxPhotoWithUrl extends BoxPhoto {
 }
 
 export interface BoxWithDetails extends Box {
-  parcels_count: number; // number of distinct packages in box
-  total_pieces: number; // sum of qty
-  total_weight_kg: number;
+  parcels_count: number; // number of entries in the box
+  total_pieces: number; // whole packages in the box
+  content_pieces: number; // loose item pieces (part of a package)
+  contents_weight_kg: number; // what's inside added up
+  total_weight_kg: number; // measured box weight if entered, else contents weight
   courier?: Courier | null;
   items: BoxItemWithParcel[];
   photos?: BoxPhotoWithUrl[];
@@ -326,8 +373,10 @@ export interface CourierLooseItemWithParcel {
   parcel_item_id: string;
   parcel: ParcelWithDetails;
   item: ParcelItemWithDetails;
+  content?: PackageContent | null;
   qty: number;
   weight_kg: number;
+  weight_known: boolean;
 }
 
 export interface CourierWithDetails extends Courier {
@@ -335,7 +384,7 @@ export interface CourierWithDetails extends Courier {
   loose_items: CourierLooseItemWithParcel[];
   total_boxes_count: number;
   total_pieces_count: number;
-  total_weight_kg: number;
+  total_weight_kg: number; // boxes at their scale reading when weighed (carton included), else items' kg, + loose packages
   photos?: CourierPhotoWithUrl[];
   photo_urls?: string[];
   thumbnail_urls?: string[];

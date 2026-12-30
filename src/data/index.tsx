@@ -6,6 +6,9 @@ import { isSupabaseConfigured } from './supabaseClient';
 const useSupabase =
   import.meta.env.VITE_DATA_BACKEND === 'supabase' && isSupabaseConfigured;
 
+/** True while the app runs on the local demo data (dev only). The live build fails closed without Supabase. */
+export const isDemoData = !useSupabase && !import.meta.env.PROD;
+
 const isProductionMisconfigured = import.meta.env.PROD && !useSupabase;
 
 const supabaseRepoInstance: IRepository | null = useSupabase

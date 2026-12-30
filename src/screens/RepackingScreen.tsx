@@ -1,16 +1,11 @@
 import { logDevError } from '../utils/logger';
 import {
-  AlertCircle,
   ArrowLeft,
   Boxes,
-  Calendar,
-  Camera,
-  ChevronLeft,
-  ChevronRight,
-  Edit2,
-  Layers,
+  ImageOff,
   Loader2,
   Lock,
+  PackagePlus,
   Plus,
   Search,
   Trash2,
@@ -19,32 +14,26 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LightboxPhoto, PhotoLightbox } from '../components/PhotoLightbox';
-import { LoadMoreBar } from '../components/LoadMoreBar';
+import { DateNavigator } from '../components/DateNavigator';
+import { CheckButton, PackagePickRows, availablePackages, usePackPicker } from '../components/PickList';
+import { StatusTag, STATUS_STYLE, getBoxStatus } from '../components/StatusTag';
+import { BoxWeightEditor, type BoxDetailsInput } from '../components/BoxWeightPanel';
+import { linkPhotos } from '../utils/linkPhotos';
+import { PhotoInput, type PhotoInputHandle } from '../components/PhotoInput';
 import { useAuth } from '../context/AuthContext';
 import { useDialog } from '../context/DialogContext';
 import { useDateFilter } from '../context/DateFilterContext';
-import { BoxWithDetails, PaginatedResult, ParcelItemWithDetails, ParcelWithDetails, useRepository } from '../data';
+import { BoxWithDetails, PaginatedResult, ParcelWithDetails, useRepository } from '../data';
 import { strings } from '../strings';
-import { formatDisplayDate, formatLocalDate } from '../utils/date';
+import { formatDisplayDate } from '../utils/date';
+import { formatKg, formatPkgsAndItems, formatShortDate, packageLabel } from '../utils/format';
 import { compressPhoto } from '../utils/imageCompression';
 import { dataQueryCache, getBoxesPageCacheKey } from '../utils/inMemoryCache';
 
-const getCourierBadgeStyle = (status?: string) => {
-  switch (status) {
-    case 'draft':
-      return 'bg-amber-50 text-[#ED7D24] border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-900/50';
-    case 'in_transit':
-      return 'bg-blue-50 text-[#1E75BB] border-blue-200 dark:bg-blue-950/40 dark:text-blue-400 dark:border-blue-900/50';
-    case 'in_ygn':
-      return 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900/50';
-    case 'delivered':
-      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-900/50';
-    default:
-      return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
-  }
-};
-
+const R = strings.repacking;
 const PAGE_SIZE = 15;
+/** Same limit as package photos (see HANDOVER.md: add server-side too). */
+const MAX_BOX_PHOTOS = 10;
 
 export const RepackingScreen: React.FC = () => {
   const repository = useRepository();
@@ -52,7 +41,7 @@ export const RepackingScreen: React.FC = () => {
   const { showAlert, showConfirm } = useDialog();
 
   // Sticky Date Bar from Context
-  const { selectedDate, setSelectedDate, stepDate, todayIso } = useDateFilter();
+  const { selectedDate, setSelectedDate, todayIso } = useDateFilter();
 
   // Seed initial state synchronously from SWR cache (0ms instant tab return!)
   const initialPeek = dataQueryCache.peek<PaginatedResult<BoxWithDetails>>(
@@ -68,7 +57,6 @@ export const RepackingScreen: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
 
-  const dateInputRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
   const loadedCountRef = useRef(0);
   loadedCountRef.current = boxes.length;
@@ -105,13 +93,15 @@ export const RepackingScreen: React.FC = () => {
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerOffset, setPickerOffset] = useState(0);
   const pickerReqIdRef = useRef(0);
-  const [packQtyMap, setPackQtyMap] = useState<Record<string, string>>({});
   const [packingItemId, setPackingItemId] = useState<string | null>(null);
+  // Packages / item pieces ticked in the add-parcels view (kept while searching)
+  const picker = usePackPicker();
+  const [packProgress, setPackProgress] = useState<{ done: number; total: number } | null>(null);
   const [removingBoxItemId, setRemovingBoxItemId] = useState<string | null>(null);
 
   // Repacked Box Photos upload
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
-  const boxFileInputRef = useRef<HTMLInputElement>(null);
+  const boxFileInputRef = useRef<PhotoInputHandle>(null);
 
   const isBoxLocked = useMemo(() => {
     if (!activeBox) return false;
@@ -138,44 +128,41 @@ export const RepackingScreen: React.FC = () => {
     return Boolean(activeBox.courier_id || activeBox.courier) && activeBox.courier?.status === 'draft';
   }, [activeBox]);
 
-  const boxLockReason = useMemo(() => {
-    if (!activeBox) return 'locked';
-    if (isBoxDelivered) return 'delivered';
-    if (isBoxInYgn) {
-      return `arrived in YGN on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'In YGN'})`;
-    }
-    if (isBoxOnLoadingTruck) {
-      return `loaded on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'Loading'}) in Loading stage. Unload it from the courier first`;
-    }
-    return `in transit on truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'dispatched'})`;
+  const lockMessage = useMemo(() => {
+    const truck = activeBox?.courier?.truck_no || activeBox?.courier?.courier_code || '—';
+    if (isBoxDelivered) return R.lockDelivered;
+    if (isBoxInYgn) return R.lockInYgn(truck);
+    if (isBoxOnLoadingTruck) return R.lockOnTruck(truck);
+    return R.lockInTransit(truck);
   }, [activeBox, isBoxDelivered, isBoxInYgn, isBoxOnLoadingTruck]);
 
-  const boxLockShortBadge = useMemo(() => {
-    if (isBoxDelivered) return 'Delivered';
-    if (isBoxInYgn) return 'In YGN';
-    if (isBoxOnLoadingTruck) return 'Loaded on Truck';
-    return 'In Transit';
-  }, [isBoxDelivered, isBoxInYgn, isBoxOnLoadingTruck]);
+  const showLocked = () => showAlert(lockMessage, { title: R.lockedTitle, tone: 'warning' });
 
   const handleUploadBoxPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !activeBox) return;
     if (isBoxLocked) {
-      await showAlert(`Big Box is ${boxLockReason}. Adding photos is not permitted.`, {
-        title: 'Big Box Locked',
-        tone: 'warning',
-      });
+      await showLocked();
+      return;
+    }
+    const room = MAX_BOX_PHOTOS - (activeBox.photos || []).length;
+    if (room <= 0) {
+      await showAlert(R.boxPhotoLimit(MAX_BOX_PHOTOS), { title: R.boxPhotos, tone: 'warning' });
+      if (boxFileInputRef.current) boxFileInputRef.current.value = '';
       return;
     }
     try {
       setIsUploadingPhoto(true);
       const blobs: Blob[] = [];
-      for (let i = 0; i < files.length; i++) {
+      for (let i = 0; i < Math.min(files.length, room); i++) {
         const compressed = await compressPhoto(files[i]);
         blobs.push(compressed);
       }
       const updated = await repository.addBoxPhotos(activeBox.id, blobs);
       setActiveBox(updated);
+      if (files.length > room) {
+        void showAlert(R.boxPhotoLimit(MAX_BOX_PHOTOS), { title: R.boxPhotos, tone: 'warning' });
+      }
       setBoxes((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
       dataQueryCache.patchEntries<PaginatedResult<BoxWithDetails>>('boxes', (cached) =>
         cached && Array.isArray(cached.items)
@@ -184,8 +171,8 @@ export const RepackingScreen: React.FC = () => {
       );
     } catch (err: unknown) {
       logDevError('Failed to upload box photo:', err);
-      const msg = err instanceof Error ? err.message : 'Failed to upload photo. Please retry.';
-      await showAlert(msg, { title: 'Photo Upload Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : R.uploadFailed;
+      await showAlert(msg, { title: R.failedTitle, tone: 'danger' });
     } finally {
       setIsUploadingPhoto(false);
       if (boxFileInputRef.current) boxFileInputRef.current.value = '';
@@ -195,10 +182,7 @@ export const RepackingScreen: React.FC = () => {
   const handleDeleteBoxPhoto = async (photoId: string) => {
     if (!activeBox) return;
     if (isBoxLocked) {
-      await showAlert(`Big Box is ${boxLockReason}. Modifying photos is not permitted.`, {
-        title: 'Big Box Locked',
-        tone: 'warning',
-      });
+      await showLocked();
       return;
     }
     try {
@@ -216,7 +200,7 @@ export const RepackingScreen: React.FC = () => {
       );
     } catch (err: unknown) {
       logDevError('Failed to delete photo:', err);
-      await showAlert('Failed to delete photo.', { title: 'Delete Failed', tone: 'danger' });
+      await showAlert(R.deletePhotoFailed, { title: R.failedTitle, tone: 'danger' });
     }
   };
 
@@ -376,18 +360,6 @@ export const RepackingScreen: React.FC = () => {
         setPickerTotal(res.total);
         setPickerOffset(offset + res.items.length);
 
-        // Initialize default quantities to pack per item (preserving any user edits)
-        setPackQtyMap((prev) => {
-          const next = append ? { ...prev } : {};
-          available.forEach((p) => {
-            p.items.forEach((it) => {
-              if (it.stored_qty > 0 && next[it.id] === undefined) {
-                next[it.id] = String(it.stored_qty);
-              }
-            });
-          });
-          return next;
-        });
       } catch (err) {
         logDevError('Failed to load stored parcels:', err);
       } finally {
@@ -411,13 +383,11 @@ export const RepackingScreen: React.FC = () => {
 
   const handleOpenAddParcelsView = () => {
     if (isBoxLocked) {
-      void showAlert(`Big Box is ${boxLockReason}. Modifying is not permitted.`, {
-        title: 'Big Box Locked',
-        tone: 'warning',
-      });
+      void showLocked();
       return;
     }
     setPickerSearch('');
+    picker.clear();
     setModalView('add_parcels');
   };
 
@@ -440,46 +410,66 @@ export const RepackingScreen: React.FC = () => {
       void loadBoxes();
     } catch (err) {
       logDevError('Failed to create box:', err);
-      await showAlert('Could not create box. Please retry.', { title: 'Create Failed', tone: 'danger' });
+      await showAlert(R.createFailed, { title: R.failedTitle, tone: 'danger' });
     } finally {
       setIsCreatingBox(false);
     }
   };
 
-  // Execute packing pieces from a specific package item into box
-  const handleAddPiecesToBox = async (parcel: ParcelWithDetails, item: ParcelItemWithDetails) => {
-    if (!activeBox || packingItemId) return;
+  const selectedList = picker.list;
+
+  // Add every ticked package to the box, one after another
+  const handleAddSelectedToBox = async () => {
+    if (!activeBox || packProgress || selectedList.length === 0) return;
     if (isBoxLocked) {
-      await showAlert(`Big Box is ${boxLockReason}. Modifying cargo pieces or adding parcels is not permitted.`, {
-        title: 'Big Box Locked',
-        tone: 'warning',
-      });
+      await showLocked();
       return;
     }
-    const rawQty = packQtyMap[item.id];
-    const parsedQty = rawQty === undefined || rawQty.trim() === '' ? item.stored_qty : parseInt(rawQty, 10);
-    const qtyToTake = Number.isNaN(parsedQty) ? 0 : parsedQty;
-    if (qtyToTake <= 0 || qtyToTake > item.stored_qty) {
-      await showAlert(`Please enter a quantity between 1 and ${item.stored_qty}.`, {
-        title: 'Invalid Quantity',
-        tone: 'warning',
-      });
+    const bad = picker.firstInvalid;
+    if (bad) {
+      await showAlert(R.invalidQty(picker.maxFor(bad)), { title: R.invalidQtyTitle, tone: 'warning' });
       return;
     }
 
-    setPackingItemId(item.id);
+    const userId = user?.id || crypto.randomUUID();
+    let done = 0;
+    setPackProgress({ done, total: selectedList.length });
     try {
-      const userId = user?.id || crypto.randomUUID();
-      await repository.addParcelItemPiecesToBox(activeBox.id, parcel.id, item.id, qtyToTake, userId);
-
-      // Refresh box details (which also updates the card in list in-place)
+      for (const sel of selectedList) {
+        setPackingItemId(sel.item.id);
+        await repository.addParcelItemPiecesToBox(activeBox.id, sel.parcel.id, sel.item.id, picker.qtyFor(sel), userId, sel.contentId);
+        done += 1;
+        setPackProgress({ done, total: selectedList.length });
+        picker.remove(sel.key);
+      }
       await loadBoxDetails(activeBox.id);
       setModalView('details');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to pack parcel';
-      await showAlert(msg, { title: 'Packing Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : R.packFailed;
+      await loadBoxDetails(activeBox.id);
+      void loadAvailableStoredParcels({ offset: 0, append: false, query: pickerSearch });
+      await showAlert(done > 0 ? `${R.addedSome(done, selectedList.length)} ${msg}` : msg, {
+        title: R.failedTitle,
+        tone: 'danger',
+      });
     } finally {
       setPackingItemId(null);
+      setPackProgress(null);
+    }
+  };
+
+  const [editingWeight, setEditingWeight] = useState(false);
+  useEffect(() => setEditingWeight(false), [selectedBoxId]);
+
+  const handleSaveBoxDetails = async (data: BoxDetailsInput) => {
+    if (!activeBox) return;
+    try {
+      const updated = await repository.updateBoxDetails(activeBox.id, data, user?.id || crypto.randomUUID());
+      setActiveBox(updated);
+      setBoxes((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+    } catch (err: unknown) {
+      await showAlert(err instanceof Error ? err.message : R.failedTitle, { title: R.failedTitle, tone: 'danger' });
+      throw err;
     }
   };
 
@@ -487,10 +477,7 @@ export const RepackingScreen: React.FC = () => {
   const handleRemoveFromBox = async (boxItemId: string) => {
     if (!activeBox || removingBoxItemId) return;
     if (isBoxLocked) {
-      await showAlert(`Big Box is ${boxLockReason}. Modifying cargo pieces or removing items is not permitted.`, {
-        title: 'Big Box Locked',
-        tone: 'warning',
-      });
+      await showLocked();
       return;
     }
     setRemovingBoxItemId(boxItemId);
@@ -499,8 +486,8 @@ export const RepackingScreen: React.FC = () => {
       await repository.removeParcelItemPiecesFromBox(activeBox.id, boxItemId, userId);
       await loadBoxDetails(activeBox.id);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to remove from box';
-      await showAlert(msg, { title: 'Remove Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : R.removeFailed;
+      await showAlert(msg, { title: R.failedTitle, tone: 'danger' });
     } finally {
       setRemovingBoxItemId(null);
     }
@@ -510,17 +497,15 @@ export const RepackingScreen: React.FC = () => {
   const handleDeleteBox = async () => {
     if (!activeBox) return;
     if (activeBox.courier_id || activeBox.courier || activeBox.status !== 'active') {
-      await showAlert(
-        `Cannot delete this big box while loaded on a courier truck (${activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'in transit'}). Please unload it from the courier run first.`,
-        { title: 'Cannot Delete Big Box', tone: 'warning' }
-      );
+      await showAlert(lockMessage, { title: R.cannotDeleteTitle, tone: 'warning' });
       return;
     }
 
-    const confirmed = await showConfirm(
-      'Are you sure you want to delete this big box? Any items inside will return to stored warehouse inventory.',
-      { title: 'Delete Big Box', tone: 'danger', confirmText: 'Delete' }
-    );
+    const confirmed = await showConfirm(R.deleteConfirmMsg, {
+      title: R.deleteConfirmTitle,
+      tone: 'danger',
+      confirmText: R.deleteBox,
+    });
     if (!confirmed) {
       return;
     }
@@ -531,8 +516,8 @@ export const RepackingScreen: React.FC = () => {
       setSelectedBoxId(null);
       await loadBoxes();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete box';
-      await showAlert(msg, { title: 'Delete Failed', tone: 'danger' });
+      const msg = err instanceof Error ? err.message : R.deleteFailed;
+      await showAlert(msg, { title: R.failedTitle, tone: 'danger' });
     }
   };
 
@@ -546,6 +531,7 @@ export const RepackingScreen: React.FC = () => {
         customerCode: string;
         items: typeof activeBox.items;
         totalPieces: number;
+        itemPieces: number;
         totalWeight: number;
       }
     >();
@@ -562,740 +548,618 @@ export const RepackingScreen: React.FC = () => {
           customerCode: custCode,
           items: [],
           totalPieces: 0,
+          itemPieces: 0,
           totalWeight: 0,
         });
       }
 
       const entry = map.get(custId)!;
       entry.items.push(it);
-      entry.totalPieces += it.qty;
+      if (it.content) entry.itemPieces += it.qty;
+      else entry.totalPieces += 1;
       entry.totalWeight += it.weight_kg;
     }
 
     return Array.from(map.values());
   }, [activeBox?.items]);
 
+  // ---------------------------------------------------------------------------
+  // Render helpers
+  // ---------------------------------------------------------------------------
+
+  const isAllDates = selectedDate === 'all';
+  const canDelete = Boolean(activeBox) && !activeBox?.courier_id && !activeBox?.courier && activeBox?.status === 'active';
+  const activeStatus = activeBox ? getBoxStatus(activeBox) : null;
+  const boxPhotoCount = (activeBox?.photos || []).length;
+  const activeTruck = activeBox?.courier?.truck_no || activeBox?.courier?.courier_code || '';
+
+  // All photos of the open box: box photos first (deletable when unlocked), then contents photos.
+  const activeBoxPhotos: LightboxPhoto[] = useMemo(() => {
+    if (!activeBox) return [];
+    return [
+      ...(activeBox.photos || []).map((bp, i) => ({
+        id: !isBoxLocked ? bp.id : undefined,
+        url: bp.url,
+        title: activeBox.box_code,
+        subtitle: `${R.boxPhotos} · ${i + 1}`,
+      })),
+      ...(activeBox.items || []).flatMap((it) => {
+        const { photos } = linkPhotos(it.item, it.content?.id);
+        return photos.map((ph) => ({
+          id: undefined,
+          url: ph.url,
+          title: it.parcel?.customer?.name || it.parcel?.parcel_code || activeBox.box_code,
+          subtitle: `${it.parcel?.parcel_code} · ${packageLabel(it.item)}`,
+        }));
+      }),
+    ];
+  }, [activeBox, isBoxLocked]);
+
+  // Close the box sheet with Esc (the lightbox handles its own Esc first)
+  useEffect(() => {
+    if (!selectedBoxId || isLightboxOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      // a confirm/alert (native <dialog>) on top handles its own Esc
+      if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+      if (modalView === 'add_parcels') setModalView('details');
+      else setSelectedBoxId(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [selectedBoxId, isLightboxOpen, modalView]);
+
+  // Auto-load the next page when the end of the list scrolls into view.
+  const loadMoreRef = useRef(handleLoadMore);
+  loadMoreRef.current = handleLoadMore;
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const sentinelRef = useCallback((el: HTMLDivElement | null) => {
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+    if (!el) return;
+    observerRef.current = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadMoreRef.current();
+    }, { rootMargin: '400px 0px' });
+    observerRef.current.observe(el);
+  }, []);
+  useEffect(() => () => observerRef.current?.disconnect(), []);
+
+  const searchBox = (
+    <div className="relative flex-1 md:max-w-md">
+      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+      <input
+        type="search"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        placeholder={R.searchBoxes}
+        aria-label={R.searchBoxes}
+        className="w-full h-10 pl-9 pr-9 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-base md:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 [&::-webkit-search-cancel-button]:hidden"
+      />
+      {searchQuery && (
+        <button
+          type="button"
+          onClick={() => setSearchQuery('')}
+          aria-label={R.clearSearch}
+          className="absolute right-1 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      )}
+    </div>
+  );
+
   return (
-    <div className="p-3 sm:p-5 lg:p-8 space-y-2.5 sm:space-y-3.5 max-w-7xl mx-auto w-full">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <h2 className="text-xl font-black text-[#1E75BB] dark:text-[#2D8AD1] flex items-center gap-2">
-            <Boxes className="w-6 h-6 text-[#1E75BB] dark:text-[#2D8AD1]" />
-            <span>{strings.repacking.title}</span>
-            {isSyncing && (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 dark:text-slate-500" aria-label="Syncing" />
-            )}
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
-            {strings.repacking.subtitle}
+    <div className="font-ui px-3 sm:px-5 lg:px-8 pt-3 lg:pt-6 pb-4 max-w-7xl mx-auto w-full">
+      {/* Page header */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
+            {R.title}
+            {isSyncing && <Loader2 className="w-4 h-4 animate-spin text-slate-400" aria-label={strings.ui.syncing} />}
+          </h1>
+          <p className="text-[13px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+            {loading ? '\u00A0' : R.boxesCount(totalCount)}
           </p>
         </div>
-
         <button
+          type="button"
           onClick={handleCreateBox}
           disabled={isCreatingBox}
-          className="px-3.5 py-2 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 min-h-[38px]"
+          className="h-9 px-3.5 shrink-0 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:opacity-60 text-white rounded-lg text-[13px] font-semibold flex items-center gap-1.5 transition-colors"
         >
           {isCreatingBox ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-          <span>{strings.repacking.createNewBoxButton}</span>
+          <span className="md:hidden">{R.newBoxShort}</span>
+          <span className="hidden md:inline">{R.newBoxLong}</span>
         </button>
       </div>
 
-      {/* Sticky Date Navigation Bar - Fixed at top when scrolling */}
-      <div className="sticky top-0 z-20 bg-[#FAF9F6]/95 dark:bg-slate-950/95 backdrop-blur-xs py-1 -mx-3 px-3 sm:-mx-5 sm:px-5 lg:-mx-8 lg:px-8">
-        <div className="bg-white dark:bg-slate-900 p-1 sm:p-1.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs flex items-center justify-between gap-1 w-full select-none transition-colors">
-          <div className="flex items-center gap-1 flex-1 min-w-0">
-            <button
-              type="button"
-              onClick={() => stepDate(-1)}
-              title="Previous Day"
-              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center shrink-0 min-h-[34px] min-w-[34px]"
-            >
-              <ChevronLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            </button>
+      {/* Phone: date bar stays pinned; search scrolls away */}
+      <div className="md:hidden sticky top-0 z-20 -mx-3 sm:-mx-5 px-1.5 sm:px-3 mt-3 bg-[#FAF9F6]/95 dark:bg-slate-950/95 backdrop-blur-sm border-b border-slate-200/70 dark:border-slate-800">
+        <DateNavigator />
+      </div>
+      <div className="md:hidden mt-3">{searchBox}</div>
 
-            <div className="relative flex-1 min-w-0">
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    dateInputRef.current?.showPicker?.();
-                  } catch {
-                    dateInputRef.current?.focus();
-                  }
-                }}
-                title="Click to choose a date"
-                className="w-full px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] sm:text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] flex items-center justify-center gap-1 min-h-[34px] truncate transition-colors"
-              >
-                <Calendar className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
-                <span className="truncate">
-                  {selectedDate === 'all' ? (
-                    strings.parcelsList.allDates
-                  ) : (
-                    <>
-                      <span>{formatDisplayDate(selectedDate)}</span>
-                      {selectedDate === todayIso && (
-                        <span className="ml-1 text-[9px] sm:text-[10px] font-extrabold text-[#ED7D24] bg-amber-50 dark:bg-amber-950/40 px-1 py-0.5 rounded border border-amber-200 dark:border-amber-900/50 shrink-0">
-                          Today
-                        </span>
-                      )}
-                    </>
-                  )}
-                </span>
-              </button>
-
-              <input
-                ref={dateInputRef}
-                type="date"
-                value={selectedDate === 'all' ? '' : selectedDate}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setSelectedDate(e.target.value);
-                  }
-                }}
-                className="sr-only"
-                tabIndex={-1}
-                aria-hidden="true"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => stepDate(1)}
-              title="Next Day"
-              className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center shrink-0 min-h-[34px] min-w-[34px]"
-            >
-              <ChevronRight className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setSelectedDate(selectedDate === 'all' ? todayIso : 'all')}
-            className={`px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold border transition-colors shrink-0 min-h-[34px] ${selectedDate === 'all'
-              ? 'bg-[#1E75BB] text-white border-[#1E75BB]'
-              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
-              }`}
-          >
-            {strings.parcelsList.allDates}
-          </button>
-        </div>
+      {/* Desktop: search + date on one row */}
+      <div className="hidden md:flex items-center justify-between gap-4 mt-5 pb-3 border-b border-slate-200 dark:border-slate-800">
+        {searchBox}
+        <DateNavigator />
       </div>
 
-      {/* Search Bar - Below Date Bar, scrolls naturally with content */}
-      <div className="relative">
-        <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder={strings.repacking.searchPlaceholder}
-          className="w-full pl-9 pr-9 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 shadow-xs min-h-[40px] transition-colors"
-        />
-        {searchQuery && (
-          <button
-            onClick={() => setSearchQuery('')}
-            className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-          >
-            <X className="w-4 h-4" />
-          </button>
+      {/* Box cards */}
+      <div className="mt-2.5 md:mt-3">
+        {loading ? (
+          <BoxCardSkeleton />
+        ) : boxes.length === 0 ? (
+          <div className="px-6 py-16 text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[10px]">
+            <Boxes className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
+            <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+              {debouncedSearch
+                ? R.emptySearch(debouncedSearch)
+                : isAllDates
+                ? R.emptyAllDates
+                : R.emptyForDay(formatDisplayDate(selectedDate))}
+            </p>
+            <div className="mt-4 flex items-center justify-center gap-2">
+              {debouncedSearch ? (
+                <button type="button" onClick={() => setSearchQuery('')} className="h-10 px-4 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800">
+                  {R.clearSearch}
+                </button>
+              ) : (
+                <>
+                  {!isAllDates && (
+                    <button type="button" onClick={() => setSelectedDate('all')} className="h-10 px-4 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800">
+                      {R.showAllDates}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleCreateBox}
+                    disabled={isCreatingBox}
+                    className="h-10 px-4 rounded-lg text-sm font-semibold bg-[#1E75BB] hover:bg-[#165B94] text-white disabled:opacity-60 inline-flex items-center gap-1.5"
+                  >
+                    {isCreatingBox ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                    {R.newBoxLong}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        ) : (
+          <ul className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {boxes.map((box) => (
+              <li key={box.id} className="min-w-0">
+                <BoxCard box={box} showDate={isAllDates || !!debouncedSearch} onOpen={() => handleOpenBox(box)} />
+              </li>
+            ))}
+          </ul>
         )}
       </div>
 
-      {/* Big Boxes List - Responsive Grid */}
-      {loading ? (
-        <div className="p-16 text-center text-xs text-slate-400 flex flex-col items-center gap-2">
-          <Loader2 className="w-7 h-7 animate-spin text-[#1E75BB]" />
-          <span>{strings.common.loading}</span>
+      {/* Infinite scroll footer */}
+      {!loading && boxes.length > 0 && (
+        <div className="py-5 text-center text-sm text-slate-500 dark:text-slate-400">
+          {hasMore ? (
+            <>
+              <div ref={sentinelRef} />
+              {loadingMore ? (
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {R.loadingMore}
+                </span>
+              ) : (
+                <button type="button" onClick={handleLoadMore} className="h-10 px-4 rounded-lg font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800">
+                  {R.loadMore} ({boxes.length} / {totalCount})
+                </button>
+              )}
+            </>
+          ) : (
+            totalCount > PAGE_SIZE && R.allShown(totalCount)
+          )}
         </div>
-      ) : boxes.length === 0 ? (
-        <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 transition-colors">
-          <Boxes className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto" />
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium max-w-sm mx-auto">
-            {strings.repacking.emptyBoxes}
-          </p>
-          <button
-            onClick={handleCreateBox}
-            disabled={isCreatingBox}
-            className="px-4 py-2 bg-[#1E75BB] text-white rounded-xl text-xs font-bold shadow-xs hover:bg-[#165B94] disabled:opacity-60 inline-flex items-center gap-1.5"
-          >
-            {isCreatingBox && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            <span>{strings.repacking.createNewBoxButton}</span>
-          </button>
-        </div>
-      ) : (
-        <>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
-            {boxes.map((box) => {
-            const boxPhotos: LightboxPhoto[] = [];
-            // 1. Repacked Master Box's own photos first (read-only preview on list card)
-            (box.photos || []).forEach((bp, pi) => {
-              boxPhotos.push({
-                url: bp.url,
-                title: `${box.box_code} • Repacked Master Box`,
-                subtitle: `Box Photo ${pi + 1}`,
-              });
-            });
-            // 2. Contents photos
-            (box.items || []).forEach((it) => {
-              (it.item?.photo_urls || []).forEach((u, pi) => {
-                boxPhotos.push({
-                  url: u,
-                  title: `${box.box_code} • ${it.parcel?.customer?.name || 'Customer'}`,
-                  subtitle: `${it.item?.item_name || it.item?.name_on_parcel || 'Package'} #${it.item?.item_index || pi + 1}`,
-                });
-              });
-            });
-
-            return (
-              <div
-                key={box.id}
-                onClick={() => handleOpenBox(box)}
-                className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 sm:p-3.5 shadow-xs space-y-2.5 hover:border-[#1E75BB] dark:hover:border-[#2D8AD1] transition-all cursor-pointer flex flex-col justify-between group"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-black text-base text-slate-900 dark:text-white group-hover:text-[#1E75BB] dark:group-hover:text-[#2D8AD1] transition-colors">
-                      {box.box_code}
-                    </span>
-
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleOpenBox(box);
-                      }}
-                      className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[36px]"
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                      <span>{strings.common.edit}</span>
-                    </button>
-                  </div>
-
-                  <div className="bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-                    <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-slate-100">
-                      <Layers className="w-4 h-4 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                      <span>{box.total_pieces} pieces</span>
-                      <span className="text-slate-400 dark:text-slate-500 font-normal">({box.parcels_count} packages)</span>
-                    </div>
-                    <div className="font-extrabold text-[#1E75BB] dark:text-[#2D8AD1]">
-                      {(box.total_weight_kg || 0).toFixed(2)} kg total
-                    </div>
-                  </div>
-
-                  {/* Photo Thumbnails */}
-                  {boxPhotos.length > 0 && (
-                    <div
-                      className="flex items-center gap-1.5 pt-0.5 overflow-hidden"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {(() => {
-                        const signedBoxPhotos = boxPhotos.filter((p) => Boolean(p.url));
-                        return signedBoxPhotos.slice(0, 3).map((ph, pi) => {
-                          const isBoxPhoto = pi < (box.photos || []).length;
-                          const isOverflowTile = pi === 2 && boxPhotos.length > 3;
-                          return (
-                            <div
-                              key={pi}
-                              onClick={() =>
-                                isOverflowTile
-                                  ? handleOpenBox(box)
-                                  : handleOpenLightbox(signedBoxPhotos, pi)
-                              }
-                              className={`relative w-11 h-11 rounded-lg border overflow-hidden bg-slate-50 dark:bg-slate-800 cursor-pointer hover:opacity-90 shrink-0 shadow-2xs ${isBoxPhoto ? 'border-[#1E75BB] ring-1 ring-[#1E75BB]/30' : 'border-slate-200 dark:border-slate-700'
-                                }`}
-                              title={isBoxPhoto ? 'Repacked Master Box Photo' : 'Contents Photo'}
-                            >
-                              <img
-                                src={ph.thumbnailUrl || ph.url}
-                                alt={ph.title || `Box photo ${pi + 1}`}
-                                loading="lazy"
-                                decoding="async"
-                                className="w-full h-full object-cover"
-                              />
-                              {isBoxPhoto && (
-                                <span className="absolute bottom-0 inset-x-0 bg-[#1E75BB]/90 text-[7px] text-white font-black text-center py-0.5 tracking-tighter uppercase leading-none">
-                                  Box
-                                </span>
-                              )}
-                              {isOverflowTile && (
-                                <div className="absolute inset-0 bg-black/60 text-white font-black text-[10px] flex items-center justify-center">
-                                  +{boxPhotos.length - 3}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        });
-                      })()}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <span>Created {formatLocalDate(box.created_at)}</span>
-                  {box.courier && (
-                    <span
-                      className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${getCourierBadgeStyle(
-                        box.courier.status
-                      )}`}
-                    >
-                      <Truck className="w-3 h-3" />
-                      <span>{box.courier.truck_no || box.courier.courier_code}</span>
-                    </span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-          </div>
-
-          <LoadMoreBar
-            loadedCount={boxes.length}
-            totalCount={totalCount}
-            hasMore={hasMore}
-            loadingMore={loadingMore}
-            onLoadMore={handleLoadMore}
-            itemLabel="boxes"
-            pageSize={PAGE_SIZE}
-          />
-        </>
       )}
 
-      {/* Manage Box Modal */}
+      {/* ---------- Box sheet ---------- */}
       {selectedBoxId && (
-        <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="w-full max-w-xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden space-y-4 p-5 max-h-[92vh] flex flex-col animate-in zoom-in-95 text-slate-800 dark:text-slate-100">
+        <div className="fixed inset-0 z-50 flex flex-col justify-end md:justify-center md:items-center md:p-6 font-ui">
+          <div className="absolute inset-0 bg-slate-950/50 dark:bg-black/80 backdrop-blur-[2px] motion-safe:animate-fade-in" onClick={() => setSelectedBoxId(null)} aria-hidden />
+
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="box-sheet-title"
+            className={`relative z-10 w-full md:max-w-[600px] ${modalView === 'add_parcels' && activeBox ? 'h-[94dvh] md:h-[88vh]' : 'max-h-[94dvh] md:max-h-[88vh]'} flex flex-col bg-[#F4F5F7] dark:bg-slate-950 rounded-t-2xl md:rounded-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden text-slate-800 dark:text-slate-100 motion-safe:animate-sheet-up`}
+          >
             {!activeBox ? (
-              <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2.5">
-                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" />
-                <span>Loading big box details...</span>
+              <div className="flex-1 py-20 flex items-center justify-center">
+                <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" aria-label={strings.common.loading} />
               </div>
-            ) : (
-            /* View 1: Box Details & Contents */
-            modalView === 'details' ? (
+            ) : modalView === 'details' ? (
               <>
                 {/* Header */}
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-black text-lg text-[#1E75BB] dark:text-[#2D8AD1]">
-                      {activeBox.box_code}
-                    </span>
-                    <span className="text-xs text-slate-400 dark:text-slate-500 font-medium">
-                      (Created {activeBox.created_at?.split('T')[0]})
-                    </span>
-                    {loadingBoxDetails && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1E75BB]" />
-                    )}
-                  </div>
-                  <button
-                    onClick={() => setSelectedBoxId(null)}
-                    className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-
-                {/* Warning message if Box is Loaded on Truck, In Transit, or Delivered */}
-                {isBoxLocked && (
-                  <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 rounded-xl text-xs font-bold flex items-center gap-2 shrink-0">
-                    <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                    <span>
-                      ⚠️ Big box is {boxLockReason}. Modifying contents is not permitted.
-                    </span>
-                  </div>
-                )}
-
-                {/* Quick Box Stats */}
-                <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs shrink-0 font-bold text-[#1E75BB] dark:text-[#2D8AD1]">
-                  <div>
-                    Total Cargo: <span className="text-[#1E75BB] dark:text-[#2D8AD1]">{activeBox.total_pieces || 0} pcs</span> ({activeBox.parcels_count || 0} packages)
-                  </div>
-                  <div>
-                    Weight: <span className="text-[#1E75BB] dark:text-[#2D8AD1]">{(activeBox.total_weight_kg || 0).toFixed(2)} kg</span>
-                  </div>
-                </div>
-
-                {/* Repacked Master Box Photos Section */}
-                <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 shrink-0">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-1.5">
-                      <Camera className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1]" />
-                      <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                        Repacked Box Photos ({(activeBox.photos || []).length})
-                      </span>
+                <div className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+                  <div className="md:hidden mx-auto mt-1.5 h-1 w-8 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden />
+                  <div className="flex items-start gap-2 pl-4 pr-1.5 pt-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <h2 id="box-sheet-title" className="truncate text-[17px] font-semibold text-slate-900 dark:text-white tabular-nums">
+                          {activeBox.box_code}
+                        </h2>
+                        {activeStatus && <StatusTag tone={activeStatus.tone} label={activeStatus.label} className="shrink-0" />}
+                        {loadingBoxDetails && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 shrink-0" aria-hidden />}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[13px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>{formatShortDate(activeBox.created_at)}</span>
+                        {(activeBox.size_note || (activeBox.length_cm || 0) > 0) && (
+                          <>
+                            <span aria-hidden>·</span>
+                            <span className="whitespace-nowrap">{activeBox.size_note || `${activeBox.length_cm}×${activeBox.width_cm}×${activeBox.height_cm} cm`}</span>
+                          </>
+                        )}
+                        {activeTruck && (
+                          <>
+                            <span aria-hidden>·</span>
+                            <span className="inline-flex items-center gap-1 min-w-0">
+                              <Truck className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                              <span className="truncate">{activeTruck}</span>
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    {!isBoxLocked && (
-                      <div>
-                        <input
-                          ref={boxFileInputRef}
-                          type="file"
-                          accept="image/*"
-                          capture="environment"
-                          multiple
-                          className="hidden"
-                          onChange={handleUploadBoxPhoto}
-                        />
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBoxId(null)}
+                      aria-label={R.close}
+                      className="w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                </div>
+
+                {/* Body */}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 md:px-4 space-y-3">
+                  {isBoxLocked && (
+                    <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200 text-[13px]">
+                      <Lock className="w-4 h-4 mt-px shrink-0" aria-hidden />
+                      <span>{lockMessage}</span>
+                    </div>
+                  )}
+
+                  {/* Box card: weight on top, photos below. "Add photo" stays first so it never scrolls out of reach. */}
+                  {(() => {
+                    const hasItems = (activeBox.items?.length || 0) > 0;
+                    const weighed = (activeBox.weight_kg || 0) > 0;
+                    const canWeigh = !isBoxLocked && hasItems;
+                    // The size is shown next to the date in the header
+                    const caption = !hasItems ? '' : weighed ? strings.pkg.weighed : strings.pkg.notWeighedItemsTotal;
+                    return (
+                  <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                    <div className="flex items-center gap-3 px-3 py-2.5">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13px] text-slate-500 dark:text-slate-400">{R.weight}</p>
+                        <p className="flex items-baseline gap-2 min-w-0">
+                          <span className="text-lg font-semibold text-slate-900 dark:text-white tabular-nums">{formatKg(activeBox.total_weight_kg)}</span>
+                          {caption && (
+                            <span className={`text-xs truncate ${weighed ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>{caption}</span>
+                          )}
+                        </p>
+                      </div>
+                      {canWeigh && !editingWeight && (
                         <button
                           type="button"
-                          onClick={() => boxFileInputRef.current?.click()}
-                          disabled={isUploadingPhoto}
-                          className="px-2.5 py-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-[#1E75BB] dark:text-[#2D8AD1] rounded-lg text-xs font-bold flex items-center gap-1 transition-colors min-h-[32px] shadow-2xs"
+                          onClick={() => setEditingWeight(true)}
+                          aria-label={weighed ? strings.pkg.editBoxWeight : strings.pkg.weighBox}
+                          className="h-9 px-3 rounded-md text-sm font-semibold text-[#1E75BB] dark:text-[#5BA3DC] hover:bg-[#E8F1FA] dark:hover:bg-[#1E75BB]/15 transition-colors"
                         >
-                          {isUploadingPhoto ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Plus className="w-3.5 h-3.5" />
-                          )}
-                          <span>Add Box Photo</span>
+                          {weighed ? strings.pkg.editShort : strings.pkg.weigh}
                         </button>
+                      )}
+                    </div>
+                    {editingWeight && canWeigh && (
+                      <div className="px-3 pb-3">
+                        <BoxWeightEditor box={activeBox} onSave={handleSaveBoxDetails} onClose={() => setEditingWeight(false)} />
                       </div>
                     )}
-                  </div>
-
-                  {(activeBox.photos || []).length === 0 ? (
-                    <p className="text-[11px] text-slate-400 dark:text-slate-500 italic">
-                      {isBoxLocked
-                        ? `Photos are locked while this box is ${boxLockReason}.`
-                        : 'Tap "+ Add Box Photo" to upload carton photos.'}
-                    </p>
-                  ) : (
-                    <div className="flex items-center gap-2 overflow-x-auto py-1">
-                      {(activeBox.photos || []).map((p, pIdx) => (
-                        <div
-                          key={p.id}
-                          className="relative w-16 h-16 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden shrink-0 group bg-white dark:bg-slate-800 shadow-2xs"
-                        >
-                          <img
-                            src={p.thumbnail_url || p.url}
-                            alt="Repacked box"
-                            loading="lazy"
-                            className="w-full h-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
-                            onClick={() => {
-                              const allPhotos: LightboxPhoto[] = [
-                                ...(activeBox.photos || []).map((bp, i) => ({
-                                  id: !isBoxLocked ? bp.id : undefined,
-                                  url: bp.url,
-                                  title: `${activeBox.box_code} • Repacked Master Box`,
-                                  subtitle: `Box Photo ${i + 1}`,
-                                })),
-                                ...((activeBox.items || []).flatMap((it) =>
-                                  (it.item?.photo_urls || []).map((u, i) => ({
-                                    id: undefined,
-                                    url: u,
-                                    title: `${activeBox.box_code} • ${it.parcel?.customer?.name || 'Customer'}`,
-                                    subtitle: `${it.item?.item_name || it.item?.name_on_parcel || 'Package'} #${it.item?.item_index || i + 1}`,
-                                  }))
-                                )),
-                              ];
-                              handleOpenLightbox(allPhotos, pIdx);
-                            }}
-                          />
-                          {!isBoxLocked && (
+                  {(!isBoxLocked || boxPhotoCount > 0) && (
+                    <div className="border-t border-slate-100 dark:border-slate-800 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-[13px] text-slate-500 dark:text-slate-400">
+                          {R.boxPhotos}
+                          {boxPhotoCount > 0 && (
+                            <span className={`ml-1 tabular-nums ${boxPhotoCount >= MAX_BOX_PHOTOS ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}`}>
+                              {isBoxLocked ? boxPhotoCount : `${boxPhotoCount}/${MAX_BOX_PHOTOS}`}
+                            </span>
+                          )}
+                        </h3>
+                        {!isBoxLocked && boxPhotoCount === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => boxFileInputRef.current?.click()}
+                            disabled={isUploadingPhoto}
+                            className="-my-1 h-8 px-2.5 rounded-md text-[13px] font-semibold text-[#1E75BB] dark:text-[#5BA3DC] hover:bg-[#E8F1FA] dark:hover:bg-[#1E75BB]/15 flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                          >
+                            {isUploadingPhoto && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            {R.addPhoto}
+                          </button>
+                        )}
+                      </div>
+                      {!isBoxLocked && (
+                        <PhotoInput ref={boxFileInputRef} onChange={handleUploadBoxPhoto} />
+                      )}
+                      {boxPhotoCount > 0 && (
+                        <div className="mt-2 flex gap-2 overflow-x-auto scrollbar-none -mx-1 px-1 pt-1.5">
+                          {!isBoxLocked && boxPhotoCount < MAX_BOX_PHOTOS && (
                             <button
                               type="button"
-                              onClick={async (e) => {
-                                e.stopPropagation();
-                                const confirmed = await showConfirm('Delete this photo of the repacked box?', {
-                                  title: 'Delete Box Photo',
-                                  tone: 'danger',
-                                  confirmText: 'Delete',
-                                });
-                                if (confirmed) {
-                                  void handleDeleteBoxPhoto(p.id);
-                                }
-                              }}
-                              className="absolute top-1 right-1 p-1 bg-black/70 hover:bg-red-600 text-white rounded-md transition-colors"
-                              title="Delete photo"
+                              onClick={() => boxFileInputRef.current?.click()}
+                              disabled={isUploadingPhoto}
+                              className="w-16 h-16 shrink-0 rounded-md border border-dashed border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-[#1E75BB] hover:text-[#1E75BB] hover:bg-[#E8F1FA]/60 dark:hover:bg-[#1E75BB]/10 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors disabled:opacity-60"
                             >
-                              <Trash2 className="w-3 h-3" />
+                              {isUploadingPhoto ? <Loader2 className="w-4 h-4 animate-spin" /> : <span className="text-lg leading-none">+</span>}
+                              {R.addPhoto}
                             </button>
                           )}
+                          {(activeBox.photos || []).map((p, pIdx) => (
+                            <div key={p.id} className="relative w-16 h-16 shrink-0 mr-1">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenLightbox(activeBoxPhotos, pIdx)}
+                                aria-label={R.viewPhoto(pIdx + 1)}
+                                className="w-full h-full rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700"
+                              >
+                                <img src={p.thumbnail_url || p.url} alt="" loading="lazy" className="w-full h-full object-cover" />
+                              </button>
+                              {!isBoxLocked && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const ok = await showConfirm(R.deletePhotoConfirmMsg, {
+                                      title: R.deletePhotoConfirmTitle,
+                                      tone: 'danger',
+                                      confirmText: R.deleteBox,
+                                    });
+                                    if (ok) void handleDeleteBoxPhoto(p.id);
+                                  }}
+                                  aria-label={R.deletePhoto}
+                                  className="absolute -top-1.5 -right-1.5 w-6 h-6 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm text-slate-500 hover:text-red-600 flex items-center justify-center"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
-                </div>
+                  </section>
+                    );
+                  })()}
 
-                {/* Add Parcels Button or Locked Indicator */}
-                {isBoxLocked ? (
-                  <div className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 min-h-[44px] shrink-0 border border-slate-200 dark:border-slate-700 select-none">
-                    <Lock className="w-4 h-4 text-amber-500" />
-                    <span>Packing Locked ({boxLockShortBadge})</span>
-                  </div>
-                ) : (
-                  <button
-                    onClick={handleOpenAddParcelsView}
-                    className="w-full py-2.5 bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white rounded-xl text-xs font-bold shadow-xs flex items-center justify-center min-h-[44px] shrink-0 transition-colors"
-                  >
-                    <span>{strings.repacking.addParcelsTitle}</span>
-                  </button>
-                )}
-
-                {/* Grouped Contents By Customer */}
-                <div className="flex-1 overflow-y-auto space-y-3 pr-1">
-                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    {strings.repacking.groupedByCustomer}
-                  </h4>
-
+                  {/* Contents, grouped by customer */}
                   {groupedContents.length === 0 ? (
-                    <div className="p-8 text-center bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs text-slate-400 dark:text-slate-500">
-                      This big box is empty. Tap &quot;+ Add Stored Parcels&quot; above to pack.
+                    <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 px-4 py-8 text-center">
+                      <p className="text-sm text-slate-500 dark:text-slate-400">{R.emptyBox}</p>
+                      {!isBoxLocked && (
+                        <button
+                          type="button"
+                          onClick={handleOpenAddParcelsView}
+                          className="mt-3 h-10 px-4 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] text-white text-sm font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <PackagePlus className="w-4 h-4" />
+                          {R.addParcels}
+                        </button>
+                      )}
                     </div>
                   ) : (
-                    groupedContents.map((group, gIdx) => (
-                      <div
-                        key={gIdx}
-                        className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900 shadow-2xs"
-                      >
-                        <div className="bg-slate-100/80 dark:bg-slate-800 px-3 py-2 flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-200 border-b border-slate-200 dark:border-slate-700">
-                          <div>
-                            <span>{group.customerName}</span>{' '}
-                            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 font-normal">
-                              ({group.customerCode})
+                    <section className="space-y-2">
+                      <h3 className="px-1 text-xs font-medium text-slate-600 dark:text-slate-400">{R.contents}</h3>
+                      {groupedContents.map((group, gIdx) => (
+                        <div key={gIdx} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                          <div className="flex items-center gap-2 px-3 h-10 border-b border-slate-100 dark:border-slate-800">
+                            <span className="min-w-0 truncate text-sm font-semibold text-slate-900 dark:text-white" title={group.customerName}>
+                              {group.customerName}
+                            </span>
+                            {group.customerCode && (
+                              <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-[#1E75BB] dark:text-[#8CC4F0] text-[11px] font-semibold tabular-nums">
+                                {group.customerCode}
+                              </span>
+                            )}
+                            <span className="ml-auto shrink-0 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                              {formatPkgsAndItems(group.totalPieces, group.itemPieces)} ·{' '}
+                              <span className="font-semibold text-slate-900 dark:text-white">{formatKg(group.totalWeight)}</span>
                             </span>
                           </div>
-                          <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                            {group.totalPieces} pcs • {(group.totalWeight || 0).toFixed(2)} kg
-                          </div>
-                        </div>
-
-                        <div className="divide-y divide-slate-100 dark:divide-slate-800 p-2 space-y-1">
-                          {group.items.map((it) => {
-                            const itemPhotos = (it.item?.photo_urls || []).map((u, pi) => ({
-                              url: u,
-                              thumbnailUrl: it.item?.thumbnail_urls?.[pi] || u,
-                              title: `${it.parcel.parcel_code} • ${it.item?.item_name || it.item?.name_on_parcel}`,
-                              subtitle: `Photo ${pi + 1}`,
-                            }));
-
-                            return (
-                              <div
-                                key={it.id}
-                                className="flex items-center justify-between py-2 px-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-lg gap-2 transition-colors"
-                              >
-                                <div className="flex items-start gap-2 min-w-0">
-                                  {itemPhotos.length > 0 && (
-                                    <img
-                                      src={itemPhotos[0].thumbnailUrl || itemPhotos[0].url}
-                                      alt="Item thumbnail"
-                                      loading="lazy"
-                                      onClick={() => handleOpenLightbox(itemPhotos, 0)}
-                                      className="w-10 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer hover:opacity-90 shrink-0 mt-0.5 shadow-2xs"
-                                    />
+                          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {group.items.map((it) => {
+                              const pkgName = packageLabel(it.item);
+                              // Some items only: that item's photos, else the package photo (labelled as such)
+                              const shown = linkPhotos(it.item, it.content?.id);
+                              const photos = shown.photos.map((ph) => ({
+                                url: ph.url,
+                                thumbnailUrl: ph.thumbnailUrl,
+                                title: it.parcel.customer?.name || it.parcel.parcel_code,
+                                subtitle: `${it.parcel.parcel_code} · ${it.content ? it.content.name || pkgName : pkgName}`,
+                              }));
+                              const label = it.content ? `${it.qty} × ${it.content.name || strings.pkg.itemName}` : pkgName;
+                              return (
+                                <li key={it.id} className="flex items-center gap-3 pl-3 pr-1.5 py-2">
+                                  {photos.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenLightbox(photos, 0)}
+                                      aria-label={R.viewPhoto(1)}
+                                      className="relative w-10 h-10 shrink-0 rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700"
+                                    >
+                                      <img src={photos[0].thumbnailUrl} alt="" loading="lazy" className="w-full h-full object-cover" />
+                                      {photos.length > 1 && (
+                                        <span className="absolute bottom-0 right-0 px-0.5 h-3.5 rounded-tl bg-slate-900/75 text-white text-[9px] font-semibold tabular-nums flex items-center">
+                                          +{photos.length - 1}
+                                        </span>
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <span className="w-10 h-10 shrink-0 rounded-md border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-slate-300 dark:text-slate-600" aria-hidden>
+                                      <ImageOff className="w-3.5 h-3.5" />
+                                    </span>
                                   )}
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5 font-bold text-[#1E75BB] dark:text-[#2D8AD1] flex-wrap">
-                                      <span>{it.parcel.parcel_code}</span>
-                                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-normal">
-                                        (Pkg #{it.item?.item_index || 1}: {it.item?.item_name || it.item?.name_on_parcel || 'Item'})
-                                      </span>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-sm font-medium text-slate-900 dark:text-white" title={label}>
+                                      {label}
                                     </div>
-                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                      {it.qty} pcs • {it.item?.weight_per_piece_kg || 0} kg/pc ({(it.weight_kg || 0).toFixed(2)} kg)
+                                    <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                      {it.parcel.parcel_code} · {it.content ? strings.pkg.fromPackage(pkgName) : it.item?.opened ? strings.pkg.restOfPackage : strings.pkg.wholePackage} ·{' '}
+                                      {it.weight_known ? formatKg(it.weight_kg) : strings.pkg.noKg}
                                     </div>
                                   </div>
-                                </div>
-
-                                {isBoxLocked ? (
-                                  <span className="text-[11px] font-bold text-slate-400 dark:text-slate-500 flex items-center gap-1 shrink-0 px-2 py-1">
-                                    <Lock className="w-3 h-3 text-amber-500" />
-                                    <span>Locked</span>
-                                  </span>
-                                ) : (
-                                  <button
-                                    onClick={() => handleRemoveFromBox(it.id)}
-                                    disabled={Boolean(removingBoxItemId)}
-                                    title={strings.repacking.removeParcelFromBox}
-                                    className="p-1.5 text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg transition-colors flex items-center gap-1 text-[11px] font-semibold shrink-0"
-                                  >
-                                    {removingBoxItemId === it.id ? (
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    ) : (
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    )}
-                                    <span>Remove</span>
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
+                                  {!isBoxLocked && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveFromBox(it.id)}
+                                      disabled={Boolean(removingBoxItemId)}
+                                      aria-label={R.removeItem(`${it.parcel.parcel_code} ${label}`)}
+                                      title={strings.repacking.removeParcelFromBox}
+                                      className="w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-red-500 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-950/60 dark:text-red-400 disabled:opacity-50 transition-colors"
+                                    >
+                                      {removingBoxItemId === it.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                                    </button>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
                         </div>
-                      </div>
-                    ))
+                      ))}
+                    </section>
                   )}
                 </div>
 
-                {/* Footer Actions: Delete Big Box Guard */}
-                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 shrink-0 flex items-center justify-between">
-                  {activeBox.courier_id || activeBox.courier || activeBox.status !== 'active' ? (
-                    <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-3 py-2 rounded-xl flex items-center gap-1.5 border border-slate-200 dark:border-slate-700">
-                      <Truck className="w-3.5 h-3.5 text-[#1E75BB] dark:text-[#2D8AD1] shrink-0" />
-                      <span>
-                        Loaded on truck ({activeBox.courier?.truck_no || activeBox.courier?.courier_code || 'In transit'}) — Cannot delete
-                      </span>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleDeleteBox}
-                      className="text-xs font-bold text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/30 px-3 py-2 rounded-xl transition-colors min-h-[44px]"
-                    >
-                      {strings.repacking.deleteBoxButton}
-                    </button>
-                  )}
-                </div>
+                {/* Footer */}
+                {!isBoxLocked && (
+                  <div className="shrink-0 flex items-center gap-2 px-3 md:px-4 py-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteBox}
+                        className="h-10 px-3 rounded-lg text-[13px] font-semibold text-red-600 bg-red-50 hover:bg-red-100 dark:bg-red-950/30 dark:hover:bg-red-950/60 dark:text-red-400 flex items-center gap-1.5 transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        {R.deleteBox}
+                      </button>
+                    )}
+                    {groupedContents.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleOpenAddParcelsView}
+                        className="ml-auto h-10 px-4 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] text-white text-[13px] font-semibold flex items-center gap-1.5 transition-colors"
+                      >
+                        <PackagePlus className="w-4 h-4" />
+                        {R.addParcels}
+                      </button>
+                    )}
+                  </div>
+                )}
               </>
             ) : (
-              /* View 2: Add Stored Parcels View */
+              /* ---------- Add parcels view ---------- */
               <>
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800 shrink-0">
-                  <button
-                    onClick={() => setModalView('details')}
-                    className="flex items-center gap-1.5 text-xs font-bold text-[#1E75BB] dark:text-[#2D8AD1] hover:underline min-h-[36px]"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{strings.repacking.backToBox}</span>
-                  </button>
-
-                  <h3 className="font-extrabold text-sm text-[#1E75BB] dark:text-[#2D8AD1]">
-                    Pack into {activeBox.box_code}
-                  </h3>
-
-                  <button
-                    onClick={() => setSelectedBoxId(null)}
-                    className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <p className="text-xs text-slate-500 dark:text-slate-400 shrink-0">
-                  Select available stored packages to pack into {activeBox.box_code}:
-                </p>
-
-                <div className="relative shrink-0">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={pickerSearch}
-                    onChange={(e) => setPickerSearch(e.target.value)}
-                    placeholder="Search parcel code, customer, or item..."
-                    className="w-full pl-8 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E75BB]/30"
-                  />
-                  {pickerSearch && (
+                <div className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+                  <div className="md:hidden mx-auto mt-1.5 h-1 w-8 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden />
+                  <div className="flex items-center gap-1 px-1.5 h-12">
                     <button
                       type="button"
-                      onClick={() => setPickerSearch('')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      onClick={() => setModalView('details')}
+                      aria-label={R.back}
+                      className="w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <ArrowLeft className="w-5 h-5" />
                     </button>
-                  )}
+                    <h2 id="box-sheet-title" className="flex-1 min-w-0 truncate text-[15px] font-semibold text-slate-900 dark:text-white">
+                      {R.addTo(activeBox.box_code)}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBoxId(null)}
+                      aria-label={R.close}
+                      className="w-9 h-9 shrink-0 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+                  <div className="relative px-3 md:px-4 pb-3">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-6 md:left-7 top-5 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={pickerSearch}
+                      onChange={(e) => setPickerSearch(e.target.value)}
+                      placeholder={R.pickerSearch}
+                      aria-label={R.pickerSearch}
+                      autoFocus
+                      className="w-full h-10 pl-9 pr-9 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-base md:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#1E75BB] focus:ring-2 focus:ring-[#1E75BB]/20 [&::-webkit-search-cancel-button]:hidden"
+                    />
+                    {pickerSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setPickerSearch('')}
+                        aria-label={R.clearSearch}
+                        className="absolute right-4 md:right-5 top-5 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 md:px-4 space-y-2">
                   {loadingStoredParcels ? (
-                    <div className="p-12 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2">
-                      <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" />
-                      <span>Loading stored parcels...</span>
+                    <div className="py-16 flex justify-center">
+                      <Loader2 className="w-6 h-6 animate-spin text-[#1E75BB]" aria-label={strings.common.loading} />
                     </div>
                   ) : storedParcels.length === 0 ? (
-                    <div className="p-8 text-center bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs text-slate-500 dark:text-slate-400">
-                      {strings.repacking.noStoredParcelsAvailable}
+                    <div className="px-4 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+                      {pickerSearch.trim() ? R.noStoredMatch(pickerSearch.trim()) : R.noStored}
                     </div>
                   ) : (
                     storedParcels.map((p) => {
-                      const availableItems = p.items.filter((it) => it.stored_qty > 0);
+                      const availableItems = availablePackages(p);
                       if (availableItems.length === 0) return null;
-
+                      const ps = picker.parcelState(p);
                       return (
-                        <div
-                          key={p.id}
-                          className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 p-3 space-y-2.5 shadow-2xs"
-                        >
-                          <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-1.5">
-                            <div className="flex items-center gap-2">
-                              <span className="font-black text-xs text-[#1E75BB] dark:text-[#2D8AD1]">
-                                {p.parcel_code}
+                        <article key={p.id} className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                          <div className="flex items-center gap-2 pl-1.5 pr-3 pt-1.5 pb-1">
+                            <CheckButton
+                              checked={ps.checked}
+                              mixed={ps.mixed}
+                              onClick={() => picker.toggleParcel(p)}
+                              label={R.selectParcel(p.parcel_code)}
+                              disabled={Boolean(packProgress)}
+                            />
+                            <span className="min-w-0 truncate text-sm font-semibold text-slate-900 dark:text-white" title={p.customer?.name}>
+                              {p.customer?.name || strings.parcelsList.customerLabel}
+                            </span>
+                            {p.customer?.code && (
+                              <span className="shrink-0 inline-flex items-center h-5 px-1.5 rounded bg-[#E8F1FA] dark:bg-[#1E75BB]/20 text-[#1E75BB] dark:text-[#8CC4F0] text-[11px] font-semibold tabular-nums">
+                                {p.customer.code}
                               </span>
-                              <span className="font-bold text-xs text-slate-800 dark:text-slate-200">
-                                {p.customer?.name}
-                              </span>
-                            </div>
-                            <span className="text-[10px] text-slate-400 dark:text-slate-500">
-                              {p.breakdown.stored_qty} pcs stored total
+                            )}
+                            <span className="ml-auto shrink-0 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                              {p.parcel_code} · {formatShortDate(p.received_at)}
                             </span>
                           </div>
-
-                          {/* List of items in this parcel lot */}
-                          <div className="space-y-2">
-                            {availableItems.map((it) => {
-                              const selectedQty = packQtyMap[it.id] ?? String(it.stored_qty);
-                              const isThisPacking = packingItemId === it.id;
-
-                              return (
-                                <div
-                                  key={it.id}
-                                  className="p-2.5 bg-slate-50 dark:bg-slate-800/60 rounded-lg flex items-center justify-between gap-2 text-xs"
-                                >
-                                  <div>
-                                    <div className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                                      <span className="text-[10px] bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 px-1 py-0.5 rounded font-mono">
-                                        #{it.item_index}
-                                      </span>
-                                      <span>{it.item_name || it.name_on_parcel}</span>
-                                    </div>
-                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                      Available: <strong>{it.stored_qty} pcs</strong> ({it.weight_per_piece_kg} kg/pc)
-                                    </div>
-                                  </div>
-
-                                  <div className="flex items-center gap-2">
-                                    <input
-                                      type="number"
-                                      inputMode="numeric"
-                                      min="1"
-                                      max={it.stored_qty}
-                                      value={selectedQty}
-                                      onFocus={(e) => e.currentTarget.select()}
-                                      onClick={(e) => e.currentTarget.select()}
-                                      onChange={(e) => {
-                                        const raw = e.target.value;
-                                        if (raw === '') {
-                                          setPackQtyMap((prev) => ({ ...prev, [it.id]: '' }));
-                                          return;
-                                        }
-                                        const parsed = parseInt(raw, 10);
-                                        if (!Number.isNaN(parsed)) {
-                                          setPackQtyMap((prev) => ({
-                                            ...prev,
-                                            [it.id]: String(Math.min(it.stored_qty, Math.max(0, parsed))),
-                                          }));
-                                        }
-                                      }}
-                                      onBlur={() => {
-                                        const parsed = parseInt(packQtyMap[it.id] ?? '', 10);
-                                        const clamped = Number.isNaN(parsed) || parsed < 1 ? 1 : Math.min(it.stored_qty, parsed);
-                                        setPackQtyMap((prev) => ({ ...prev, [it.id]: String(clamped) }));
-                                      }}
-                                      className="w-16 px-2 py-1 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-800 dark:text-slate-100 text-center bg-white dark:bg-slate-900"
-                                    />
-
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAddPiecesToBox(p, it)}
-                                      disabled={Boolean(packingItemId)}
-                                      className="px-3.5 py-1.5 bg-[#1E75BB] hover:bg-[#165B94] disabled:opacity-60 text-white rounded-lg text-xs font-bold shadow-xs transition-all flex items-center gap-1 min-h-[34px]"
-                                    >
-                                      {isThisPacking && <Loader2 className="w-3 h-3 animate-spin" />}
-                                      <span>Pack</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
+                          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {availableItems.map((it) => (
+                              <PackagePickRows
+                                key={it.id}
+                                parcel={p}
+                                item={it}
+                                picker={picker}
+                                busyItemId={packingItemId}
+                                disabled={Boolean(packProgress)}
+                              />
+                            ))}
+                          </ul>
+                        </article>
                       );
                     })
                   )}
@@ -1303,24 +1167,47 @@ export const RepackingScreen: React.FC = () => {
                     <button
                       type="button"
                       disabled={pickerLoadingMore}
-                      onClick={() =>
-                        void loadAvailableStoredParcels({
-                          offset: pickerOffset,
-                          append: true,
-                          query: pickerSearch,
-                        })
-                      }
-                      className="w-full py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                      onClick={() => void loadAvailableStoredParcels({ offset: pickerOffset, append: true, query: pickerSearch })}
+                      className="w-full h-10 rounded-lg text-sm font-semibold text-[#1E75BB] hover:bg-blue-50 dark:hover:bg-slate-800 flex items-center justify-center gap-2"
                     >
-                      {pickerLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>
-                        Load more stored parcels ({storedParcels.length} of {pickerTotal})
-                      </span>
+                      {pickerLoadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
+                      {R.loadMoreParcels(storedParcels.length, pickerTotal)}
                     </button>
                   )}
                 </div>
+
+                {/* Add-all bar */}
+                <div className="shrink-0 flex items-center gap-3 px-3 md:px-4 py-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+                  <div className="min-w-0 flex-1 text-[13px] tabular-nums">
+                    {selectedList.length === 0 ? (
+                      <span className="text-slate-500 dark:text-slate-400">{R.tickHint}</span>
+                    ) : (
+                      <>
+                        <div className="font-semibold text-slate-900 dark:text-white">{formatPkgsAndItems(picker.wholeCount, picker.itemPieces)}</div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          <button
+                            type="button"
+                            onClick={() => picker.clear()}
+                            disabled={Boolean(packProgress)}
+                            className="ml-2 font-medium text-[#1E75BB] dark:text-[#5AA7E6] hover:underline disabled:opacity-50"
+                          >
+                            {R.clearSelection}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddSelectedToBox}
+                    disabled={selectedList.length === 0 || Boolean(packProgress)}
+                    className="shrink-0 h-10 px-4 rounded-lg bg-[#1E75BB] hover:bg-[#165B94] active:bg-[#124673] disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-white/90 text-white text-[13px] font-semibold flex items-center gap-1.5 transition-colors"
+                  >
+                    {packProgress ? <Loader2 className="w-4 h-4 animate-spin" /> : <PackagePlus className="w-4 h-4" />}
+                    {packProgress ? R.adding(packProgress.done, packProgress.total) : R.addToBox}
+                  </button>
+                </div>
               </>
-            )
             )}
           </div>
         </div>
@@ -1345,3 +1232,129 @@ export const RepackingScreen: React.FC = () => {
     </div>
   );
 };
+
+// ---------------------------------------------------------------------------
+// List pieces
+// ---------------------------------------------------------------------------
+
+const MAX_CUSTOMERS_SHOWN = 3;
+
+/** Customers in a box, heaviest first, with their kg (packages and item pieces mixed). */
+function customerChips(box: BoxWithDetails): { name: string; kg: number }[] {
+  const map = new Map<string, { name: string; kg: number }>();
+  for (const it of box.items || []) {
+    const id = it.parcel?.customer_id || it.parcel_id;
+    const entry = map.get(id) || { name: it.parcel?.customer?.name || it.parcel?.parcel_code || '—', kg: 0 };
+    entry.kg += it.weight_kg || 0;
+    map.set(id, entry);
+  }
+  return [...map.values()].sort((a, b) => b.kg - a.kg);
+}
+
+/** Short kg for chips: "12.4 kg", "130 kg". */
+const kgShort = (kg: number) => `${kg >= 100 ? Math.round(kg).toLocaleString('en-US') : (Math.round(kg * 10) / 10).toString()} kg`;
+
+/** First photo to show on the card: a box photo, else a contents photo. */
+function boxPreview(box: BoxWithDetails): { url: string | null; total: number } {
+  const boxPhotos = box.photos || [];
+  const contents = (box.items || []).flatMap((it) => linkPhotos(it.item, it.content?.id).photos.map((p) => p.thumbnailUrl));
+  const url = boxPhotos[0]?.thumbnail_url || boxPhotos[0]?.url || contents[0] || null;
+  return { url, total: boxPhotos.length + contents.length };
+}
+
+const BoxCard: React.FC<{ box: BoxWithDetails; showDate: boolean; onOpen: () => void }> = ({ box, showDate, onOpen }) => {
+  const status = getBoxStatus(box);
+  const chips = customerChips(box);
+  // Three chips only when the names are short enough to fit on one line; otherwise two + "+N more".
+  const fitsThree = chips.length <= MAX_CUSTOMERS_SHOWN && chips.reduce((n, c) => n + c.name.length, 0) <= 26;
+  const shown = chips.length <= 2 || fitsThree ? chips : chips.slice(0, 2);
+  const more = chips.length - shown.length;
+  const preview = boxPreview(box);
+  const truck = box.courier?.truck_no || box.courier?.courier_code;
+
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="relative w-full h-full text-left flex gap-3 pl-3.5 pr-3 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-[0_2px_6px_rgba(16,24,40,0.06)] active:bg-slate-50 dark:active:bg-slate-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E75BB] transition-[box-shadow,border-color] cursor-pointer"
+    >
+      <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-[3px] ${STATUS_STYLE[status.tone].stripe}`} />
+
+      {preview.url ? (
+        <span className="relative w-12 h-12 shrink-0 rounded-md overflow-hidden bg-slate-100 dark:bg-slate-800">
+          <img src={preview.url} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
+          {preview.total > 1 && (
+            <span className="absolute bottom-0 right-0 bg-black/70 text-white text-[10px] font-semibold leading-none px-1 py-0.5 rounded-tl">
+              +{preview.total - 1}
+            </span>
+          )}
+        </span>
+      ) : (
+        <span className="w-12 h-12 shrink-0 rounded-md border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center" aria-hidden>
+          <Boxes className="w-4 h-4 text-slate-400 dark:text-slate-500" />
+        </span>
+      )}
+
+      <div className="flex-1 min-w-0">
+        {/* Line 1: box code · status */}
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="min-w-0 text-sm font-semibold text-slate-900 dark:text-white truncate tabular-nums">{box.box_code}</h3>
+          <StatusTag tone={status.tone} label={status.label} className="shrink-0" />
+        </div>
+
+        {/* Line 2: packages (+truck, +date) · pieces and weight */}
+        <div className="mt-0.5 flex items-center justify-between gap-2 text-xs tabular-nums">
+          <span className="min-w-0 flex items-center gap-1 text-slate-500 dark:text-slate-400">
+            {truck && <Truck className="w-3.5 h-3.5 shrink-0 self-center" aria-hidden />}
+            <span className="truncate">
+              {[truck, showDate ? formatShortDate(box.created_at) : '', !truck && !showDate && (box.parcels_count || 0) > 0 ? R.packagesN(box.parcels_count || 0) : '']
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </span>
+          <span className="shrink-0 text-slate-500 dark:text-slate-400">
+            {formatPkgsAndItems(box.total_pieces, box.content_pieces)} ·{' '}
+            <span className="text-[13px] font-semibold text-slate-900 dark:text-white">{formatKg(box.total_weight_kg)}</span>
+          </span>
+        </div>
+
+        {/* Line 3: customers inside */}
+        <div className="mt-1.5 flex gap-1 overflow-hidden">
+          {chips.length === 0 ? (
+            <span className="text-xs text-slate-400 dark:text-slate-500">{R.emptyBoxCard}</span>
+          ) : (
+            <>
+              {shown.map((c, i) => (
+                <span key={i} className={`min-w-0 inline-flex items-center gap-1.5 h-5 px-1.5 rounded bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300 ${shown.length > 1 ? 'max-w-[45%]' : 'max-w-full'}`}>
+                  <span className="truncate" title={c.name}>{c.name}</span>
+                  <span className="shrink-0 pl-1.5 border-l border-slate-300 dark:border-slate-600 font-semibold text-slate-900 dark:text-white tabular-nums">{kgShort(c.kg)}</span>
+                </span>
+              ))}
+              {more > 0 && (
+                <span className="inline-flex items-center h-5 px-1.5 rounded border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 shrink-0 whitespace-nowrap">
+                  {strings.ui.moreCount(more)}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </button>
+  );
+};
+
+const BoxCardSkeleton: React.FC = () => (
+  <div aria-label={strings.common.loading} className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
+    {Array.from({ length: 6 }, (_, i) => (
+      <div key={i} className="flex gap-3 h-[76px] rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 animate-pulse">
+        <div className="w-12 h-12 rounded-md bg-slate-100 dark:bg-slate-800" />
+        <div className="flex-1 space-y-2 pt-1">
+          <div className="h-3 w-1/3 rounded bg-slate-100 dark:bg-slate-800" />
+          <div className="h-2.5 w-1/2 rounded bg-slate-100 dark:bg-slate-800" />
+          <div className="h-2.5 w-2/3 rounded bg-slate-100 dark:bg-slate-800" />
+        </div>
+      </div>
+    ))}
+  </div>
+);
+
