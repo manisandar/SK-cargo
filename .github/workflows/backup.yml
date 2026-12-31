@@ -54,9 +54,13 @@ jobs:
       - name: Install pg_dump 17 and rclone
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-common rclone > /dev/null
+          sudo apt-get install -y -qq postgresql-common > /dev/null
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null
           sudo apt-get install -y -qq postgresql-client-17 > /dev/null
+          # Current rclone: the Ubuntu package (v1.60) gets NotImplemented errors from Cloudflare R2
+          curl -fsSL -o rclone.zip https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          unzip -q -j rclone.zip '*/rclone' -d rclone-bin && sudo install rclone-bin/rclone /usr/local/bin/rclone
+          rm -rf rclone.zip rclone-bin
           /usr/lib/postgresql/17/bin/pg_dump --version
           rclone version | head -1
 
